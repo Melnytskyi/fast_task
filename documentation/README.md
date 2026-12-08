@@ -13,7 +13,7 @@ provides a compact overview; the pages below cover each subsystem in depth.
 | [Scheduler Core](scheduler-core.md) | Map of `src/tasks/core`: which directory answers which question, reading order, include rules, and the invariants |
 | [Tasks](tasks.md) | The stackful `fast_task::task` API, lifecycle, priorities, timeouts, and cancellation |
 | [Coroutines](task/coroutines.md) | Stackless `task_coro`, generators, and coroutine helpers |
-| [Synchronization](synchronization.md) | `mutex`, `recursive_mutex`, `rw_mutex`, `condition_variable`, `semaphore`, `limiter`, and `mutex_unify` |
+| [Synchronization](synchronization.md) | `mutex`, `recursive_mutex`, `rw_mutex`, `condition_variable`, `semaphore`, and `limiter` |
 | [Futex](futex.md) | The single-atomic futex layer that makes the primitives faster than Boost.Fiber |
 | [Asynchronous I/O](io.md) | File and network I/O with `io_operation`, `io_handle`, and awaiters |
 | [Futures](futures.md) | The `future<T>` API, chaining, callbacks, and `future_tool` |
@@ -55,7 +55,6 @@ The public API is exposed through the umbrella header
 | [`fast_task/task/mutex.hpp`](../include/fast_task/task/mutex.hpp:1) | `mutex`, `recursive_mutex`, `rw_mutex`, lock guards |
 | [`fast_task/task/condition_variable.hpp`](../include/fast_task/task/condition_variable.hpp:1) | `condition_variable`, `condition_variable_any` |
 | [`fast_task/task/semaphore.hpp`](../include/fast_task/task/semaphore.hpp:1) | `semaphore`, `limiter` |
-| [`fast_task/task/mutex_unify.hpp`](../include/fast_task/task/mutex_unify.hpp:1) | `mutex_unify`, `multiply_mutex` |
 | [`fast_task/task/future.hpp`](../include/fast_task/task/future.hpp:1) | `future<T>`, `future_tool` |
 | [`fast_task/task/queue.hpp`](../include/fast_task/task/queue.hpp:1) | `queue` |
 | [`fast_task/task/deadline_timer.hpp`](../include/fast_task/task/deadline_timer.hpp:1) | `deadline_timer` |

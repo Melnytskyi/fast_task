@@ -34,6 +34,7 @@ namespace fast_task {
                 return false;
             switch (pool.threads.park()) {
             case park_result::parked:
+                ensure_driver_worker_on_scale_down(pool);
                 return true;
             case park_result::no_surplus:
                 return false;
@@ -58,7 +59,10 @@ namespace fast_task {
             return false;
         if (static_cast<uint32_t>(active) >= borrower.threads.max_limit())
             return false;
-        if (pool_in_run_tasks(borrower) < active)
+        const uint32_t busy = pool_counters_enabled(borrower)
+                                  ? borrower.ops.counters.in_run(borrower)
+                                  : borrower.ops.counters.busy_count(borrower);
+        if (busy < active)
             return false;
         if (!borrower.ops.queue.has_runnable_work(borrower, nullptr))
             return false;

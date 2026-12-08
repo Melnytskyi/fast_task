@@ -70,6 +70,7 @@ namespace fast_task {
             fast_task::task task_obj;
             bool successful = false;
             bool timed_out_early = false;
+            bool suspended = false;
 
             bool await_ready() noexcept {
                 if (fast_task::is_no_deadline(time_point) || fast_task::clock::now() >= time_point) {
@@ -86,14 +87,16 @@ namespace fast_task {
                     successful = !task_obj.has_wait_timed_out();
                     return false;
                 }
+                suspended = true;
                 return true;
             }
 
             bool await_resume() noexcept {
+                state.release();
                 if (timed_out_early)
                     return false;
-                if (successful)
-                    return true;
+                if (!suspended || successful)
+                    return successful;
                 successful = !task_obj.has_wait_timed_out();
                 return successful;
             }

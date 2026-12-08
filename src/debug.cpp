@@ -270,7 +270,7 @@ namespace fast_task::debug {
                         info.created_by_is_native = false;
                     }
 
-                    switch (task_data->status.load(std::memory_order_relaxed)) {
+                    switch (task_data->get_status()) {
                     case task_object::status_e::created:
                         info.status = raw_task_info::status_e::created;
                         break;
@@ -299,7 +299,7 @@ namespace fast_task::debug {
                     info.awaked = task_data->get_awaked();
                     info.pool_assigned = task_data->get_pool_assigned();
                     info.is_sbo = task_data->get_is_sbo();
-                    info.spin_lock_locked = (task_data->state.load(std::memory_order_relaxed) & (task_object::state_f::spin_lock_locked)) != 0;
+                    info.spin_lock_locked = false;
                     info.cancellation_requested = task_data->get_cancellation_requested();
                     info.invalid_switch_caught = task_data->get_invalid_switch_caught();
                     info.completed = task_data->get_completed();
@@ -314,8 +314,8 @@ namespace fast_task::debug {
                     info.tls_info = nullptr;
                     info.waiting_tasks_ids = collect_futex_waiters(task_data, reg);
 
-                    info.awake_check = task_data->awake_check;
-                    info.pool_slot = task_data->pool_index;
+                    info.awake_check = task_data->get_awake_check();
+                    info.pool_slot = task_data->get_pool_index();
                     if (ex) {
                         info.timeout_timestamp = ex->timeout;
                         if (ex->context)
@@ -323,7 +323,7 @@ namespace fast_task::debug {
     #ifdef FT_ENABLE_PREEMPTIVE_SCHEDULER
                         info.counter_interrupt = ex->interrupt_count;
                         info.current_available_quantum_ns = static_cast<uint64_t>(ex->current_available_quantum.count());
-                        info.priority = ex->priority;
+                        info.priority = task_data->get_priority();
                         info.interrupt_data = ex->interrupt_data;
     #else
                         info.counter_interrupt = 0;
@@ -341,7 +341,7 @@ namespace fast_task::debug {
                         info.interrupt_data = 0;
                     }
 
-                    info.on_start_override = task_data->on_start_override;
+                    info.on_start_override = task_data->on_start_override.load(std::memory_order_acquire);
                     info.vtable = task_data->vtable;
                 },
                 &lambda_data

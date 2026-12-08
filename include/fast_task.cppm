@@ -1,22 +1,10 @@
-// Copyright Danyil Melnytskyi 2024-Present
+// Copyright Danyil Melnytskyi 2026-Present
 //
 // Distributed under the Boost Software License, Version 1.0.
 // (See accompanying file LICENSE or copy at
 // http://www.boost.org/LICENSE_1_0.txt)
 //
-// Optional C++20 module wrapper for the fast_task framework.
-//
-// This module is a thin facade over the classic header-based API. It does not
-// reimplement anything: it includes the public headers inside the global module
-// fragment and re-exports the public names through `export using` declarations.
-// This lets consumers write:
-//
-//     import fast_task;
-//
-// instead of:
-//
-//     #include <fast_task.hpp>
-//
+
 // The module is only built when FAST_TASK_BUILD_MODULE is enabled.
 
 module;
@@ -100,8 +88,6 @@ export namespace fast_task {
     using ::fast_task::with_timeout;
     using ::fast_task::queue;
     using ::fast_task::deadline_timer;
-    using ::fast_task::mutex_unify;
-    using ::fast_task::multiply_mutex;
 
     using ::fast_task::future;
     using ::fast_task::future_ptr;

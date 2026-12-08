@@ -1,0 +1,11 @@
+add_ft_test(test_e2e_fixed_workers test_e2e_fixed_workers.cpp)
+add_ft_test(test_e2e_counters test_e2e_counters.cpp)
+add_ft_test(test_e2e_pool_ops_matrix test_e2e_pool_ops_matrix.cpp)
+add_ft_test(test_e2e_concurrency_sync test_e2e_concurrency_sync.cpp)
+add_ft_test(test_e2e_driver_timers_lifecycle test_e2e_driver_timers_lifecycle.cpp)
+add_ft_test(test_e2e_global_config test_e2e_global_config.cpp)
+add_ft_test(test_e2e_scenarios test_e2e_scenarios.cpp)
+
+if(NOT FAST_TASK_DISABLE_IO_TESTS)
+    add_ft_test(test_e2e_io_fallback test_e2e_io_fallback.cpp)
+endif()

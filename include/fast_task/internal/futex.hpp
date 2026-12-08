@@ -52,6 +52,7 @@ namespace fast_task::futex {
     //wake_count is effective only for unlock_and_wait/unlock_and_wait_until/enter_unlock_and_wait/enter_unlock_and_wait_until waiters, if on address there other waiters, they ignore the wake_count
     size_t FT_API wake_and_requeue_on_address(void* address, size_t process_count = SIZE_MAX, size_t wake_count = 1);
     size_t FT_API wake_and_requeue_on_address(void* address, void (*pre_release)(void* address, size_t to_process, bool has_remaining), size_t process_count = SIZE_MAX, size_t wake_count = 1);
+    size_t FT_API wake_and_requeue_on_address(void* address, void (*pre_release)(void* address, size_t to_process, bool has_remaining), void (*clear_waiter)(void* address), size_t process_count = SIZE_MAX, size_t wake_count = 1);
 
     //Extracts waiters from `address` in FIFO order, invoking `select_callback` for each candidate.
     //select_callback(address, node_data, first) returns true to include the waiter and continue, or
@@ -79,6 +80,10 @@ namespace fast_task::futex {
 
     inline size_t FT_API wake_on_address(void* address, void (*pre_release)(void* address, size_t to_process, bool has_remaining), size_t count = 1) {
         return wake_and_requeue_on_address(address, pre_release, count, SIZE_MAX);
+    }
+
+    inline size_t FT_API wake_on_address(void* address, void (*pre_release)(void* address, size_t to_process, bool has_remaining), void (*clear_waiter)(void* address), size_t count = 1) {
+        return wake_and_requeue_on_address(address, pre_release, clear_waiter, count, SIZE_MAX);
     }
 
     inline size_t FT_API wake_on_address_select(void* address, void (*pre_release)(void* address, size_t to_process, bool has_remaining), bool (*select_callback)(void* address, node_data data, bool first), size_t count = 1) {
@@ -128,7 +133,8 @@ namespace fast_task::futex {
         bool (*check_callback)(void* address),
         bool (*lock_callback)(void* address, const task& task_obj, node_data),
         enter_state& state,
-        node_data key = {0}
+        node_data key = {0},
+        void (*rollback_callback)(void* address, size_t task_id, node_data) noexcept = nullptr
     );
     bool FT_API enter_wait_on_address_lock_until(
         const task& task_obj,
@@ -137,7 +143,8 @@ namespace fast_task::futex {
         bool (*lock_callback)(void* address, const task& task_obj, node_data),
         enter_state& state,
         fast_task::time_point time_point,
-        node_data key = {0}
+        node_data key = {0},
+        void (*rollback_callback)(void* address, size_t task_id, node_data) noexcept = nullptr
     );
 }
 

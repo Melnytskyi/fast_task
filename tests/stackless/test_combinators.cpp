@@ -124,3 +124,38 @@ TEST_F(CombinatorsTest, WithTimeoutSucceedsAndTimesOut) {
         EXPECT_FALSE(res.has_value());
     }
 }
+
+TEST_F(CombinatorsTest, WithTimeoutHandlesAbortedChildNoReturnValue) {
+    // Non-void child cancelled externally -> returns std::nullopt instead of leaking no_return_value
+    {
+        fast_task::manual_reset_event started;
+        auto child = [](fast_task::manual_reset_event& ev) -> fast_task::task_coro<int> {
+            ev.set();
+            co_await fast_task::this_task::async_sleep_for(std::chrono::seconds(5));
+            co_return 123;
+        }(started);
+        auto child_task = child.get_task();
+        auto wrapped = fast_task::with_timeout(std::move(child), std::chrono::seconds(5));
+        fast_task::scheduler::start(wrapped.get_task());
+        started.wait();
+        child_task.notify_cancel();
+        auto res = wrapped.sync_get();
+        EXPECT_FALSE(res.has_value());
+    }
+
+    // Void child cancelled externally -> returns false instead of leaking no_return_value
+    {
+        fast_task::manual_reset_event started;
+        auto child = [](fast_task::manual_reset_event& ev) -> fast_task::task_coro<void> {
+            ev.set();
+            co_await fast_task::this_task::async_sleep_for(std::chrono::seconds(5));
+            co_return;
+        }(started);
+        auto child_task = child.get_task();
+        auto wrapped = fast_task::with_timeout(std::move(child), std::chrono::seconds(5));
+        fast_task::scheduler::start(wrapped.get_task());
+        started.wait();
+        child_task.notify_cancel();
+        EXPECT_FALSE(wrapped.sync_get());
+    }
+}

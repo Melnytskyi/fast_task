@@ -7,8 +7,8 @@
 #include <tasks/_internal.hpp>
 
 namespace fast_task {
-    std::atomic<size_t> threads_manager::total_active_{0};
-    std::atomic<size_t> threads_manager::thread_count_{0};
+    alignas(64) std::atomic<size_t> threads_manager::total_active_{0};
+    alignas(64) std::atomic<size_t> threads_manager::thread_count_{0};
 
     void threads_manager::count_thread_launch() noexcept {
         thread_count_.fetch_add(1, std::memory_order_acq_rel);

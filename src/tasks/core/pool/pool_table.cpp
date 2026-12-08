@@ -4,7 +4,9 @@
 // (See accompanying file LICENSE or copy at
 // http://www.boost.org/LICENSE_1_0.txt)
 
+#include <chrono>
 #include <stdexcept>
+#include <thread>
 
 #include <tasks/_internal.hpp>
 
@@ -16,14 +18,45 @@ namespace fast_task {
         }
         if (index == global_pool_index) {
             auto* pool = glob.pools.slots[global_pool_index].load(std::memory_order_acquire);
-            return pool_ref(pool, false);
+            return pool_ref(pool, nullptr);
         }
-        fast_task::shared_lock guard(glob.pools.safety);
-        auto* pool = glob.pools.slots[index].load(std::memory_order_acquire);
-        if (!pool)
+        if (glob.pools.slots[index].load(std::memory_order_relaxed) == nullptr)
             return {};
-        pool->active_refs.fetch_add(1, std::memory_order_acq_rel);
-        return pool_ref(pool, true);
+        auto& rc = glob.pools.slot_refs[index].refs;
+        rc.fetch_add(1, std::memory_order_seq_cst);
+        auto* pool = glob.pools.slots[index].load(std::memory_order_seq_cst);
+        if (!pool) {
+            rc.fetch_sub(1, std::memory_order_release);
+            return {};
+        }
+        return pool_ref(pool, &rc);
+    }
+
+    pool_ref acquire_pool_ref_slot(uint32_t slot_state) noexcept {
+        if (slot_state == task_object::unassigned_pool_slot)
+            return {};
+        const uint8_t index = task_object::slot_index(slot_state);
+        const uint32_t expected_gen = task_object::slot_gen(slot_state);
+        if constexpr (pool_table_size <= 255) {
+            if (index >= pool_table_size)
+                return {};
+        }
+        if (index == global_pool_index) {
+            if (expected_gen != 0)
+                return {};
+            auto* pool = glob.pools.slots[global_pool_index].load(std::memory_order_acquire);
+            return pool_ref(pool, nullptr);
+        }
+        if (glob.pools.slots[index].load(std::memory_order_relaxed) == nullptr)
+            return {};
+        auto& entry = glob.pools.slot_refs[index];
+        entry.refs.fetch_add(1, std::memory_order_seq_cst);
+        auto* pool = glob.pools.slots[index].load(std::memory_order_seq_cst);
+        if (!pool || pool->pool_gen != expected_gen) {
+            entry.refs.fetch_sub(1, std::memory_order_release);
+            return {};
+        }
+        return pool_ref(pool, &entry.refs);
     }
 
     pool_ref acquire_implicit_pool_ref() noexcept {
@@ -33,17 +66,23 @@ namespace fast_task {
         auto* pool = glob.pools.implicit_pool.load(std::memory_order_acquire);
         if (!pool || pool->closing)
             return {};
-        pool->active_refs.fetch_add(1, std::memory_order_acq_rel);
-        return pool_ref(pool, true);
+        auto& rc = glob.pools.slot_refs[pool->pool_index].refs;
+        rc.fetch_add(1, std::memory_order_acq_rel);
+        return pool_ref(pool, &rc);
     }
 
     uint8_t allocate_pool_slot(worker_pool_storage* storage) {
         fast_task::unique_lock guard(glob.pools.safety);
         for (uint8_t i = 0; i < user_pool_count; ++i) {
-            worker_pool_storage* expected = nullptr;
-            if (glob.pools.slots[i].compare_exchange_strong(expected, storage, std::memory_order_acq_rel)) {
+            if (glob.pools.slot_draining[i].load(std::memory_order_acquire))
+                continue;
+            if (glob.pools.slots[i].load(std::memory_order_relaxed) == nullptr) {
                 storage->pool_index = i;
+                storage->pool_gen = glob.pools.slot_refs[i].gen.load(std::memory_order_relaxed);
                 storage->is_global = false;
+                glob.pools.slots[i].store(storage, std::memory_order_release);
+                if (storage->config.allow_driver_polling)
+                    glob.driver.register_driver_pool(i);
                 return i;
             }
         }
@@ -56,13 +95,30 @@ namespace fast_task {
         worker_pool_storage* released = nullptr;
         {
             fast_task::unique_lock guard(glob.pools.safety);
-            released = glob.pools.slots[index].exchange(nullptr, std::memory_order_acq_rel);
+            glob.pools.slot_draining[index].store(true, std::memory_order_relaxed);
+            glob.driver.unregister_driver_pool(index);
+            released = glob.pools.slots[index].exchange(nullptr, std::memory_order_seq_cst);
         }
         if (released) {
             if (released->config.allow_implicit_start)
                 refresh_implicit_pool();
             if (released->config.allow_dormant_sharing)
                 refresh_dormant_sharing();
+            constexpr unsigned spin_budget = 1024;
+            for (unsigned spins = 0; glob.pools.slot_refs[index].refs.load(std::memory_order_seq_cst) != 0; ++spins) {
+                if (spins < spin_budget)
+                    std::this_thread::yield();
+                else
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+        {
+            fast_task::unique_lock guard(glob.pools.safety);
+            uint32_t next_gen = (glob.pools.slot_refs[index].gen.load(std::memory_order_relaxed) + 1u) & task_object::pool_gen_mask;
+            if (next_gen == 0)
+                next_gen = 1;
+            glob.pools.slot_refs[index].gen.store(next_gen, std::memory_order_release);
+            glob.pools.slot_draining[index].store(false, std::memory_order_release);
         }
         return released;
     }
@@ -83,9 +139,7 @@ namespace fast_task {
     bool pool_pristine(const worker_pool_storage& pool) noexcept {
         if (pool.closing)
             return false;
-        if (pool.runtime.executing_tasks.load(std::memory_order_acquire) != 0)
-            return false;
-        if (pool.runtime.in_run_tasks.load(std::memory_order_acquire) != 0)
+        if (!pool.ops.counters.quiescent(pool))
             return false;
         if (pool.threads.live() != 0 || pool.threads.foreign() != 0 || pool.threads.dormant() != 0)
             return false;
@@ -98,20 +152,82 @@ namespace fast_task {
         return true;
     }
 
-    void retarget_task(task_object& t, worker_pool_storage& to) noexcept {
-        fast_task::lock_guard guard(t);
-        pool_ref from = t.get_pool_assigned() ? acquire_pool_ref(t.pool_index) : pool_ref{};
-        if (from.get() == &to) {
-            t.set_pool_assigned(true);
-            return;
+    void retarget_task(task_object& t, worker_pool_storage& to, executors_local* loc) noexcept {
+        worker_pool_storage* dest = &to;
+        pool_ref dest_guard;
+        if (!dest->is_global) {
+            if (!dest->closing.load(std::memory_order_acquire))
+                dest_guard = acquire_pool_ref_slot(dest->slot_token());
+            if (!dest_guard || dest_guard.get() != dest || dest->closing.load(std::memory_order_acquire)) {
+                dest_guard.reset();
+                dest = &global_storage();
+            }
         }
-        if (from && !t.is_created() && !t.get_completed()) {
-            to.runtime.executing_tasks.fetch_add(1, std::memory_order_acq_rel);
-            auto rem_old = from->runtime.executing_tasks.fetch_sub(1, std::memory_order_acq_rel);
-            if (rem_old == 1)
-                notify_no_tasks_waiters();
+        const uint32_t target_slot = dest->slot_token();
+        const bool to_counters = pool_counters_enabled(*dest);
+
+        uint64_t cur = t.control.load(std::memory_order_acquire);
+        uint32_t cur_slot = task_object::unassigned_pool_slot;
+        bool was_accounted = false;
+
+        for (;;) {
+            if ((cur & static_cast<uint64_t>(task_object::state_f::completed)) != 0 ||
+                task_object::extract_status(cur) == task_object::status_e::ended)
+                return;
+            if ((cur & task_object::ctrl_pool_migrating_bit) != 0) {
+                cpu_relax();
+                cur = t.control.load(std::memory_order_acquire);
+                continue;
+            }
+
+            cur_slot = task_object::extract_pool_slot(cur);
+            if (cur_slot == target_slot)
+                return;
+
+            was_accounted = (cur & static_cast<uint64_t>(task_object::state_f::exec_accounted)) != 0;
+            const auto st = task_object::extract_status(cur);
+            const bool need_counter_migration = was_accounted || (st != task_object::status_e::created && to_counters);
+
+            if (!need_counter_migration) {
+                const uint64_t next = task_object::with_pool_slot(cur, target_slot);
+                if (t.control.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire))
+                    return;
+                continue;
+            }
+
+            const uint64_t claimed = cur | task_object::ctrl_pool_migrating_bit;
+            if (t.control.compare_exchange_weak(cur, claimed, std::memory_order_acq_rel, std::memory_order_acquire))
+                break;
         }
-        t.pool_index = to.pool_index;
-        t.set_pool_assigned(true);
+
+        const bool was_assigned = (cur_slot != task_object::unassigned_pool_slot);
+        pool_ref from = was_assigned ? acquire_pool_ref_slot(cur_slot) : pool_ref{};
+        if (from.get() != dest) {
+            const bool from_counters = from && pool_counters_enabled(*from);
+            if (was_accounted) {
+                if (!loc && (to_counters || from_counters))
+                    loc = get_loc();
+                if (to_counters && (from || was_assigned))
+                    counter_add_executing(*dest, 1, loc);
+                if (from_counters)
+                    counter_add_executing(*from, -1, loc);
+            } else if (to_counters) {
+                if (!loc)
+                    loc = get_loc();
+                counter_add_executing(*dest, 1, loc);
+            }
+        }
+
+        const bool next_acc = (from.get() == dest) ? was_accounted : to_counters;
+        uint64_t cur2 = t.control.load(std::memory_order_acquire);
+        for (;;) {
+            uint64_t next2 = task_object::with_pool_slot(cur2, target_slot) & ~task_object::ctrl_pool_migrating_bit;
+            if (next_acc)
+                next2 |= static_cast<uint64_t>(task_object::state_f::exec_accounted);
+            else
+                next2 &= ~static_cast<uint64_t>(task_object::state_f::exec_accounted);
+            if (t.control.compare_exchange_weak(cur2, next2, std::memory_order_acq_rel, std::memory_order_acquire))
+                break;
+        }
     }
 }

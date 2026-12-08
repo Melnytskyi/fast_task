@@ -33,8 +33,13 @@ namespace fast_task {
     }
 
     bool recursive_mutex::try_lock() {
-        if (!mut.is_own())
-            return mut.try_lock();
+        if (!mut.is_own()) {
+            if (mut.try_lock()) {
+                recursive_count.store(0, std::memory_order_relaxed);
+                return true;
+            }
+            return false;
+        }
         uint32_t count = recursive_count.load(std::memory_order_relaxed);
         if (count == UINT32_MAX)
             return false;
@@ -43,8 +48,13 @@ namespace fast_task {
     }
 
     bool recursive_mutex::try_lock_until(fast_task::time_point time_point) {
-        if (!mut.is_own())
-            return mut.try_lock_until(time_point);
+        if (!mut.is_own()) {
+            if (mut.try_lock_until(time_point)) {
+                recursive_count.store(0, std::memory_order_relaxed);
+                return true;
+            }
+            return false;
+        }
         uint32_t count = recursive_count.load(std::memory_order_relaxed);
         if (count == UINT32_MAX)
             return false;
@@ -92,6 +102,7 @@ namespace fast_task {
     }
 
     bool recursive_mutex::enter_wait_until(const task& task, enter_state& state, fast_task::time_point time_point) {
+        get_data(task).set_time_end(false);
         size_t self_id = task.get_id();
         if ((mut.state.load(std::memory_order_relaxed) & ~native_thread_data) == self_id) {
             uint32_t count = recursive_count.load(std::memory_order_relaxed);

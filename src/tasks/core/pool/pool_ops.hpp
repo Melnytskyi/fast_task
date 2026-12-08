@@ -18,6 +18,7 @@
 
 namespace fast_task {
     struct executors_local;
+    struct worker_counter_fields;
     struct worker_pool_storage;
 
     struct FT_API_LOCAL worker_pool_ops {
@@ -40,6 +41,9 @@ namespace fast_task {
             }
             bool operator()(worker_pool_storage& pool, executors_local* loc, task_object*& out) const noexcept {
                 return fn.load(std::memory_order_acquire)(pool, loc, out);
+            }
+            bool call_relaxed(worker_pool_storage& pool, executors_local* loc, task_object*& out) const noexcept {
+                return fn.load(std::memory_order_relaxed)(pool, loc, out);
             }
         };
 
@@ -65,13 +69,36 @@ namespace fast_task {
             void (*store_flags)(worker_pool_storage&, uint32_t idx, uint8_t flags) noexcept;
             uint32_t (*active)(const worker_pool_storage&) noexcept;
             bool (*any_work)(const worker_pool_storage&) noexcept;
+            worker_counter_fields* (*counter_slot)(worker_pool_storage&, uint32_t idx) noexcept;
         } executors;
+
+        struct counter_ops {
+            size_t (*executing)(const worker_pool_storage&, int64_t threshold) noexcept;
+            uint32_t (*in_run)(const worker_pool_storage&) noexcept;
+            uint64_t (*completed)(const worker_pool_storage&) noexcept;
+            bool (*quiescent)(const worker_pool_storage&) noexcept;
+            bool (*quiescent_snapshot)(const worker_pool_storage&, uint64_t& token_out) noexcept;
+            bool (*quiescent_other_snapshot)(const worker_pool_storage&, uint32_t self_slot, bool self_has_counter_slot, uint64_t& token_out) noexcept;
+            uint32_t (*busy_count)(const worker_pool_storage&) noexcept;
+        } counters;
 
         struct balancer_ops {
             void (*arm)(worker_pool_storage&) noexcept;
             void (*run)(worker_pool_storage&) noexcept;
             uint64_t (*samples)(const worker_pool_storage&) noexcept;
         } balancer;
+
+        struct wake_ops {
+            void (*wake_work)(worker_pool_storage&) noexcept;
+            void (*wake_work_all)(worker_pool_storage&) noexcept;
+        } wake;
+
+        struct worker_ops {
+            size_t (*serve)(worker_pool_storage&, executors_local&, bool spawned) noexcept;
+            size_t (*run_batch)(worker_pool_storage&, executors_local&, size_t count, bool* retire_requested) noexcept;
+        } worker;
+
+        void (*post_hook)(worker_pool_storage&) noexcept = nullptr;
     };
 }
 

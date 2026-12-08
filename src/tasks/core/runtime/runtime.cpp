@@ -104,6 +104,8 @@ namespace fast_task {
     pool_manager::pool_manager() noexcept {
         for (auto& slot : slots)
             slot.store(nullptr, std::memory_order_relaxed);
+        for (auto& d : slot_draining)
+            d.store(false, std::memory_order_relaxed);
     }
 
     scheduler_runtime::scheduler_runtime() {
@@ -115,6 +117,7 @@ namespace fast_task {
         storage->config.name = "global";
         storage->config.allow_driver_polling = true;
         pools.slots[global_pool_index].store(storage, std::memory_order_release);
+        driver.register_driver_pool(global_pool_index);
     }
 
     scheduler_runtime::~scheduler_runtime() {
@@ -124,6 +127,7 @@ namespace fast_task {
             cpu_relax();
         alloc_globals_alive = false;
 
+        driver.unregister_driver_pool(global_pool_index);
         if (auto* storage = pools.slots[global_pool_index].exchange(nullptr, std::memory_order_acq_rel))
             storage->ops.queue.destroy(*storage);
     }

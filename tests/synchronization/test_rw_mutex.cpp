@@ -310,3 +310,34 @@ TEST_F(TaskRwMutexTest, WriterTimeoutWakesParkedReaders) {
     reader2.await_task();
     EXPECT_TRUE(reader2_acquired.load(std::memory_order_acquire));
 }
+
+TEST_F(TaskRwMutexTest, AsyncWriteLockTimeoutWakesParkedReaders) {
+    fast_task::rw_mutex rw;
+    std::atomic<bool> writer_acquired{true};
+    std::atomic<bool> reader2_acquired{false};
+
+    rw.read_lock();
+
+    auto writer = [](fast_task::rw_mutex& mut, std::atomic<bool>& acquired) -> fast_task::task_coro<void> {
+        bool ok = co_await mut.async_try_write_lock_for(std::chrono::milliseconds(20));
+        acquired.store(ok, std::memory_order_release);
+        if (ok)
+            mut.write_unlock();
+        co_return;
+    }(rw, writer_acquired);
+    fast_task::scheduler::start(writer.get_task());
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+    auto reader2 = fast_task::task::run([&] {
+        rw.read_lock();
+        reader2_acquired.store(true, std::memory_order_release);
+        rw.read_unlock();
+    });
+
+    writer->await_task();
+    EXPECT_FALSE(writer_acquired.load(std::memory_order_acquire));
+
+    rw.read_unlock();
+    reader2.await_task();
+    EXPECT_TRUE(reader2_acquired.load(std::memory_order_acquire));
+}

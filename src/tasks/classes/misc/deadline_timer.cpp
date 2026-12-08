@@ -2,16 +2,44 @@
 #include <list>
 #include <unordered_set>
 
+#include <fast_task/internal/futex.hpp>
+#include <fast_task/interrupt.hpp>
 #include <fast_task/task.hpp>
 #include <tasks/_internal.hpp>
 
 namespace fast_task {
+    namespace {
+        constexpr uint64_t DT_WAITER_BIT = 1ull;
+        constexpr uint64_t DT_SEQ_INC = 2ull;
+        thread_local uint64_t g_dt_expected_seq = 0;
+
+        void dt_release_waiter_bit(void* addr, size_t, bool has_remaining) noexcept {
+            auto& st = *reinterpret_cast<std::atomic<uint64_t>*>(addr);
+            if (has_remaining)
+                st.fetch_or(DT_WAITER_BIT, std::memory_order_release);
+            else
+                st.fetch_and(~DT_WAITER_BIT, std::memory_order_release);
+        }
+
+        bool dt_check_seq(void* addr) noexcept {
+            auto& st = *reinterpret_cast<std::atomic<uint64_t>*>(addr);
+            uint64_t cur = st.load(std::memory_order_acquire);
+            for (;;) {
+                if ((cur >> 1) != g_dt_expected_seq)
+                    return true;
+                if (st.compare_exchange_weak(cur, cur | DT_WAITER_BIT, std::memory_order_seq_cst, std::memory_order_acquire))
+                    return false;
+            }
+        }
+    }
+
     struct deadline_timer::handle {
         std::atomic_size_t usage_count{1};
-        mutex no_race;
-        condition_variable wait_cv;
+        native::spin_lock no_race;
+        std::atomic<uint64_t> wait_seq{0};
         std::atomic_size_t waiting_count{0};
         uint64_t wait_epoch = 0;
+        uint64_t pending_single_cancels = 0;
         fast_task::time_point time_point{};
         std::unordered_set<size_t> canceled_tasks;
         std::list<task> scheduled_tasks;
@@ -97,7 +125,7 @@ namespace fast_task {
         FT_DEBUG_ONLY(unregister_object(this));
         if (hh) {
             {
-                fast_task::unique_lock lock(hh->no_race);
+                fast_task::unique_lock<native::spin_lock> lock(hh->no_race);
                 hh->shutdown = true;
             }
             cancel();
@@ -109,75 +137,116 @@ namespace fast_task {
     size_t deadline_timer::cancel() {
         if (!hh)
             return 0;
-        fast_task::unique_lock lock(hh->no_race);
-        if (hh->shutdown || hh->time_point > fast_task::clock::now()) {
-            size_t res = hh->scheduled_tasks.size() + hh->sleeping_tasks.size() + hh->waiting_count.load(std::memory_order_acquire);
+        std::list<task> to_wake;
+        size_t res = 0;
+        bool has_waiters = false;
+        {
+            fast_task::unique_lock<native::spin_lock> lock(hh->no_race);
+            if (!(hh->shutdown || hh->time_point > fast_task::clock::now()))
+                return 0;
+            res = hh->scheduled_tasks.size() + hh->sleeping_tasks.size() + hh->waiting_count.load(std::memory_order_acquire);
             // cancel async_wait registrations
             for (auto& t : hh->scheduled_tasks)
                 hh->canceled_tasks.insert(t.get_id());
             hh->scheduled_tasks.clear();
-            // wake up tasks sleeping in enter_wait()
+            // collect sleeping tasks to wake outside spinlock
             for (auto& t : hh->sleeping_tasks) {
                 hh->canceled_tasks.insert(t.get_id());
-                bool should_transfer = false;
-                {
-                    fast_task::lock_guard task_guard(get_data(t));
-                    if (!get_data(t).get_time_end() && !get_data(t).get_awaked()) {
-                        get_data(t).set_awaked(true);
-                        should_transfer = true;
-                    }
-                }
-                if (should_transfer)
-                    transfer_task(std::move(t));
+                to_wake.push_back(std::move(t));
             }
             hh->sleeping_tasks.clear();
             // wake up tasks and native threads sleeping in wait()
             ++hh->wait_epoch;
-            hh->wait_cv.notify_all();
-            return res;
-        } else
-            return 0;
+            hh->pending_single_cancels = 0;
+            const uint64_t prev = hh->wait_seq.fetch_add(DT_SEQ_INC, std::memory_order_seq_cst);
+            has_waiters = (prev & DT_WAITER_BIT) != 0;
+        }
+        if (has_waiters)
+            futex::wake_on_address(&hh->wait_seq, &dt_release_waiter_bit, SIZE_MAX);
+        for (auto& t : to_wake) {
+            bool should_transfer = false;
+            {
+                auto& td = get_data(t);
+                uint64_t cur = td.control.load(std::memory_order_acquire);
+                for (;;) {
+                    if ((cur & static_cast<uint64_t>(task_object::state_f::time_end | task_object::state_f::awaked)) != 0) {
+                        should_transfer = false;
+                        break;
+                    }
+                    const uint64_t next = cur | static_cast<uint64_t>(task_object::state_f::awaked);
+                    if (td.control.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                        should_transfer = true;
+                        break;
+                    }
+                }
+            }
+            if (should_transfer)
+                transfer_task(std::move(t));
+        }
+        return res;
     }
 
     bool deadline_timer::cancel_one() {
         if (!hh)
             return false;
-        fast_task::unique_lock lock(hh->no_race);
-        if (hh->shutdown || hh->time_point > fast_task::clock::now()) {
-            if (hh->waiting_count.load(std::memory_order_acquire) > 0) {
-                hh->wait_cv.notify_one();
-                return true;
-            }
-            while (!hh->sleeping_tasks.empty()) {
-                auto t = std::move(hh->sleeping_tasks.front());
-                hh->sleeping_tasks.pop_front();
-                hh->canceled_tasks.insert(t.get_id());
-                bool should_transfer = false;
-                {
-                    fast_task::lock_guard task_guard(get_data(t));
-                    if (!get_data(t).get_time_end() && !get_data(t).get_awaked()) {
-                        get_data(t).set_awaked(true);
-                        should_transfer = true;
+        task wake_task;
+        bool wake_futex = false;
+        bool return_true = false;
+        {
+            fast_task::unique_lock<native::spin_lock> lock(hh->no_race);
+            if (hh->shutdown || hh->time_point > fast_task::clock::now()) {
+                const size_t waiters = hh->waiting_count.load(std::memory_order_acquire);
+                if (waiters > hh->pending_single_cancels) {
+                    ++hh->pending_single_cancels;
+                    const uint64_t prev = hh->wait_seq.fetch_add(DT_SEQ_INC, std::memory_order_seq_cst);
+                    wake_futex = (prev & DT_WAITER_BIT) != 0;
+                    return_true = true;
+                } else {
+                    while (!hh->sleeping_tasks.empty()) {
+                        auto t = std::move(hh->sleeping_tasks.front());
+                        hh->sleeping_tasks.pop_front();
+                        hh->canceled_tasks.insert(t.get_id());
+                        bool should_transfer = false;
+                        {
+                            auto& td = get_data(t);
+                            uint64_t cur = td.control.load(std::memory_order_acquire);
+                            for (;;) {
+                                if ((cur & static_cast<uint64_t>(task_object::state_f::time_end | task_object::state_f::awaked)) != 0) {
+                                    should_transfer = false;
+                                    break;
+                                }
+                                const uint64_t next = cur | static_cast<uint64_t>(task_object::state_f::awaked);
+                                if (td.control.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                                    should_transfer = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (should_transfer) {
+                            wake_task = std::move(t);
+                            return_true = true;
+                            break;
+                        }
+                    }
+                    if (!return_true && !hh->scheduled_tasks.empty()) {
+                        hh->canceled_tasks.insert(hh->scheduled_tasks.front().get_id());
+                        hh->scheduled_tasks.pop_front();
+                        return_true = true;
                     }
                 }
-                if (should_transfer) {
-                    transfer_task(std::move(t));
-                    return true;
-                }
-            }
-            if (!hh->scheduled_tasks.empty()) {
-                hh->canceled_tasks.insert(hh->scheduled_tasks.front().get_id());
-                hh->scheduled_tasks.pop_front();
-                return true;
             }
         }
-        return false;
+        if (wake_futex)
+            futex::wake_on_address(&hh->wait_seq, &dt_release_waiter_bit, 1);
+        if (wake_task)
+            transfer_task(std::move(wake_task));
+        return return_true;
     }
 
     void deadline_timer::async_wait(const task& t) {
         if (!hh)
             return;
-        fast_task::unique_lock lock(hh->no_race);
+        fast_task::unique_lock<native::spin_lock> lock(hh->no_race);
         if (hh->shutdown)
             return;
         if (hh->time_point <= fast_task::clock::now()) {
@@ -186,28 +255,27 @@ namespace fast_task {
         } else {
             auto timeout_time = hh->time_point;
             hh->scheduled_tasks.push_back(t);
-            scheduler::schedule_until(
-                task::create([hh = holder(hh), t, timeout_time]() mutable {
-                    bool should_start = false;
-                    {
-                        fast_task::unique_lock lock(hh->no_race);
-                        auto& st = hh->scheduled_tasks;
-                        auto sit = std::find(st.begin(), st.end(), t);
-                        if (sit != st.end())
-                            st.erase(sit);
-                        auto& ct = hh->canceled_tasks;
-                        auto cit = ct.find(t.get_id());
-                        if (cit == ct.end()) {
-                            if (!hh->shutdown && hh->time_point == timeout_time)
-                                should_start = true;
-                        } else
-                            ct.erase(cit);
-                    }
-                    if (should_start)
-                        scheduler::start(t);
-                }),
-                timeout_time
-            );
+            auto timer_task = task::create([hh = holder(hh), t, timeout_time]() mutable {
+                bool should_start = false;
+                {
+                    fast_task::unique_lock<native::spin_lock> lock(hh->no_race);
+                    auto& st = hh->scheduled_tasks;
+                    auto sit = std::find(st.begin(), st.end(), t);
+                    if (sit != st.end())
+                        st.erase(sit);
+                    auto& ct = hh->canceled_tasks;
+                    auto cit = ct.find(t.get_id());
+                    if (cit == ct.end()) {
+                        if (!hh->shutdown && hh->time_point == timeout_time)
+                            should_start = true;
+                    } else
+                        ct.erase(cit);
+                }
+                if (should_start)
+                    scheduler::start(t);
+            });
+            lock.unlock();
+            scheduler::schedule_until(std::move(timer_task), timeout_time);
         }
     }
 
@@ -215,7 +283,7 @@ namespace fast_task {
     void deadline_timer::async_wait(std::function<void(status)>&& callback) {
         if (!hh)
             return;
-        fast_task::unique_lock lock(hh->no_race);
+        fast_task::unique_lock<native::spin_lock> lock(hh->no_race);
         if (hh->shutdown) {
             lock.unlock();
             callback(status::shutdown);
@@ -230,7 +298,7 @@ namespace fast_task {
         auto scheduled = task::create([hh = holder(hh), callback = std::move(callback), timeout_time]() mutable {
             status result = status::canceled;
             {
-                fast_task::unique_lock lock(hh->no_race);
+                fast_task::unique_lock<native::spin_lock> lock(hh->no_race);
                 auto curr_task = get_loc() ? get_loc()->curr_task : task{};
                 if (curr_task) {
                     auto& st = hh->scheduled_tasks;
@@ -257,6 +325,7 @@ namespace fast_task {
             callback(result);
         });
         hh->scheduled_tasks.push_back(scheduled);
+        lock.unlock();
         scheduler::schedule_until(std::move(scheduled), timeout_time);
     }
 
@@ -268,12 +337,49 @@ namespace fast_task {
     size_t deadline_timer::expires_at(fast_task::time_point point) {
         if (!hh)
             return 0;
-        fast_task::unique_lock lock(hh->no_race);
-        hh->time_point = point;
-        hh->canceled_tasks.clear();
-        ++hh->wait_epoch;
-        size_t count = hh->scheduled_tasks.size() + hh->sleeping_tasks.size() + hh->waiting_count.load(std::memory_order_acquire);
-        hh->wait_cv.notify_all();
+        std::list<task> to_wake;
+        size_t count = 0;
+        bool has_waiters = false;
+        {
+            fast_task::unique_lock<native::spin_lock> lock(hh->no_race);
+            hh->time_point = point;
+            hh->canceled_tasks.clear();
+            count = hh->scheduled_tasks.size() + hh->sleeping_tasks.size() + hh->waiting_count.load(std::memory_order_acquire);
+            for (auto& t : hh->scheduled_tasks)
+                hh->canceled_tasks.insert(t.get_id());
+            hh->scheduled_tasks.clear();
+            for (auto& t : hh->sleeping_tasks) {
+                hh->canceled_tasks.insert(t.get_id());
+                to_wake.push_back(std::move(t));
+            }
+            hh->sleeping_tasks.clear();
+            ++hh->wait_epoch;
+            hh->pending_single_cancels = 0;
+            const uint64_t prev = hh->wait_seq.fetch_add(DT_SEQ_INC, std::memory_order_seq_cst);
+            has_waiters = (prev & DT_WAITER_BIT) != 0;
+        }
+        if (has_waiters)
+            futex::wake_on_address(&hh->wait_seq, &dt_release_waiter_bit, SIZE_MAX);
+        for (auto& t : to_wake) {
+            bool should_transfer = false;
+            {
+                auto& td = get_data(t);
+                uint64_t cur = td.control.load(std::memory_order_acquire);
+                for (;;) {
+                    if ((cur & static_cast<uint64_t>(task_object::state_f::time_end | task_object::state_f::awaked)) != 0) {
+                        should_transfer = false;
+                        break;
+                    }
+                    const uint64_t next = cur | static_cast<uint64_t>(task_object::state_f::awaked);
+                    if (td.control.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                        should_transfer = true;
+                        break;
+                    }
+                }
+            }
+            if (should_transfer)
+                transfer_task(std::move(t));
+        }
         return count;
     }
 
@@ -281,72 +387,63 @@ namespace fast_task {
         if (!hh)
             return status::shutdown;
         holder h(hh);
-        fast_task::unique_lock lock(h->no_race);
+        fast_task::unique_lock<native::spin_lock> lock(h->no_race);
         if (h->shutdown)
             return status::shutdown;
         auto timeout_time = h->time_point;
         if (timeout_time <= fast_task::clock::now())
             return status::timeouted;
 
-        auto epoch = h->wait_epoch;
+        const uint64_t epoch = h->wait_epoch;
+        if (h->waiting_count.load(std::memory_order_relaxed) == 0)
+            h->pending_single_cancels = 0;
         h->waiting_count.fetch_add(1, std::memory_order_relaxed);
         struct waiting_guard {
             std::atomic_size_t& count;
+            uint64_t& pending_single;
             ~waiting_guard() {
-                count.fetch_sub(1, std::memory_order_acq_rel);
+                if (count.fetch_sub(1, std::memory_order_acq_rel) == 1)
+                    pending_single = 0;
             }
-        } wguard{h->waiting_count};
+        } wguard{h->waiting_count, h->pending_single_cancels};
 
-        bool woken = h->wait_cv.wait_until(lock, timeout_time);
-        if (h->shutdown)
-            return status::shutdown;
-        if (woken)
-            return status::canceled;
-        if (h->wait_epoch != epoch || h->time_point != timeout_time)
-            return status::canceled;
-        return status::timeouted;
-    }
-
-    deadline_timer::status deadline_timer::wait(fast_task::unique_lock<mutex_unify>& lock) {
-        fast_task::relock_guard relock(lock);
-        return wait();
-    }
-
-    deadline_timer::status deadline_timer::wait(std::unique_lock<mutex_unify>& lock) {
-        fast_task::relock_guard relock(lock);
-        return wait();
+        for (;;) {
+            if (h->shutdown)
+                return status::shutdown;
+            if (h->wait_epoch != epoch || h->time_point != timeout_time)
+                return status::canceled;
+            if (h->pending_single_cancels > 0) {
+                --h->pending_single_cancels;
+                return status::canceled;
+            }
+            if (fast_task::clock::now() >= timeout_time)
+                return status::timeouted;
+            const uint64_t expected_seq = h->wait_seq.load(std::memory_order_acquire) >> 1;
+            lock.unlock();
+            {
+                interrupt_unsafe_region region;
+                g_dt_expected_seq = expected_seq;
+                futex::wait_on_address_until(&h->wait_seq, &dt_check_seq, timeout_time);
+            }
+            lock.lock();
+        }
     }
 
     bool deadline_timer::timed_out() {
         if (!hh)
             return false;
-        fast_task::unique_lock lock(hh->no_race);
+        fast_task::unique_lock<native::spin_lock> lock(hh->no_race);
         return hh->time_point <= fast_task::clock::now();
     }
 
     bool deadline_timer::enter_wait(const task& task, enter_state&, fast_task::time_point& out_time) {
         if (!hh)
             return true;
-        fast_task::lock_guard lock(hh->no_race);
+        fast_task::lock_guard<native::spin_lock> lock(hh->no_race);
         out_time = hh->time_point;
         if (hh->shutdown || hh->time_point <= fast_task::clock::now()) {
             return true;
         } else {
-            hh->sleeping_tasks.push_back(task);
-            fast_task::makeTimeWait_extern(task, hh->time_point);
-            return false;
-        }
-    }
-
-    bool deadline_timer::enter_wait(mutex_unify& mut, const task& task, enter_state&, fast_task::time_point& out_time) {
-        if (!hh)
-            return true;
-        fast_task::lock_guard lock(hh->no_race);
-        out_time = hh->time_point;
-        if (hh->shutdown || hh->time_point <= fast_task::clock::now()) {
-            return true;
-        } else {
-            get_data(task).set_unlock(mut);
             hh->sleeping_tasks.push_back(task);
             fast_task::makeTimeWait_extern(task, hh->time_point);
             return false;
@@ -356,7 +453,7 @@ namespace fast_task {
     deadline_timer::status deadline_timer::get_status(const task& task, fast_task::time_point timeout_time) {
         if (!hh)
             return status::shutdown;
-        fast_task::lock_guard lock(hh->no_race);
+        fast_task::lock_guard<native::spin_lock> lock(hh->no_race);
         auto& st = hh->sleeping_tasks;
         auto sit = std::find(st.begin(), st.end(), task);
         if (sit != st.end())

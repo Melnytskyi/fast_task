@@ -159,3 +159,146 @@ TEST_F(FileAsyncTest, SequentialFutureWrites) {
         EXPECT_EQ(data[3], 'D');
     });
 }
+
+TEST_F(FileAsyncTest, AppendOnReadWriteOffsetMax) {
+    run_task([&] {
+        // 1. fut_write (pwrite, leaves OS f_pos == 0) followed by fut_append on read_write
+        {
+            auto f = ff::file_handle::open(tmp_path, ff::open_mode::read_write, ff::on_open_action::always_new);
+            ASSERT_TRUE(f.is_open());
+
+            const std::string init = "FIRST_10__";
+            f.fut_write(reinterpret_cast<const uint8_t*>(init.data()), static_cast<uint32_t>(init.size()))->get();
+
+            const std::string app = "APPEND";
+            f.fut_append(reinterpret_cast<const uint8_t*>(app.data()), static_cast<uint32_t>(app.size()))->get();
+
+            EXPECT_EQ(f.size(), 16);
+            auto result = f.fut_read_at(0, 16)->get();
+            ASSERT_EQ(result.size(), 16u);
+            EXPECT_EQ(std::string(result.begin(), result.end()), "FIRST_10__APPEND");
+        }
+
+        // 2. open_exists on non-empty read_write file followed by fut_append
+        {
+            auto f = ff::file_handle::open(tmp_path, ff::open_mode::read_write, ff::on_open_action::open_exists);
+            ASSERT_TRUE(f.is_open());
+
+            const std::string tail = "_TAIL";
+            f.fut_append(reinterpret_cast<const uint8_t*>(tail.data()), static_cast<uint32_t>(tail.size()))->get();
+
+            EXPECT_EQ(f.size(), 21);
+            auto result = f.fut_read_at(0, 21)->get();
+            ASSERT_EQ(result.size(), 21u);
+            EXPECT_EQ(std::string(result.begin(), result.end()), "FIRST_10__APPEND_TAIL");
+        }
+
+        // 3. Concurrent fut_append calls on read_write file
+        {
+            auto f = ff::file_handle::open(tmp_path, ff::open_mode::read_write, ff::on_open_action::open_exists);
+            ASSERT_TRUE(f.is_open());
+
+            constexpr int N = 8;
+            std::vector<fast_task::future_ptr<void>> futs;
+            std::vector<std::string> chunks;
+            chunks.reserve(N);
+            futs.reserve(N);
+            for (int i = 0; i < N; ++i)
+                chunks.emplace_back(16, static_cast<char>('a' + i));
+            for (int i = 0; i < N; ++i)
+                futs.push_back(f.fut_append(reinterpret_cast<const uint8_t*>(chunks[i].data()), 16));
+            for (auto& fut : futs)
+                fut->get();
+
+            EXPECT_EQ(f.size(), 21 + N * 16);
+            auto prefix = f.fut_read_at(0, 21)->get();
+            EXPECT_EQ(std::string(prefix.begin(), prefix.end()), "FIRST_10__APPEND_TAIL");
+        }
+    });
+}
+
+TEST_F(FileAsyncTest, LargeAndConcurrentAsyncReadWrite) {
+    constexpr size_t TOTAL_SIZE = 256 * 1024;
+    constexpr size_t SLICE_SIZE = 8 * 1024;
+    constexpr size_t NUM_TASKS = 8;
+
+    std::vector<uint8_t> initial(TOTAL_SIZE);
+    for (size_t i = 0; i < TOTAL_SIZE; ++i)
+        initial[i] = static_cast<uint8_t>((i * 7 + 3) & 0xFF);
+
+    run_task([&] {
+        auto f = ff::file_handle::open(tmp_path, ff::open_mode::read_write, ff::on_open_action::always_new);
+        ASSERT_TRUE(f.is_open());
+
+        f.fut_write_at(0, initial.data(), static_cast<uint32_t>(initial.size()))->get();
+        EXPECT_EQ(f.size(), static_cast<int64_t>(TOTAL_SIZE));
+
+        auto slice_worker = [&](size_t tid) -> fast_task::task_coro<void> {
+            const uint64_t offset = static_cast<uint64_t>(tid * SLICE_SIZE);
+            auto read_back = co_await f.async_read_at(offset, static_cast<uint32_t>(SLICE_SIZE));
+            EXPECT_EQ(read_back.size(), SLICE_SIZE);
+            for (size_t i = 0; i < read_back.size(); ++i)
+                read_back[i] ^= static_cast<uint8_t>(0x5A ^ tid);
+            co_await f.async_write_at(offset, read_back.data(), static_cast<uint32_t>(read_back.size()));
+            auto verify = co_await f.async_read_at(offset, static_cast<uint32_t>(SLICE_SIZE));
+            EXPECT_EQ(verify, read_back);
+        };
+
+        std::vector<fast_task::task_coro<void>> coros;
+        coros.reserve(NUM_TASKS);
+        for (size_t tid = 0; tid < NUM_TASKS; ++tid) {
+            auto coro = slice_worker(tid);
+            fast_task::scheduler::start(coro.get_task());
+            coros.push_back(std::move(coro));
+        }
+
+        for (auto& c : coros)
+            c->await_task();
+    });
+}
+
+TEST_F(FileAsyncTest, CancelAndConcurrentReadWrite) {
+    constexpr size_t SLICE_SIZE = 4096;
+    constexpr size_t NUM_TASKS = 6;
+    std::vector<uint8_t> seed(SLICE_SIZE * NUM_TASKS, 0x3C);
+
+    run_task([&] {
+        auto f = ff::file_handle::open(tmp_path, ff::open_mode::read_write, ff::on_open_action::always_new);
+        ASSERT_TRUE(f.is_open());
+        f.fut_write_at(0, seed.data(), static_cast<uint32_t>(seed.size()))->get();
+
+        // Explicit co_await cancel() and destructor cancel on in-flight file operations
+        auto cancel_coro = [&]() -> fast_task::task_coro<void> {
+            {
+                auto h = f.async_read_at(0, static_cast<uint32_t>(SLICE_SIZE));
+                co_await h.cancel();
+            }
+            {
+                auto h2 = f.async_read_at(SLICE_SIZE, static_cast<uint32_t>(SLICE_SIZE));
+                // Destroy h2 without awaiting -> ~io_handle() triggers op.cancel()
+                (void)h2;
+            }
+        };
+        auto cc = cancel_coro();
+        fast_task::scheduler::start(cc.get_task());
+
+        std::vector<fast_task::task_coro<void>> workers;
+        workers.reserve(NUM_TASKS);
+        for (size_t i = 0; i < NUM_TASKS; ++i) {
+            auto w = [&](size_t idx) -> fast_task::task_coro<void> {
+                const uint64_t off = static_cast<uint64_t>(idx * SLICE_SIZE);
+                std::vector<uint8_t> payload(SLICE_SIZE, static_cast<uint8_t>(0xA0 + idx));
+                co_await f.async_write_at(off, payload.data(), static_cast<uint32_t>(payload.size()));
+                auto back = co_await f.async_read_at(off, static_cast<uint32_t>(SLICE_SIZE));
+                EXPECT_EQ(back, payload);
+            }(i);
+            fast_task::scheduler::start(w.get_task());
+            workers.push_back(std::move(w));
+        }
+
+        cc->await_task();
+        for (auto& w : workers)
+            w->await_task();
+        f.close();
+    });
+}

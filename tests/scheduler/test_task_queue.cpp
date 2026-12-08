@@ -110,3 +110,57 @@ TEST_F(TaskQueueTest, DestructionWithUnstartedTasksDoesNotDeadlock) {
     }
     EXPECT_EQ(ran.load(std::memory_order_relaxed), 0);
 }
+
+TEST_F(TaskQueueTest, RejectAlreadyScheduledStackfullTaskAcrossRegistrationApis) {
+    fast_task::scheduler::worker_pool_options opts;
+    opts.min_workers = 1;
+    opts.max_workers = 1;
+    opts.initial_workers = 1;
+    opts.fixed_workers = true;
+    fast_task::scheduler::worker_pool pool(opts);
+
+    fast_task::manual_reset_event blocker_started;
+    fast_task::manual_reset_event release_blocker;
+    auto blocker = fast_task::task::create([&] {
+        blocker_started.set();
+        release_blocker.wait();
+    });
+    pool.bind(blocker);
+    fast_task::scheduler::start(blocker);
+    blocker_started.wait();
+
+    // `scheduled_task` is stackfull (`is_on_scheduler == false`) and queued (`status == scheduled`).
+    std::atomic<int> runs{0};
+    auto scheduled_task = fast_task::task::create([&] {
+        runs.fetch_add(1, std::memory_order_relaxed);
+    });
+    pool.bind(scheduled_task);
+    fast_task::scheduler::start(scheduled_task);
+
+    auto parent = fast_task::task::create([] {});
+    EXPECT_THROW(parent.callback(scheduled_task), std::runtime_error);
+
+    fast_task::mutex mtx;
+    EXPECT_THROW(mtx.lifecycle_lock(fast_task::task(scheduled_task)), std::runtime_error);
+
+    fast_task::rw_mutex rw;
+    EXPECT_THROW(rw.lifecycle_read_lock(fast_task::task(scheduled_task)), std::runtime_error);
+    EXPECT_THROW(rw.lifecycle_write_lock(fast_task::task(scheduled_task)), std::runtime_error);
+
+    fast_task::condition_variable cv;
+    {
+        fast_task::unique_lock<fast_task::mutex> ul(mtx);
+        EXPECT_THROW(cv.callback(ul, scheduled_task), std::runtime_error);
+    }
+
+    fast_task::queue q;
+    EXPECT_THROW(q.add(scheduled_task), std::runtime_error);
+    EXPECT_FALSE(q.in_queue(scheduled_task));
+
+    EXPECT_NO_THROW(fast_task::scheduler::schedule_until(scheduled_task, fast_task::deadline_after(std::chrono::milliseconds(5))));
+
+    release_blocker.set();
+    blocker.await_task();
+    scheduled_task.await_task();
+    EXPECT_EQ(runs.load(std::memory_order_relaxed), 1);
+}

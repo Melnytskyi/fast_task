@@ -15,9 +15,10 @@ namespace fast_task {
         return loc.owner_pool ? loc.owner_pool->work_event : global_storage().work_event;
     }
 
+    template <std::memory_order Order = std::memory_order_seq_cst>
     inline bool driver_claimable(const executors_local* loc) noexcept {
-        return loc->options.allow_driver_polling &&
-               glob.driver.claim_handoff.load(std::memory_order_seq_cst) &&
+        return loc && loc->driver_polling_enabled &&
+               glob.driver.claim_handoff.load(Order) &&
                !glob.driver.driver_lock.is_locked();
     }
 }

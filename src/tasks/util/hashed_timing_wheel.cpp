@@ -596,7 +596,9 @@ namespace fast_task {
                     for (timing* t = slots_[level][slot].load(std::memory_order_acquire);
                          t;
                          t = t->wheel_next.load(std::memory_order_acquire)) {
-                        if (t->get_is_canceled())
+                        if (t->get_is_canceled() || !t->awake_task ||
+                            get_data(t->awake_task).get_awake_check() != t->check_id ||
+                            get_data(t->awake_task).is_ended())
                             continue;
                         auto tp = to_timepoint(t->wait_ticks);
                         if (tp < earliest)
@@ -621,7 +623,9 @@ namespace fast_task {
             for (timing* t = slots_[0][s].load(std::memory_order_acquire);
                  t;
                  t = t->wheel_next.load(std::memory_order_acquire)) {
-                if (t->get_is_canceled())
+                if (t->get_is_canceled() || !t->awake_task ||
+                    get_data(t->awake_task).get_awake_check() != t->check_id ||
+                    get_data(t->awake_task).is_ended())
                     continue;
                 auto tp = to_timepoint(t->wait_ticks);
                 if (tp < earliest)
@@ -641,7 +645,9 @@ namespace fast_task {
                     for (timing* t = slots_[L][slot].load(std::memory_order_acquire);
                          t;
                          t = t->wheel_next.load(std::memory_order_acquire)) {
-                        if (t->get_is_canceled())
+                        if (t->get_is_canceled() || !t->awake_task ||
+                            get_data(t->awake_task).get_awake_check() != t->check_id ||
+                            get_data(t->awake_task).is_ended())
                             continue;
                         auto tp = to_timepoint(t->wait_ticks);
                         if (tp < earliest)
@@ -665,14 +671,82 @@ namespace fast_task {
         return earliest;
     }
 
+    namespace {
+        inline bool is_timing_node_stale(const timing& t) noexcept {
+            if (t.get_is_canceled() || !t.awake_task)
+                return true;
+            const uint64_t ctrl = get_data(t.awake_task).control.load(std::memory_order_acquire);
+            return task_object::extract_awake_check(ctrl) != t.check_id ||
+                   task_object::extract_status(ctrl) == task_object::status_e::ended;
+        }
+    }
+
     bool hashed_timing_wheel::empty() const {
         for (auto& level : slots_)
             for (auto& slot : level)
-                if (slot.load(std::memory_order_relaxed))
+                if (slot.load(std::memory_order_acquire))
                     return false;
-        if (has_overflow_.load(std::memory_order_relaxed))
+        if (has_overflow_.load(std::memory_order_acquire))
             return false;
         return true;
+    }
+
+    bool hashed_timing_wheel::empty_of_live_timers() const {
+        if (empty())
+            return true;
+        std::lock_guard guard(wheel_lock_);
+        for (size_t level = 0; level < LEVELS; ++level) {
+            for (size_t slot = 0; slot < SLOTS; ++slot) {
+                for (timing* t = slots_[level][slot].load(std::memory_order_acquire);
+                     t;
+                     t = t->wheel_next.load(std::memory_order_acquire)) {
+                    if (!is_timing_node_stale(*t))
+                        return false;
+                }
+            }
+        }
+        if (has_overflow_.load(std::memory_order_acquire))
+            return false;
+        return true;
+    }
+
+    bool hashed_timing_wheel::prune_stale_and_empty() {
+        if (empty())
+            return true;
+
+        timing* to_free = nullptr;
+        bool any_live = false;
+        {
+            std::lock_guard guard(wheel_lock_);
+            for (size_t level = 0; level < LEVELS; ++level) {
+                for (size_t slot = 0; slot < SLOTS; ++slot) {
+                    if (!slots_[level][slot].load(std::memory_order_acquire))
+                        continue;
+                    timing* chain = slots_[level][slot].exchange(nullptr, std::memory_order_acq_rel);
+                    while (chain) {
+                        timing* next = chain->wheel_next.load(std::memory_order_relaxed);
+                        chain->wheel_next.store(nullptr, std::memory_order_relaxed);
+                        if (is_timing_node_stale(*chain)) {
+                            chain->wheel_next.store(to_free, std::memory_order_relaxed);
+                            to_free = chain;
+                        } else {
+                            push_slot(level, slot, chain);
+                            any_live = true;
+                        }
+                        chain = next;
+                    }
+                }
+            }
+            if (has_overflow_.load(std::memory_order_acquire))
+                any_live = true;
+        }
+        while (to_free) {
+            timing* next = to_free->wheel_next.load(std::memory_order_relaxed);
+            to_free->wheel_next.store(nullptr, std::memory_order_relaxed);
+            deallocate_node(to_free);
+            to_free = next;
+        }
+        return !any_live;
     }
 
     size_t hashed_timing_wheel::size() const {

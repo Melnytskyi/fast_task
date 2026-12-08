@@ -11,9 +11,8 @@ scheduler without any syscall.
 
 All primitives are declared in
 [`fast_task/task/mutex.hpp`](../include/fast_task/task/mutex.hpp:1),
-[`condition_variable.hpp`](../include/fast_task/task/condition_variable.hpp:1),
-[`semaphore.hpp`](../include/fast_task/task/semaphore.hpp:1), and
-[`mutex_unify.hpp`](../include/fast_task/task/mutex_unify.hpp:1).
+[`condition_variable.hpp`](../include/fast_task/task/condition_variable.hpp:1), and
+[`semaphore.hpp`](../include/fast_task/task/semaphore.hpp:1).
 
 ## Lock Guards
 
@@ -167,50 +166,15 @@ performs deadlock checks on lock acquisition. It provides `lock`, `try_lock`,
 `try_lock_until`, `try_lock_for`, `unlock`, `is_locked`, and `set_max_threshold`,
 plus async awaiters under C++20.
 
-## `mutex_unify`
+## Locking Multiple Mutexes
 
-[`mutex_unify`](../include/fast_task/task/mutex_unify.hpp:27) is a type-erased lock
-handle that can hold a reference to any supported lock type. It is used by
-[`deadline_timer`](scheduler.md#deadline_timer) and allows generic code to operate
-on different lock kinds.
-
-Supported lock types include `std::mutex`, `std::timed_mutex`,
-`std::recursive_mutex`, [`fast_task::native::mutex`](native.md#nativemutex),
-[`fast_task::native::timed_mutex`](native.md#nativetimed_mutex),
-[`fast_task::native::rw_mutex`](native.md#nativerw_mutex),
-[`fast_task::native::recursive_mutex`](native.md#nativerecursive_mutex),
-[`fast_task::native::spin_lock`](native.md#nativespin_lock),
-[`mutex`](#mutex), [`rw_mutex`](#rw_mutex), [`recursive_mutex`](#recursive_mutex),
-[`multiply_mutex`](#multiply_mutex), [`semaphore`](#semaphore), and
-[`limiter`](#limiter).
-
-Key members:
-
-| Member | Description |
-|--------|-------------|
-| [`get_type()`](../include/fast_task/task/mutex_unify.hpp:95) | Returns the held lock type. |
-| [`get_mutex()`](../include/fast_task/task/mutex_unify.hpp:99) | Returns a raw pointer to the held lock. |
-| [`lock()`](../include/fast_task/task/mutex_unify.hpp:135) / [`unlock()`](../include/fast_task/task/mutex_unify.hpp:138) | Lock/unlock the held lock. |
-| [`try_lock()`](../include/fast_task/task/mutex_unify.hpp:136) / [`try_lock_until(tp)`](../include/fast_task/task/mutex_unify.hpp:137) | Non-blocking / timed acquisition. |
-| [`relock_start()`](../include/fast_task/task/mutex_unify.hpp:140) / [`relock_end()`](../include/fast_task/task/mutex_unify.hpp:141) | Save/restore recursive lock state. |
-
-For unsupported locks such as `std::mutex`, `enter_wait` locks the mutex directly
-and returns `true`.
-
-## `multiply_mutex`
-
-[`multiply_mutex`](../include/fast_task/task/mutex_unify.hpp:169) locks several
-`mutex_unify` handles atomically:
+`mutex`, `recursive_mutex`, `rw_mutex` (exclusive mode), and `limiter` satisfy C++
+`Lockable`/`BasicLockable`, so stackful tasks and native threads can lock multiple
+mutexes safely using `std::scoped_lock` or `std::lock`:
 
 ```cpp
-fast_task::multiply_mutex mm{mutex_a, mutex_b};
-mm.lock();
-// ...
-mm.unlock();
+std::scoped_lock lock(mutex_a, mutex_b);
 ```
-
-It provides `lock`, `try_lock`, `try_lock_until`, `try_lock_for`, `unlock`, and
-async awaiters under C++20.
 
 ## Interrupt-Unsafe Regions
 

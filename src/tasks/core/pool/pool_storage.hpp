@@ -12,9 +12,9 @@
 #include <tasks/core/pool/pool.hpp>
 
 namespace fast_task {
-    void FT_API_LOCAL validate_pool_policies(scheduler::queue_policy queue, scheduler::idle_policy idle);
-    FT_API_LOCAL worker_pool_storage* construct_pool_storage(void* buffer, scheduler::queue_policy queue, scheduler::idle_policy idle, scheduler::worker_balancer balancer, bool single_worker);
-    FT_API_LOCAL worker_pool_storage* construct_global_pool_storage(void* buffer, scheduler::queue_policy queue, scheduler::idle_policy idle, scheduler::worker_balancer balancer, bool single_worker);
+    void FT_API_LOCAL validate_pool_options(const scheduler::worker_pool_options& options);
+    FT_API_LOCAL worker_pool_storage* construct_pool_storage(void* buffer, const scheduler::worker_pool_options& options);
+    FT_API_LOCAL worker_pool_storage* construct_global_pool_storage(void* buffer, const scheduler::worker_pool_options& options);
 }
 
 #endif /* FAST_TASK_CORE_POOL_STORAGE */

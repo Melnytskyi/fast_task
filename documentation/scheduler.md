@@ -416,11 +416,10 @@ fast_task::deadline_timer::status s = timer.wait(); // timeouted
 
 | Member | Description |
 |--------|-------------|
-| [`wait()`](../include/fast_task/task/deadline_timer.hpp:53) | Blocks until the timer fires |
-| [`wait(unique_lock<mutex_unify>&)`](../include/fast_task/task/deadline_timer.hpp:54) | Waits while holding a lock |
-| [`async_wait()`](../include/fast_task/task/deadline_timer.hpp:69) | Coroutine awaiter returning `status` |
-| [`async_wait(unique_lock<mutex_unify>&)`](../include/fast_task/task/deadline_timer.hpp:95) | Awaiter that releases the lock while waiting |
-| [`async_wait(std::function<void(status)>)`](../include/fast_task/task/deadline_timer.hpp:47) | Callback form |
+| [`wait()`](../include/fast_task/task/deadline_timer.hpp:52) | Blocks until the timer fires |
+| [`wait(Lock&)`](../include/fast_task/task/deadline_timer.hpp:55) | Waits while releasing and reacquiring a lock (`relock_guard`) |
+| [`async_wait()`](../include/fast_task/task/deadline_timer.hpp:71) | Coroutine awaiter returning `status` |
+| [`async_wait(std::function<void(status)>)`](../include/fast_task/task/deadline_timer.hpp:46) | Callback form |
 | [`enter_wait(...)`](../include/fast_task/task/deadline_timer.hpp:59) | Stackful-task suspension |
 
 ### Control
@@ -440,4 +439,4 @@ fast_task::deadline_timer::status s = timer.wait(); // timeouted
 - [Tasks](tasks.md) — task creation and per-task controls
 - [Architecture](architecture.md) — scheduler internals and preemption
 - [Futures](futures.md) — pool-aware future factories
-- [Synchronization](synchronization.md) — `mutex_unify` used with timers
+- [Synchronization](synchronization.md) — locks and `condition_variable` usable with timers

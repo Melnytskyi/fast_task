@@ -150,18 +150,33 @@ namespace fast_task::file {
             }
             if (should_cancel) {
                 if (util::native_workers_singleton::await_cancel_fd_all(handle)) {
-                    fast_task::unique_lock lock(mut);
-                    if (fullifed)
-                        return;
-                    fullifed = true;
-                    if (awaiter) {
-                        if (is_read && !required_full)
-                            awaiter.end_dummy([&](auto) {});
-                        else
-                            awaiter.end_dummy([&](auto data) { ((completion_struct*)data)->error = io_errors::operation_canceled; });
+                    bool was_in_flight = false;
+                    bool should_delete = false;
+                    file_manager* mgr = fm;
+                    const bool read_short = is_read && !required_full;
+                    {
+                        fast_task::unique_lock lock(mut);
+                        if (fullifed)
+                            return;
+                        was_in_flight = in_flight;
+                        in_flight = false;
+                        should_delete = destroy_on_complete;
+                        old_awaiter = std::move(awaiter);
+                        if (old_awaiter && !read_short)
+                            old_awaiter.access_dummy([&](auto data) { ((completion_struct*)data)->error = io_errors::operation_canceled; });
+                        fullifed = true;
+                        mark_completed();
+                        awaiters.notify_all();
                     }
-                    awaiters.notify_all();
-                    old_awaiter = std::move(awaiter);
+                    if (should_delete)
+                        delete this;
+                    if (was_in_flight && mgr)
+                        file_manager_end_op(mgr);
+                    if (old_awaiter)
+                        old_awaiter.end_dummy([](auto) {});
+                    old_awaiter = nullptr;
+                } else {
+                    request_cancel();
                 }
             }
         }
@@ -176,66 +191,79 @@ namespace fast_task::file {
             bool was_in_flight = false;
             bool should_delete = false;
             file_manager* mgr = fm;
+            char* buf_ptr = buffer;
+            uint32_t bytes = fullifed_bytes;
+            const bool read_op = is_read;
             task old_awaiter;
             {
                 fast_task::unique_lock lock(mut);
                 was_in_flight = in_flight;
                 in_flight = false;
-                fullifed = true;
                 should_delete = destroy_on_complete;
                 old_awaiter = std::move(awaiter);
                 if (old_awaiter) {
-                    if (is_read)
-                        old_awaiter.end_dummy([&](auto data) { auto tt = (completion_struct*)data; tt->completed_bytes = fullifed_bytes; tt->data = buffer; });
+                    if (read_op)
+                        old_awaiter.access_dummy([&](auto data) { auto tt = (completion_struct*)data; tt->completed_bytes = bytes; tt->data = buf_ptr; });
                     else
-                        old_awaiter.end_dummy([&](auto data) { auto tt = (completion_struct*)data; tt->completed_bytes = fullifed_bytes; });
+                        old_awaiter.access_dummy([&](auto data) { auto tt = (completion_struct*)data; tt->completed_bytes = bytes; });
                 }
+                fullifed = true;
+                mark_completed();
                 awaiters.notify_all();
             }
-            old_awaiter = nullptr;
             if (should_delete)
                 delete this;
             if (was_in_flight && mgr)
                 file_manager_end_op(mgr);
+            if (old_awaiter)
+                old_awaiter.end_dummy([](auto) {});
+            old_awaiter = nullptr;
         }
 
         void exception(io_errors e) {
             bool was_in_flight = false;
             bool should_delete = false;
             file_manager* mgr = fm;
+            char* buf_ptr = buffer;
+            uint32_t bytes = fullifed_bytes;
             task old_awaiter;
             {
                 fast_task::unique_lock lock(mut);
                 was_in_flight = in_flight;
                 in_flight = false;
-                fullifed = true;
-                if (awaiter) {
-                    if (fullifed_bytes) {
-                        if (is_read)
-                            awaiter.end_dummy([&](auto data) { auto tt = (completion_struct*)data; tt->completed_bytes = fullifed_bytes; tt->data = buffer; tt->error = e; });
-                        else
-                            awaiter.end_dummy([&](auto data) { auto tt = (completion_struct*)data; tt->completed_bytes = fullifed_bytes; tt->error = e; });
-                    } else
-                        awaiter.end_dummy([&](auto data) { auto tt = (completion_struct*)data; tt->error = e; });
-                }
-                awaiters.notify_all();
                 should_delete = destroy_on_complete;
                 old_awaiter = std::move(awaiter);
+                if (old_awaiter) {
+                    if (bytes) {
+                        old_awaiter.access_dummy([&](auto data) { auto tt = (completion_struct*)data; tt->completed_bytes = bytes; tt->data = buf_ptr; tt->error = e; });
+                    } else {
+                        old_awaiter.access_dummy([&](auto data) { auto tt = (completion_struct*)data; tt->error = e; });
+                    }
+                }
+                fullifed = true;
+                mark_completed();
+                awaiters.notify_all();
             }
-            old_awaiter = nullptr;
             if (should_delete)
                 delete this;
             if (was_in_flight && mgr)
                 file_manager_end_op(mgr);
+            if (old_awaiter)
+                old_awaiter.end_dummy([](auto) {});
+            old_awaiter = nullptr;
         }
 
         void resubmit() {
+            if (is_cancel_requested()) {
+                exception(io_errors::operation_canceled);
+                return;
+            }
             uint64_t new_offset = (offset == static_cast<uint64_t>(-1)) ? static_cast<uint64_t>(-1) : (offset + fullifed_bytes);
             try {
                 if (is_read)
-                    util::native_workers_singleton::post_read(this, handle, buffer + fullifed_bytes, buffer_size - fullifed_bytes, new_offset);
+                    util::native_workers_singleton::post_read_resubmit(this, handle, buffer + fullifed_bytes, buffer_size - fullifed_bytes, new_offset);
                 else
-                    util::native_workers_singleton::post_write(this, handle, buffer + fullifed_bytes, buffer_size - fullifed_bytes, new_offset);
+                    util::native_workers_singleton::post_write_resubmit(this, handle, buffer + fullifed_bytes, buffer_size - fullifed_bytes, new_offset);
             } catch (...) {
                 exception(io_errors::unknown_error);
             }
@@ -326,6 +354,10 @@ namespace fast_task::file {
                 exception(io_errors::operation_canceled);
                 return true;
             case EINTR:
+            case EAGAIN:
+#if EWOULDBLOCK != EAGAIN
+            case EWOULDBLOCK:
+#endif
                 resubmit();
                 return false;
             case ESPIPE:
@@ -405,7 +437,7 @@ namespace fast_task::file {
             std::unique_ptr<file_manager> ptr;
             ptr.reset(new file_manager{});
             ptr->_pointer_mode = _pointer_mode;
-            int mode = O_NONBLOCK;
+            int mode = O_CLOEXEC;
 
             //if(share.read)
             //    wshare_mode |= FILE_SHARE_READ;
@@ -503,7 +535,23 @@ namespace fast_task::file {
             if (_handle != -1) {
                 if (pending_ops.load(std::memory_order_acquire) > 0)
                     util::native_workers_singleton::await_cancel_fd_all(_handle);
-                {
+                auto* loc = get_loc();
+                const bool in_stackless_coro = loc && loc->is_task_thread && loc->curr_task &&
+                                               get_data(loc->curr_task).get_is_on_scheduler();
+                if (in_stackless_coro) {
+                    while (pending_ops.load(std::memory_order_acquire) > 0) {
+                        if (glob.driver.driver_lock.try_lock()) {
+                            std::unique_lock<fast_task::native::spin_lock> dguard(glob.driver.driver_lock, std::adopt_lock);
+                            if (pending_ops.load(std::memory_order_acquire) > 0)
+                                util::native_workers_singleton::poll_all(1);
+                            dguard.unlock();
+                            if (glob.driver.driver_needed())
+                                glob.driver.wake_existing_driver_no_spawn();
+                        } else {
+                            std::this_thread::yield();
+                        }
+                    }
+                } else {
                     fast_task::unique_lock lock(pending_mut);
                     while (pending_ops.load(std::memory_order_acquire) > 0)
                         pending_cv.wait(lock);

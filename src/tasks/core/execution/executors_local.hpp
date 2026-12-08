@@ -12,27 +12,32 @@
 #include <cstdint>
 #include <exception>
 
+#include <fast_task/native/spin_lock.hpp>
 #include <fast_task/shared.hpp>
 #include <fast_task/task.hpp>
 #include <tasks/core/execution/task_access.hpp>
 #include <tasks/core/pool/executor_registry.hpp>
 #include <tasks/core/pool/pool.hpp>
+#include <tasks/core/runtime/stw.hpp>
 #include <tasks/util/pcg32.hpp>
 #include <tasks/util/work_stealing_deque.hpp>
 
 namespace fast_task {
     struct FT_API_LOCAL executors_local {
         work_stealing_deque<task_object*> local_tasks{1024};
-        task_object* run_next = nullptr;
+        stw_slot stw;
 
         worker_pool_storage* owner_pool = nullptr;
 
         uint8_t pool_index = global_pool_index;
 
-        struct {
-            uint32_t completed = 0;
-            uint32_t executing = 0;
-        } batch;
+        worker_counter_fields* counter_slot = nullptr;
+        int64_t local_in_run = 0;
+        uint64_t local_completed = 0;
+        int32_t local_exec_delta = 0;
+        uint32_t local_exec_seq = 0;
+        uint32_t local_busy_seq = 0;
+        uint64_t self_suspended_no_tasks_epoch = 0;
 
         std::exception_ptr ex_ptr;
         task curr_task = nullptr;
@@ -47,6 +52,11 @@ namespace fast_task {
         bool is_task_thread : 1 = false;
         bool context_in_swap : 1 = false;
         bool yield_request : 1 = false;
+        bool is_busy : 1 = false;
+        bool self_suspended_no_tasks : 1 = false;
+        bool counters_enabled : 1 = true;
+        bool driver_polling_enabled : 1 = false;
+        bool is_spawned : 1 = false;
 
         struct {
             uint32_t last_slot = UINT32_MAX;
@@ -60,6 +70,9 @@ namespace fast_task {
         } transfer_state;
 
         fast_task::time_point pending_timer = fast_task::time_point::min();
+        native::spin_lock* pending_unlock_spin = nullptr;
+        void (*pending_post_unlock_fn)(void*) = nullptr;
+        void* pending_post_unlock_arg = nullptr;
 
         scheduler::preemption_policy& policy = options.policy;
 
@@ -81,6 +94,8 @@ namespace fast_task {
         if ((loc->slot_flags & slot_flag_nonempty) != 0)
             return;
         loc->slot_flags |= slot_flag_nonempty;
+        if (loc->counter_slot)
+            loc->counter_slot->local_nonempty.store(1, std::memory_order_release);
         publish_slot_flags(loc, base);
     }
 
@@ -88,6 +103,8 @@ namespace fast_task {
         if ((loc->slot_flags & slot_flag_nonempty) == 0)
             return;
         loc->slot_flags &= static_cast<uint8_t>(~slot_flag_nonempty);
+        if (loc->counter_slot)
+            loc->counter_slot->local_nonempty.store(0, std::memory_order_release);
         publish_slot_flags(loc, base);
     }
 }

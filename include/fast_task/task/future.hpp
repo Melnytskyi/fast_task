@@ -48,6 +48,16 @@ namespace fast_task {
                 return true;
             }
         };
+
+        struct sync_signal_guard {
+            std::shared_ptr<queued_future_sync> sync;
+            bool armed = true;
+
+            ~sync_signal_guard() {
+                if (armed && sync)
+                    sync->signal();
+            }
+        };
     }
 
     template <class T>
@@ -63,18 +73,18 @@ namespace fast_task {
         void wait_impl() {
             if (task_.is_ended())
                 return;
-            if (queued_sync) {
+            if (queued_sync)
                 queued_sync->wait();
-                return;
-            }
             task_.await_task();
         }
 
         bool wait_until_impl(fast_task::time_point time) {
             if (task_.is_ended())
                 return true;
-            if (queued_sync)
-                return queued_sync->wait_until(time);
+            if (queued_sync) {
+                if (!queued_sync->wait_until(time))
+                    return false;
+            }
             return task_.await_task_until(time);
         }
 
@@ -112,22 +122,28 @@ namespace fast_task {
             auto sync = std::make_shared<detail::queued_future_sync>();
             future_->queued_sync = sync;
             future_->task_ = task::create(
-                [fn = std::forward<FN>(fn), weak_future = std::weak_ptr<future>(future_)]() mutable {
-                    auto result = std::make_optional<T>(fn());
-                    if (auto self = weak_future.lock())
-                        self->result.emplace(std::move(*result));
+                [fn = std::forward<FN>(fn), weak_future = std::weak_ptr<future>(future_), sync]() mutable {
+                    detail::sync_signal_guard guard{sync};
+                    try {
+                        auto result = std::make_optional<T>(fn());
+                        if (auto self = weak_future.lock())
+                            self->result.emplace(std::move(*result));
+                    } catch (const task_cancellation&) {
+                        throw;
+                    } catch (...) {
+                        guard.armed = false;
+                        throw;
+                    }
                 },
-                [weak_future = std::weak_ptr<future>(future_)](const std::exception_ptr& ex) {
+                [weak_future = std::weak_ptr<future>(future_), sync](const std::exception_ptr& ex) {
                     if (auto self = weak_future.lock())
                         self->ex_ptr = ex;
+                    sync->signal();
                 }
             );
             if (pool)
                 pool->bind(future_->task_);
             queue.add(future_->task_);
-            future_->task_.callback(task::create([sync = std::move(sync)]() {
-                sync->signal();
-            }));
             return future_;
         }
 
@@ -253,6 +269,8 @@ namespace fast_task {
 
         void cancel() {
             task_.await_notify_cancel();
+            if (queued_sync)
+                queued_sync->signal();
         }
 
         bool enter_wait(const task& t, enter_state& state) {
@@ -277,18 +295,18 @@ namespace fast_task {
         void wait_impl() {
             if (task_.is_ended())
                 return;
-            if (queued_sync) {
+            if (queued_sync)
                 queued_sync->wait();
-                return;
-            }
             task_.await_task();
         }
 
         bool wait_until_impl(fast_task::time_point time) {
             if (task_.is_ended())
                 return true;
-            if (queued_sync)
-                return queued_sync->wait_until(time);
+            if (queued_sync) {
+                if (!queued_sync->wait_until(time))
+                    return false;
+            }
             return task_.await_task_until(time);
         }
 
@@ -326,22 +344,28 @@ namespace fast_task {
             auto sync = std::make_shared<detail::queued_future_sync>();
             future_->queued_sync = sync;
             future_->task_ = task::create(
-                [fn = std::forward<FN>(fn), weak_future = std::weak_ptr<future>(future_)]() mutable {
-                    fn();
-                    if (auto self = weak_future.lock())
-                        self->has_result = true;
+                [fn = std::forward<FN>(fn), weak_future = std::weak_ptr<future>(future_), sync]() mutable {
+                    detail::sync_signal_guard guard{sync};
+                    try {
+                        fn();
+                        if (auto self = weak_future.lock())
+                            self->has_result = true;
+                    } catch (const task_cancellation&) {
+                        throw;
+                    } catch (...) {
+                        guard.armed = false;
+                        throw;
+                    }
                 },
-                [weak_future = std::weak_ptr<future>(future_)](const std::exception_ptr& ex) {
+                [weak_future = std::weak_ptr<future>(future_), sync](const std::exception_ptr& ex) {
                     if (auto self = weak_future.lock())
                         self->ex_ptr = ex;
+                    sync->signal();
                 }
             );
             if (pool)
                 pool->bind(future_->task_);
             queue.add(future_->task_);
-            future_->task_.callback(task::create([sync = std::move(sync)]() {
-                sync->signal();
-            }));
             return future_;
         }
 
@@ -851,6 +875,8 @@ namespace fast_task {
             }
 
             auto await_resume() {
+                if (!t)
+                    throw std::runtime_error("Future is null.");
                 return t->take();
             }
         };
@@ -893,6 +919,8 @@ namespace fast_task {
             }
 
             auto await_resume() {
+                if (!t)
+                    throw std::runtime_error("Future is null.");
                 return t->get();
             }
         };

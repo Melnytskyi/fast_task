@@ -101,6 +101,12 @@ namespace fast_task {
         values.max_threshold.store(val, std::memory_order_release);
 
         if (val > old_max) {
+            if (val > holder_set::inline_capacity && val <= 65536) {
+                fast_task::lock_guard guard(values.lock_check_lock);
+                const size_t needed_spill = val - holder_set::inline_capacity;
+                if (values.lock_check.spilled.capacity() < needed_spill)
+                    values.lock_check.spilled.reserve(needed_spill);
+            }
             size_t added = val - old_max;
             size_t expected = values.state.load(std::memory_order_relaxed);
             while (true) {
@@ -129,11 +135,17 @@ namespace fast_task {
 
     void limiter::lock() {
         interrupt_unsafe_region region;
+        const size_t self_id = this_task::get_id();
+        {
+            fast_task::lock_guard guard(values.lock_check_lock);
+            if (values.lock_check.find(self_id) != holder_set::npos)
+                throw std::logic_error("Dead lock. task try lock already locked task limiter");
+        }
         size_t expected = values.state.load(std::memory_order_relaxed);
         while (true) {
             while ((expected & LIM_COUNT_MASK) > 0) {
                 if (values.state.compare_exchange_weak(expected, expected - 1, std::memory_order_acquire, std::memory_order_relaxed)) {
-                    check_deadlock(this_task::get_id());
+                    check_deadlock(self_id);
                     return;
                 }
             }
@@ -152,10 +164,17 @@ namespace fast_task {
     }
 
     bool limiter::try_lock() {
+        interrupt_unsafe_region region;
+        const size_t self_id = this_task::get_id();
+        {
+            fast_task::lock_guard guard(values.lock_check_lock);
+            if (values.lock_check.find(self_id) != holder_set::npos)
+                return false;
+        }
         size_t expected = values.state.load(std::memory_order_relaxed);
         while ((expected & LIM_COUNT_MASK) > 0) {
             if (values.state.compare_exchange_weak(expected, expected - 1, std::memory_order_acquire, std::memory_order_relaxed)) {
-                check_deadlock(this_task::get_id());
+                check_deadlock(self_id);
                 return true;
             }
         }
@@ -164,11 +183,17 @@ namespace fast_task {
 
     bool limiter::try_lock_until(fast_task::time_point time_point) {
         interrupt_unsafe_region region;
+        const size_t self_id = this_task::get_id();
+        {
+            fast_task::lock_guard guard(values.lock_check_lock);
+            if (values.lock_check.find(self_id) != holder_set::npos)
+                return false;
+        }
         size_t expected = values.state.load(std::memory_order_relaxed);
         while (true) {
             while ((expected & LIM_COUNT_MASK) > 0) {
                 if (values.state.compare_exchange_weak(expected, expected - 1, std::memory_order_acquire, std::memory_order_relaxed)) {
-                    check_deadlock(this_task::get_id());
+                    check_deadlock(self_id);
                     return true;
                 }
             }
@@ -218,14 +243,67 @@ namespace fast_task {
         return (values.state.load(std::memory_order_relaxed) & LIM_COUNT_MASK) == 0;
     }
 
+    void limiter::rollback_unlock(void* addr, size_t task_id) noexcept {
+        limiter* lim = limiter::from_state_addr(addr);
+        bool erased = false;
+        {
+            fast_task::lock_guard guard(lim->values.lock_check_lock);
+            size_t index = lim->values.lock_check.find(task_id);
+            if (index != holder_set::npos) {
+                lim->values.lock_check.erase(index);
+                erased = true;
+            }
+        }
+        if (erased)
+            lim->unchecked_unlock();
+    }
+
     bool limiter::enter_wait(const task& task, enter_state& state) {
         interrupt_unsafe_region region;
+        {
+            const size_t self_id = task.get_id();
+            fast_task::lock_guard guard(values.lock_check_lock);
+            if (values.lock_check.find(self_id) != holder_set::npos)
+                throw std::logic_error("Dead lock. task try lock already locked task limiter");
+            const size_t max_thresh = values.max_threshold.load(std::memory_order_relaxed);
+            if (max_thresh > holder_set::inline_capacity && max_thresh <= 65536) {
+                const size_t needed_spill = max_thresh - holder_set::inline_capacity;
+                if (values.lock_check.spilled.capacity() < needed_spill)
+                    values.lock_check.spilled.reserve(needed_spill);
+            } else if (values.lock_check.count >= holder_set::inline_capacity) {
+                const size_t needed_spill = values.lock_check.count - holder_set::inline_capacity + 16;
+                if (values.lock_check.spilled.capacity() < needed_spill)
+                    values.lock_check.spilled.reserve(needed_spill);
+            }
+        }
         auto lock_cb = [](void* addr, const fast_task::task& t, futex::node_data) -> bool {
             auto& st = *reinterpret_cast<std::atomic_size_t*>(addr);
+            auto* lim = limiter::from_state_addr(addr);
+            const size_t tid = t.get_id();
             size_t cur = st.load(std::memory_order_relaxed);
             while ((cur & LIM_COUNT_MASK) > 0) {
                 if (st.compare_exchange_weak(cur, cur - 1, std::memory_order_acquire, std::memory_order_relaxed)) {
-                    limiter::from_state_addr(addr)->check_deadlock(t.get_id());
+                    bool pushed = false;
+                    {
+                        fast_task::lock_guard guard(lim->values.lock_check_lock);
+                        if (lim->values.lock_check.find(tid) == holder_set::npos) {
+                            try {
+                                lim->values.lock_check.push(tid);
+                                pushed = true;
+                            } catch (...) {
+                                pushed = false;
+                            }
+                        }
+                    }
+                    if (!pushed) {
+                        const size_t max = lim->values.max_threshold.load(std::memory_order_relaxed);
+                        size_t c = st.load(std::memory_order_relaxed);
+                        while ((c & LIM_COUNT_MASK) < max) {
+                            if (st.compare_exchange_weak(c, c + 1, std::memory_order_release, std::memory_order_relaxed))
+                                break;
+                        }
+                        return false;
+                    }
                     return true;
                 }
             }
@@ -244,19 +322,59 @@ namespace fast_task {
             &values.state,
             &lim_enter_check_callback,
             lock_cb,
-            state
+            state,
+            {0},
+            [](void* addr, size_t tid, futex::node_data) noexcept { limiter::rollback_unlock(addr, tid); }
         );
     }
 
     bool limiter::enter_wait_until(const task& task, enter_state& state, fast_task::time_point time_point) {
         interrupt_unsafe_region region;
         get_data(task).set_time_end(false);
+        {
+            const size_t self_id = task.get_id();
+            fast_task::lock_guard guard(values.lock_check_lock);
+            if (values.lock_check.find(self_id) != holder_set::npos)
+                throw std::logic_error("Dead lock. task try lock already locked task limiter");
+            const size_t max_thresh = values.max_threshold.load(std::memory_order_relaxed);
+            if (max_thresh > holder_set::inline_capacity && max_thresh <= 65536) {
+                const size_t needed_spill = max_thresh - holder_set::inline_capacity;
+                if (values.lock_check.spilled.capacity() < needed_spill)
+                    values.lock_check.spilled.reserve(needed_spill);
+            } else if (values.lock_check.count >= holder_set::inline_capacity) {
+                const size_t needed_spill = values.lock_check.count - holder_set::inline_capacity + 16;
+                if (values.lock_check.spilled.capacity() < needed_spill)
+                    values.lock_check.spilled.reserve(needed_spill);
+            }
+        }
         auto lock_cb = [](void* addr, const fast_task::task& t, futex::node_data) -> bool {
             auto& st = *reinterpret_cast<std::atomic_size_t*>(addr);
+            auto* lim = limiter::from_state_addr(addr);
+            const size_t tid = t.get_id();
             size_t cur = st.load(std::memory_order_relaxed);
             while ((cur & LIM_COUNT_MASK) > 0) {
                 if (st.compare_exchange_weak(cur, cur - 1, std::memory_order_acquire, std::memory_order_relaxed)) {
-                    limiter::from_state_addr(addr)->check_deadlock(t.get_id());
+                    bool pushed = false;
+                    {
+                        fast_task::lock_guard guard(lim->values.lock_check_lock);
+                        if (lim->values.lock_check.find(tid) == holder_set::npos) {
+                            try {
+                                lim->values.lock_check.push(tid);
+                                pushed = true;
+                            } catch (...) {
+                                pushed = false;
+                            }
+                        }
+                    }
+                    if (!pushed) {
+                        const size_t max = lim->values.max_threshold.load(std::memory_order_relaxed);
+                        size_t c = st.load(std::memory_order_relaxed);
+                        while ((c & LIM_COUNT_MASK) < max) {
+                            if (st.compare_exchange_weak(c, c + 1, std::memory_order_release, std::memory_order_relaxed))
+                                break;
+                        }
+                        return false;
+                    }
                     return true;
                 }
             }
@@ -276,7 +394,9 @@ namespace fast_task {
             &lim_enter_check_callback,
             lock_cb,
             state,
-            time_point
+            time_point,
+            {0},
+            [](void* addr, size_t tid, futex::node_data) noexcept { limiter::rollback_unlock(addr, tid); }
         );
     }
 }

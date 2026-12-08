@@ -35,11 +35,15 @@ namespace fast_task {
             void* wait_address;
             node_type type;
             bool needs_awake_check : 1 = false;
+            bool is_timed_wait : 1 = false;
             bool in_bucket : 1 = false;
+            bool lock_acquired : 1 = false;
             uint8_t node_data : 6;
             uint16_t awake_check = 0;
             std::atomic_uint32_t native_wake;
             task waiter;
+            task_object* waiter_obj = nullptr;
+            size_t owner_task_id = 0;
 
             union {
                 void* next_wait_addr;
@@ -50,6 +54,8 @@ namespace fast_task {
                 bool (*next_wait_addr_check_callback)(void*, bool mark_request);
                 bool (*lock_callback)(void*, const task& task_obj, futex::node_data);
             };
+
+            void (*rollback_callback)(void* address, size_t task_id, futex::node_data) noexcept = nullptr;
         };
 
         struct alignas(hardware_destructive_interference_size) bucket {

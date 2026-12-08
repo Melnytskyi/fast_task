@@ -119,3 +119,36 @@ TEST_F(FutureBasicTest, WhenReadySurvivesDroppingFuturePtr) {
     EXPECT_TRUE(callback_ran);
     EXPECT_EQ(observed, 123);
 }
+
+TEST_F(FutureBasicTest, QueuedFutureStartStressNoCallbackRace) {
+    fast_task::queue q(4);
+    q.enable();
+
+    for (int i = 0; i < 200; ++i) {
+        auto fi = fast_task::future<int>::start(q, [i] { return i * 2; });
+        auto fv = fast_task::future<void>::start(q, [] {});
+        EXPECT_EQ(fi->get(), i * 2);
+        fv->get();
+        EXPECT_TRUE(fi->is_ready());
+        EXPECT_TRUE(fv->is_ready());
+    }
+
+    auto f_ex = fast_task::future<int>::start(q, []() -> int {
+        throw std::runtime_error("queued_boom");
+    });
+    EXPECT_THROW((void)f_ex->get(), std::runtime_error);
+}
+
+TEST_F(FutureBasicTest, NullFuturePtrAwaitThrowsInsteadOfCrashing) {
+    auto coro = []() -> fast_task::task_coro<void> {
+        fast_task::future_ptr<int> empty_int;
+        fast_task::future_ptr<void> empty_void;
+        EXPECT_THROW((void)co_await empty_int, std::runtime_error);
+        EXPECT_THROW((void)co_await std::move(empty_int), std::runtime_error);
+        EXPECT_THROW(co_await empty_void, std::runtime_error);
+        EXPECT_THROW(co_await std::move(empty_void), std::runtime_error);
+        co_return;
+    }();
+    fast_task::scheduler::start(coro.get_task());
+    coro->await_task();
+}

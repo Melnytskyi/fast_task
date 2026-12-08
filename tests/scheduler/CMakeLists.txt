@@ -9,11 +9,20 @@ add_ft_test(test_pool_affinity        test_pool_affinity.cpp)
 add_ft_test(test_pool_dormant         test_pool_dormant.cpp)
 add_ft_test(test_pool_balancer        test_pool_balancer.cpp)
 add_ft_test(test_global_pool_config   test_global_pool_config.cpp)
+add_ft_test(test_pool_options_and_ops test_pool_options_and_ops.cpp)
+add_ft_test(test_sharded_counters     test_sharded_counters.cpp)
+add_ft_test(test_task_object_lock_and_wake test_task_object_lock_and_wake.cpp)
 # Reaches the private headers under src/ to unit-test the S1 eventcount itself.
 add_ft_test(test_scheduler_event      test_scheduler_event.cpp ${CMAKE_SOURCE_DIR}/src)
+add_ft_test(test_driver_context       test_driver_context.cpp ${CMAKE_SOURCE_DIR}/src)
+add_ft_test(test_stw_slots            test_stw_slots.cpp ${CMAKE_SOURCE_DIR}/src)
 # src/tasks/core/notify/event.hpp pads the eventcount to the cache line size, which
 # triggers -Winterference-size; the library target suppresses it in
 # cmake/CompilerOptions.cmake for exactly the same reason.
 if(NOT MSVC)
   target_compile_options(test_scheduler_event PRIVATE -Wno-interference-size)
+  target_compile_options(test_driver_context PRIVATE -Wno-interference-size)
+  target_compile_options(test_stw_slots PRIVATE -Wno-interference-size)
 endif()
+target_link_libraries(test_driver_context PRIVATE fast_task_flags fast_task_dependencies)
+target_link_libraries(test_stw_slots PRIVATE fast_task_flags fast_task_dependencies)

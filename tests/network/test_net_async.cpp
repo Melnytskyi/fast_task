@@ -311,3 +311,186 @@ TEST_F(NetAsyncTest, SafeAsyncResolveLoopback) {
 
     EXPECT_TRUE(get_coro_result(coro));
 }
+
+TEST_F(NetAsyncTest, TcpConcurrentEchoBurst) {
+    run_task([&] {
+        auto listener = tcp_listener::bind(address("127.0.0.1", 0));
+        ASSERT_TRUE(listener.has_value());
+        uint16_t port = listener->local_address().port();
+
+        constexpr int CLIENTS = 8;
+        constexpr int MSGS_PER_CLIENT = 16;
+
+        auto handle_client = [](tcp_socket sock) -> ft::task_coro<void> {
+            std::array<uint8_t, 256> buf{};
+            while (true) {
+                int32_t n = co_await sock.async_recv(std::span(buf));
+                if (n <= 0)
+                    break;
+                int32_t off = 0;
+                while (off < n) {
+                    int32_t sn = co_await sock.async_send(
+                        std::span<const uint8_t>{buf.data() + off, static_cast<size_t>(n - off)}
+                    );
+                    if (sn <= 0)
+                        break;
+                    off += sn;
+                }
+            }
+            co_await sock.async_close();
+        };
+
+        auto accept_loop = [&]() -> ft::task_coro<bool> {
+            std::vector<ft::task_coro<void>> handlers;
+            handlers.reserve(CLIENTS);
+            for (int c = 0; c < CLIENTS; ++c) {
+                auto conn = co_await listener->async_accept();
+                if (!conn.has_value())
+                    co_return false;
+                auto h = handle_client(std::move(*conn));
+                ft::scheduler::start(h.get_task());
+                handlers.push_back(std::move(h));
+            }
+            for (auto& h : handlers)
+                co_await h;
+            co_return true;
+        };
+
+        auto srv_coro = accept_loop();
+        ft::scheduler::start(srv_coro.get_task());
+
+        auto run_client = [&](int c) -> ft::task_coro<bool> {
+            auto sock = co_await tcp_socket::async_connect(address("127.0.0.1", port));
+            if (!sock.has_value())
+                co_return false;
+            for (int m = 0; m < MSGS_PER_CLIENT; ++m) {
+                const std::string msg = "c" + std::to_string(c) + "_m" + std::to_string(m);
+                int32_t sent = 0;
+                while (sent < static_cast<int32_t>(msg.size())) {
+                    int32_t n = co_await sock->async_send(
+                        std::span<const uint8_t>{
+                            reinterpret_cast<const uint8_t*>(msg.data() + sent),
+                            msg.size() - static_cast<size_t>(sent)
+                        }
+                    );
+                    if (n <= 0)
+                        co_return false;
+                    sent += n;
+                }
+                std::string reply(msg.size(), '\0');
+                int32_t recvd = 0;
+                while (recvd < static_cast<int32_t>(msg.size())) {
+                    int32_t n = co_await sock->async_recv(
+                        std::span<uint8_t>{
+                            reinterpret_cast<uint8_t*>(reply.data() + recvd),
+                            reply.size() - static_cast<size_t>(recvd)
+                        }
+                    );
+                    if (n <= 0)
+                        co_return false;
+                    recvd += n;
+                }
+                if (reply != msg)
+                    co_return false;
+            }
+            co_await sock->async_close();
+            co_return true;
+        };
+
+        std::vector<ft::task_coro<bool>> client_coros;
+        client_coros.reserve(CLIENTS);
+        for (int c = 0; c < CLIENTS; ++c) {
+            auto cli = run_client(c);
+            ft::scheduler::start(cli.get_task());
+            client_coros.push_back(std::move(cli));
+        }
+
+        for (auto& cli : client_coros) {
+            cli->await_task();
+            EXPECT_TRUE(get_coro_result(cli));
+        }
+        srv_coro->await_task();
+        EXPECT_TRUE(get_coro_result(srv_coro));
+        listener->close();
+    });
+}
+
+TEST_F(NetAsyncTest, TcpConcurrentRecvAndSendSameSocket) {
+    constexpr size_t TOTAL_BYTES = 64 * 1024;
+    constexpr size_t CHUNK_SIZE = 1024;
+
+    std::vector<uint8_t> c2s_data(TOTAL_BYTES);
+    std::vector<uint8_t> s2c_data(TOTAL_BYTES);
+    for (size_t i = 0; i < TOTAL_BYTES; ++i) {
+        c2s_data[i] = static_cast<uint8_t>((i + 17) & 0xFF);
+        s2c_data[i] = static_cast<uint8_t>((i * 3 + 91) & 0xFF);
+    }
+
+    run_task([&] {
+        auto listener = tcp_listener::bind(address("127.0.0.1", 0));
+        ASSERT_TRUE(listener.has_value());
+        uint16_t port = listener->local_address().port();
+
+        std::optional<tcp_socket> server_sock;
+        auto accept_fn = [&]() -> ft::task_coro<void> {
+            server_sock = co_await listener->async_accept();
+        };
+        auto acceptor = accept_fn();
+        ft::scheduler::start(acceptor.get_task());
+
+        auto client_sock = tcp_socket::connect(address("127.0.0.1", port));
+        ASSERT_TRUE(client_sock.has_value());
+        acceptor->await_task();
+        ASSERT_TRUE(server_sock.has_value());
+        listener->close();
+
+        auto make_reader = [&](tcp_socket& sock) -> ft::task_coro<std::vector<uint8_t>> {
+            std::vector<uint8_t> out;
+            out.reserve(TOTAL_BYTES);
+            std::array<uint8_t, 4096> buf{};
+            while (out.size() < TOTAL_BYTES) {
+                const size_t want = std::min(buf.size(), TOTAL_BYTES - out.size());
+                int32_t n = co_await sock.async_recv(std::span<uint8_t>{buf.data(), want});
+                if (n <= 0)
+                    break;
+                out.insert(out.end(), buf.begin(), buf.begin() + n);
+            }
+            co_return out;
+        };
+
+        auto make_writer = [&](tcp_socket& sock, const std::vector<uint8_t>& src) -> ft::task_coro<bool> {
+            size_t sent = 0;
+            while (sent < src.size()) {
+                const size_t step = std::min(CHUNK_SIZE, src.size() - sent);
+                int32_t n = co_await sock.async_send(std::span<const uint8_t>{src.data() + sent, step});
+                if (n <= 0)
+                    co_return false;
+                sent += static_cast<size_t>(n);
+            }
+            co_return true;
+        };
+
+        auto srv_reader = make_reader(*server_sock);
+        auto cli_reader = make_reader(*client_sock);
+        auto srv_writer = make_writer(*server_sock, s2c_data);
+        auto cli_writer = make_writer(*client_sock, c2s_data);
+
+        ft::scheduler::start(srv_reader.get_task());
+        ft::scheduler::start(cli_reader.get_task());
+        ft::scheduler::start(srv_writer.get_task());
+        ft::scheduler::start(cli_writer.get_task());
+
+        srv_writer->await_task();
+        cli_writer->await_task();
+        srv_reader->await_task();
+        cli_reader->await_task();
+
+        EXPECT_TRUE(get_coro_result(srv_writer));
+        EXPECT_TRUE(get_coro_result(cli_writer));
+        EXPECT_EQ(get_coro_result(srv_reader), c2s_data);
+        EXPECT_EQ(get_coro_result(cli_reader), s2c_data);
+
+        client_sock->close();
+        server_sock->close();
+    });
+}

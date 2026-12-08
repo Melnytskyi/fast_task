@@ -67,7 +67,9 @@ namespace fast_task {
                 }
             }
 
-            void await_resume() noexcept {}
+            void await_resume() noexcept {
+                state.release();
+            }
         };
 
         template <class Event>
@@ -77,6 +79,7 @@ namespace fast_task {
             fast_task::time_point deadline;
             task task_obj;
             bool acquired = false;
+            bool suspended = false;
 
             bool await_ready() noexcept {
                 if (ev.try_wait()) {
@@ -101,12 +104,14 @@ namespace fast_task {
                     acquired = !task_obj.has_wait_timed_out();
                     return false;
                 }
+                suspended = true;
                 return true;
             }
 
             bool await_resume() noexcept {
-                if (acquired)
-                    return true;
+                state.release();
+                if (!suspended || acquired)
+                    return acquired;
                 return !task_obj || !task_obj.has_wait_timed_out();
             }
         };
@@ -188,6 +193,7 @@ namespace fast_task {
         }
 
         bool enter_wait_until(const task& t, enter_state& state, fast_task::time_point time_point) {
+            t.reset_awake();
             if (is_set())
                 return true;
             return futex::enter_wait_on_address_until(t, &state_, &check_set, state, time_point);
@@ -243,6 +249,13 @@ namespace fast_task {
                     return true;
             }
             return false;
+        }
+
+        static void rollback_set(void* addr, size_t, futex::node_data) noexcept {
+            auto& st = *reinterpret_cast<std::atomic<uint8_t>*>(addr);
+            uint8_t prev = st.fetch_or(detail::event_set_bit, std::memory_order_acq_rel);
+            if ((prev & detail::event_waiter_bit) != 0)
+                futex::wake_on_address(&st, detail::event_release_waiter_bit, 1);
         }
 
     public:
@@ -305,13 +318,14 @@ namespace fast_task {
         bool enter_wait(const task& t, enter_state& state) {
             if (try_wait())
                 return true;
-            return futex::enter_wait_on_address_lock(t, &state_, &check_set, &claim_set, state);
+            return futex::enter_wait_on_address_lock(t, &state_, &check_set, &claim_set, state, {0}, &rollback_set);
         }
 
         bool enter_wait_until(const task& t, enter_state& state, fast_task::time_point time_point) {
+            t.reset_awake();
             if (try_wait())
                 return true;
-            return futex::enter_wait_on_address_lock_until(t, &state_, &check_set, &claim_set, state, time_point);
+            return futex::enter_wait_on_address_lock_until(t, &state_, &check_set, &claim_set, state, time_point, {0}, &rollback_set);
         }
 
 #if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)

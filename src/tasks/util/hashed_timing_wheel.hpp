@@ -204,6 +204,8 @@ namespace fast_task {
         fast_task::time_point next_deadline() const;
 
         bool empty() const;
+        bool empty_of_live_timers() const;
+        bool prune_stale_and_empty();
         size_t size() const;
 
         template <typename F>

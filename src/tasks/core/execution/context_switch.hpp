@@ -11,6 +11,7 @@
 
 #include <boost/context/continuation.hpp>
 
+#include <fast_task/native/spin_lock.hpp>
 #include <fast_task/shared.hpp>
 #include <fast_task/task.hpp>
 
@@ -21,8 +22,7 @@ namespace fast_task {
     std::chrono::nanoseconds FT_API_LOCAL init_quantum(task_priority priority);
 
     void FT_API_LOCAL swapCtx();
-    void FT_API_LOCAL swapCtxRelock(const mutex_unify& mut0);
-    void FT_API_LOCAL swapCtxUnlock(const mutex_unify& mut0);
+    void FT_API_LOCAL swapCtxUnlock(native::spin_lock& lock);
     boost::context::continuation FT_API_LOCAL context_exec(boost::context::continuation&& sink);
     boost::context::continuation FT_API_LOCAL context_ex_handle(boost::context::continuation&& sink);
     bool FT_API_LOCAL checkCancellation() noexcept;

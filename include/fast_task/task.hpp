@@ -16,7 +16,6 @@
     #include "task/future.hpp"
     #include "task/latch.hpp"
     #include "task/mutex.hpp"
-    #include "task/mutex_unify.hpp"
     #include "task/once.hpp"
     #include "task/oneshot.hpp"
     #include "task/parallel.hpp"

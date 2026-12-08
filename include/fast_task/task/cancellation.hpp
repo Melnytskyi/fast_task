@@ -311,7 +311,16 @@ namespace fast_task {
         cancellation_source(const cancellation_source&) = delete;
         cancellation_source& operator=(const cancellation_source&) = delete;
         cancellation_source(cancellation_source&&) noexcept = default;
-        cancellation_source& operator=(cancellation_source&&) noexcept = default;
+        cancellation_source& operator=(cancellation_source&& other) noexcept {
+            if (this != &other) {
+                if (parent_state_ && parent_node_)
+                    parent_state_->unregister_node(parent_node_.get());
+                state_ = std::move(other.state_);
+                parent_state_ = std::move(other.parent_state_);
+                parent_node_ = std::move(other.parent_node_);
+            }
+            return *this;
+        }
 
         ~cancellation_source() noexcept {
             if (parent_state_ && parent_node_)

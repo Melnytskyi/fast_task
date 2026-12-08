@@ -74,7 +74,7 @@ namespace fast_task {
                 ->arena_offset_pages = static_cast<uint16_t>((page_base - arena_base) >> 12);
 #ifndef NDEBUG
             reinterpret_cast<fast_task::task_object*>(node)
-                ->status.store(fast_task::task_object::status_e::released, std::memory_order_relaxed);
+                ->control.store(0, std::memory_order_relaxed);
 #endif
             node->next.store(head, std::memory_order_relaxed);
             head = node;
@@ -119,7 +119,7 @@ namespace fast_task {
 #ifndef NDEBUG
             for (size_t i = 0; i < a->size; i += 128) {
                 auto obj = reinterpret_cast<fast_task::task_object*>(static_cast<std::byte*>(a->base) + i);
-                assert(obj->status.load(std::memory_order_relaxed) == fast_task::task_object::status_e::released && "The arena is still used");
+                assert(obj->is_released() && "The arena is still used");
             }
 #endif
             os_free(a, a->size + 128);
@@ -236,7 +236,7 @@ namespace fast_task {
     void tl_task_alloc_cache::deallocate(task_object* p) {
         auto* node = reinterpret_cast<global_task_allocator::free_node*>(p);
 #ifndef NDEBUG
-        p->status.store(fast_task::task_object::status_e::released, std::memory_order_relaxed);
+        p->set_status(fast_task::task_object::status_e::released);
 #endif
         node->next.store(free_list, std::memory_order_relaxed);
         free_list = node;

@@ -202,6 +202,7 @@ TEST(PoolBalancer, TransferKeepsAccountingBalanced) {
     EXPECT_TRUE(eventually([&a] { return a.stats().executing_tasks == 0; }));
     EXPECT_TRUE(eventually([&a] { return a.stats().completed_tasks == 1; }));
     gated.await_task();
+    EXPECT_TRUE(a.wait_idle(fast_task::clock::now() + std::chrono::seconds(5)));
 
     std::atomic<fast_task::scheduler::worker_pool*> where{nullptr};
     auto mover = fast_task::task::create([&where, &b] {
@@ -214,6 +215,7 @@ TEST(PoolBalancer, TransferKeepsAccountingBalanced) {
 
     EXPECT_EQ(where.load(), &b);
     EXPECT_EQ(a.stats().executing_tasks, 0u);
+    EXPECT_TRUE(b.wait_idle(fast_task::clock::now() + std::chrono::seconds(5)));
     EXPECT_TRUE(eventually([&b] { return b.stats().executing_tasks == 0; }));
     EXPECT_TRUE(eventually([&b] { return b.stats().completed_tasks == 1; }));
 

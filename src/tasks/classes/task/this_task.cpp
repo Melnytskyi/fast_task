@@ -41,11 +41,15 @@ namespace fast_task::this_task {
 
     void the_coroutine_ended(const task& task) noexcept {
         if (task) {
-            {
-                fast_task::lock_guard guard(get_data(task));
-                get_data(task).set_is_restartable(false);
-            }
-            get_data(task).end_of_life_notify();
+            auto* loc = get_loc();
+            auto& data = get_data(task);
+            uint32_t acc_pool_slot = task_object::unassigned_pool_slot;
+            const bool claimed = data.claim_completion_for_end(&acc_pool_slot);
+            if (claimed && acc_pool_slot != task_object::unassigned_pool_slot)
+                task_mark_completed(data, loc, acc_pool_slot, false);
+            data.publish_ended_and_notify(false, true);
+            if (claimed && acc_pool_slot != task_object::unassigned_pool_slot)
+                task_notify_completed(loc, acc_pool_slot);
         }
     }
 
@@ -67,7 +71,7 @@ namespace fast_task::this_task {
             return false;
         if (!target_data.get_is_on_scheduler())
             return false;
-        if (target_data.get_pool_assigned() && target_data.pool_index != loc->pool_index)
+        if (target_data.get_pool_assigned() && target_data.get_pool_slot() != loc->owner_pool->slot_token())
             return false;
 
 #if FT_TASK_TRANSFERS_LIMIT > 0
@@ -75,13 +79,20 @@ namespace fast_task::this_task {
             return false;
 #endif
         {
-            fast_task::lock_guard guard(target_data);
-            if (!(target_data.is_created() ||
-                  (target_data.is_suspended() && target_data.get_is_restartable())))
-                return false;
-            if (target_data.is_created())
+            bool was_created = false;
+            uint64_t cur = target_data.control.load(std::memory_order_acquire);
+            for (;;) {
+                const auto st = task_object::extract_status(cur);
+                const bool restartable = (cur & static_cast<uint64_t>(task_object::state_f::is_restartable)) != 0;
+                if (!(st == task_object::status_e::created || (st == task_object::status_e::suspended && restartable)))
+                    return false;
+                was_created = (st == task_object::status_e::created);
+                const uint64_t next = task_object::with_status(cur, task_object::status_e::scheduled);
+                if (target_data.control.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire))
+                    break;
+            }
+            if (was_created)
                 task_mark_created(target_data);
-            target_data.set_status(task_object::status_e::scheduled);
         }
 #if FT_TASK_TRANSFERS_LIMIT > 0
         ++loc->transfer_state.transfers;
@@ -102,7 +113,7 @@ namespace fast_task::this_task {
         if (!loc || !loc->curr_task)
             throw invalid_context{};
         auto& target = scheduler::storage_of(target_pool);
-        if (loc->pool_index == target.pool_index)
+        if (loc->owner_pool == &target)
             return;
         if (get_data(loc->curr_task).get_is_on_scheduler())
             throw std::logic_error("this_task::switch_to: a stackless coroutine cannot change pools while it runs");

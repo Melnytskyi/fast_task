@@ -23,7 +23,14 @@ namespace fast_task {
     }
 
     struct FT_API_LOCAL pool_manager {
+        struct alignas(64) slot_ref_entry {
+            std::atomic<uint32_t> refs{0};
+            std::atomic<uint32_t> gen{1};
+        };
+
         std::array<std::atomic<worker_pool_storage*>, pool_table_size> slots;
+        std::array<slot_ref_entry, pool_table_size> slot_refs{};
+        std::array<std::atomic<bool>, pool_table_size> slot_draining{};
         alignas(64) std::byte global_storage_buffer[worker_pool_storage_size];
 
         std::atomic<scheduler::worker_pool*> global_handle{nullptr};

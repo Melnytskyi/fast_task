@@ -28,6 +28,8 @@ namespace fast_task {
             std::atomic_size_t max_threshold;
         } values;
 
+        static void rollback_release(void* state_addr) noexcept;
+
     public:
         semaphore();
         ~semaphore();
@@ -67,7 +69,6 @@ namespace fast_task {
     //same as semaphore but with checks
     class FT_API limiter {
         friend struct debug::_debug_collect;
-        friend class mutex_unify;
 
         struct holder_set {
             static constexpr size_t inline_capacity = 32;
@@ -121,6 +122,7 @@ namespace fast_task {
         void check_deadlock(size_t lock_id);
         static ptrdiff_t state_to_limiter_offset(const limiter* self = nullptr) noexcept;
         static limiter* from_state_addr(void* addr) noexcept;
+        static void rollback_unlock(void* state_addr, size_t task_id) noexcept;
 
     public:
         limiter();

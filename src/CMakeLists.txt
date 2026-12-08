@@ -36,3 +36,15 @@ target_include_directories(fast_task PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}>
   $<INSTALL_INTERFACE:include>
 )
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  if(NOT VALGRIND_INCLUDE_DIR OR NOT EXISTS "${VALGRIND_INCLUDE_DIR}/valgrind/valgrind.h")
+    target_include_directories(fast_task PRIVATE
+      $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/third_party/valgrind-stubs>
+    )
+  endif()
+  if(FAST_TASK_ENABLE_IO_URING)
+    target_compile_definitions(fast_task PRIVATE FT_ENABLE_IO_URING=1)
+  else()
+    target_compile_definitions(fast_task PRIVATE FT_ENABLE_IO_URING=0)
+  endif()
+endif()

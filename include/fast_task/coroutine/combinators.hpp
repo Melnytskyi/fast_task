@@ -258,6 +258,14 @@ namespace fast_task {
                     co_return false;
                 else
                     co_return std::nullopt;
+            } catch (const no_return_value&) {
+                if (child.is_cancellation_requested() || fast_task::is_no_deadline(dl) || fast_task::clock::now() >= dl) {
+                    if constexpr (std::is_void_v<T>)
+                        co_return false;
+                    else
+                        co_return std::nullopt;
+                }
+                throw;
             }
         }(std::move(coro), deadline);
         return wrapper;

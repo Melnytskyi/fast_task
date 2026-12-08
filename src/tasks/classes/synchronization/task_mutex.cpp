@@ -36,6 +36,27 @@ namespace fast_task {
             }
             return false;
         }
+
+        void mutex_enter_rollback_callback(void* addr, size_t task_id, futex::node_data) noexcept {
+            auto& state = *reinterpret_cast<std::atomic_size_t*>(addr);
+            size_t cached = state.load(std::memory_order_relaxed);
+            if ((cached & OWNER_MASK) != task_id)
+                return;
+            if (cached == task_id) {
+                size_t expected = task_id;
+                if (state.compare_exchange_strong(expected, UNLOCKED, std::memory_order_release, std::memory_order_relaxed))
+                    return;
+            }
+            futex::wake_on_address(
+                &state,
+                [](void* a, size_t, bool has_remaining) {
+                    reinterpret_cast<std::atomic_size_t*>(a)->store(has_remaining ? HAS_WAITER : UNLOCKED, std::memory_order_release);
+                },
+                [](void* a) {
+                    reinterpret_cast<std::atomic_size_t*>(a)->fetch_and(OWNER_MASK, std::memory_order_release);
+                }
+            );
+        }
     }
 
     void mutex::transfer_ownership(size_t to_owner) {
@@ -159,9 +180,15 @@ namespace fast_task {
             if (state.compare_exchange_strong(self_id, UNLOCKED, std::memory_order_release, std::memory_order_relaxed))
                 return;
 
-        futex::wake_on_address(&state, [](void* addr, size_t, bool has_remaining) {
-            reinterpret_cast<std::atomic_size_t*>(addr)->store(has_remaining ? HAS_WAITER : UNLOCKED, std::memory_order_release);
-        });
+        futex::wake_on_address(
+            &state,
+            [](void* addr, size_t, bool has_remaining) {
+                reinterpret_cast<std::atomic_size_t*>(addr)->store(has_remaining ? HAS_WAITER : UNLOCKED, std::memory_order_release);
+            },
+            [](void* addr) {
+                reinterpret_cast<std::atomic_size_t*>(addr)->fetch_and(OWNER_MASK, std::memory_order_release);
+            }
+        );
     }
 
     bool mutex::is_locked() {
@@ -174,12 +201,14 @@ namespace fast_task {
 
     void mutex::lifecycle_lock(task&& lock_task) {
         {
-            fast_task::lock_guard guard(get_data(lock_task));
-            if (get_data(lock_task).is_running() || get_data(lock_task).is_ended())
+            const auto& ld = get_data(lock_task);
+            const uint64_t cur = ld.control.load(std::memory_order_acquire);
+            const auto st = task_object::extract_status(cur);
+            if (st == task_object::status_e::running || st == task_object::status_e::suspending || st == task_object::status_e::ended)
                 throw std::runtime_error("Task is running or completed and cannot be registered");
-            if (get_data(lock_task).is_scheduled() && (!get_data(lock_task).is_suspended() && get_data(lock_task).get_is_on_scheduler()))
+            if (st == task_object::status_e::scheduled)
                 throw std::runtime_error("Task is already in the scheduler queue");
-            if (!get_data(lock_task).vtable || !get_data(lock_task).vtable->on_start)
+            if (!ld.vtable || !ld.vtable->on_start)
                 throw std::logic_error("mutex::lifecycle_lock requires the on_start callback to be set");
         }
         task::run([lock_task, this]() {
@@ -204,7 +233,9 @@ namespace fast_task {
             &state,
             &mutex_enter_check_callback,
             &mutex_enter_lock_callback,
-            es
+            es,
+            {0},
+            &mutex_enter_rollback_callback
         );
     }
 
@@ -227,7 +258,9 @@ namespace fast_task {
             &mutex_enter_check_callback,
             &mutex_enter_lock_callback,
             es,
-            time_point
+            time_point,
+            {0},
+            &mutex_enter_rollback_callback
         );
     }
 }

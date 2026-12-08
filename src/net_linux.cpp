@@ -13,9 +13,11 @@
     #include "tasks/_internal.hpp"
     #include "tasks/util/native_workers_singleton.hpp"
     #include <ares.h>
+    #include <condition_variable>
     #include <fast_task/file.hpp>
     #include <fast_task/net.hpp>
     #include <fcntl.h>
+    #include <mutex>
 
 namespace fast_task::net {
     std::atomic<bool> inited{false};
@@ -204,37 +206,89 @@ namespace fast_task::net {
 
     #pragma region TCP
 
+    struct native_waiter {
+        std::mutex mtx;
+        std::condition_variable cv;
+        bool done = false;
+
+        void notify() noexcept {
+            std::lock_guard<std::mutex> lk(mtx);
+            done = true;
+            cv.notify_one();
+        }
+
+        bool is_done() noexcept {
+            std::lock_guard<std::mutex> lk(mtx);
+            return done;
+        }
+
+        template <class Rep, class Period>
+        void wait_for(std::chrono::duration<Rep, Period> dur) {
+            std::unique_lock<std::mutex> lk(mtx);
+            cv.wait_for(lk, dur, [&] { return done; });
+        }
+    };
+
+    static void wait_native_io(native_waiter& w) {
+        while (!w.is_done()) {
+            if (glob.driver.driver_lock.try_lock()) {
+                std::unique_lock<fast_task::native::spin_lock> dguard(glob.driver.driver_lock, std::adopt_lock);
+                if (!w.is_done())
+                    util::native_workers_singleton::poll_all(1);
+                dguard.unlock();
+                if (glob.driver.driver_needed())
+                    glob.driver.wake_existing_driver_no_spawn();
+            } else {
+                w.wait_for(std::chrono::milliseconds(1));
+            }
+        }
+    }
+
     struct native_state : public util::native_worker_handle {
         task awaiting_task;
         int32_t* out_processed_bytes = nullptr;
-        int error = 0;
+        native_waiter* waiter = nullptr;
         void (*on_complete)(void*) = nullptr;
+        int error = 0;
         std::atomic<bool> cancelled_by_dtor{false};
 
         native_state(util::native_worker_manager* mgr)
             : util::native_worker_handle(mgr) {
         }
 
-        ~native_state() {
+        void cancel_and_wait() noexcept {
             if (is_in_flight()) {
                 cancelled_by_dtor.store(true, std::memory_order_release);
                 util::native_worker_handle cancel_req(nullptr);
                 try {
-                    util::native_workers_singleton::post_cancel_handle(&cancel_req, this);
+                    auto* loc = get_loc();
+                    if (loc && loc->is_task_thread)
+                        util::native_workers_singleton::post_cancel_handle(&cancel_req, this);
+                    else
+                        util::native_workers_singleton::post_cancel_handle_no_spawn(&cancel_req, this);
                 } catch (...) {
                     return;
                 }
                 while (is_in_flight() || cancel_req.is_in_flight()) {
                     if (glob.driver.driver_lock.try_lock()) {
+                        std::unique_lock<fast_task::native::spin_lock> dguard(glob.driver.driver_lock, std::adopt_lock);
                         util::native_workers_singleton::poll_all(1);
-                        glob.driver.driver_lock.unlock();
+                        dguard.unlock();
+                        if (glob.driver.driver_needed())
+                            glob.driver.wake_existing_driver_no_spawn();
                     } else {
                         std::this_thread::yield();
                     }
                 }
             }
         }
+
+        ~native_state() {
+            cancel_and_wait();
+        }
     };
+
+    static_assert(sizeof(native_state) <= 144, "native_state exceeded 144 bytes");
 
     tcp_error opaque_network_state::get_error() const noexcept {
         if (!destruct)
@@ -263,15 +317,107 @@ namespace fast_task::net {
         return std::error_code(state.error, std::system_category());
     }
 
-    class tcp_socket::manager : public util::native_worker_manager {
+    namespace {
+        template <bool RequireTaskForOutBytes>
+        class net_completion_manager final : public util::native_worker_manager {
+        public:
+            void handle(util::native_worker_handle* overlap, int32_t res, uint32_t) override {
+                auto state = static_cast<native_state*>(overlap);
+                if (state->cancelled_by_dtor.load(std::memory_order_acquire)) {
+                    if (state->opcode() == util::operations::accept && res >= 0)
+                        ::close(res);
+                    state->awaiting_task = nullptr;
+                    auto* w = state->waiter;
+                    state->mark_completed();
+                    if (w)
+                        w->notify();
+                    return;
+                }
+                state->error = res < 0 ? -res : 0;
+                if constexpr (!RequireTaskForOutBytes) {
+                    if (state->out_processed_bytes)
+                        *state->out_processed_bytes = res > -1 ? res : -1;
+                }
+                if (state->on_complete)
+                    state->on_complete(static_cast<void*>(state));
+                task to_wake = std::move(state->awaiting_task);
+                auto* w = state->waiter;
+                if constexpr (RequireTaskForOutBytes) {
+                    if (to_wake && state->out_processed_bytes)
+                        *state->out_processed_bytes = res > -1 ? res : -1;
+                }
+                state->mark_completed();
+                if (to_wake) {
+                    transfer_task(std::move(to_wake));
+                } else if (w) {
+                    w->notify();
+                }
+            }
+        };
+
+        template <class T>
+        util::native_worker_manager* immortal_net_manager() noexcept {
+            struct holder {
+                union {
+                    T instance;
+                };
+                holder() noexcept { ::new (&instance) T(); }
+                ~holder() noexcept {}
+            };
+            static holder h;
+            return &h.instance;
+        }
+
+        util::native_worker_manager* socket_completion_mgr() noexcept {
+            return immortal_net_manager<net_completion_manager<true>>();
+        }
+
+        util::native_worker_manager* common_net_completion_mgr() noexcept {
+            return immortal_net_manager<net_completion_manager<false>>();
+        }
+
+        template <class HandlePtr, class PrepFn>
+        void close_fd_sync(HandlePtr& handle, util::native_worker_manager* mgr, PrepFn&& prep_fd) {
+            if (!handle)
+                return;
+            int fd = handle->detach_socket();
+            if (fd == INVALID_SOCKET)
+                return;
+            prep_fd(fd);
+            opaque_network_state state;
+            auto& ns = *state.use<native_state>(mgr);
+            auto* loc = get_loc();
+            try {
+                if (loc && loc->is_task_thread) {
+                    ns.awaiting_task = loc->curr_task;
+                    util::native_workers_singleton::post_close(&ns, fd);
+                    swapCtx();
+                } else {
+                    native_waiter w;
+                    ns.waiter = &w;
+                    util::native_workers_singleton::post_close_no_spawn(&ns, fd);
+                    wait_native_io(w);
+                }
+            } catch (...) {
+                if (!ns.is_in_flight()) {
+                    util::native_workers_singleton::cleanup_fd(fd);
+                    ::close(fd);
+                }
+                throw;
+            }
+        }
+    }
+
+    class tcp_socket::manager {
         std::atomic<int> sock{-1};
 
     public:
         manager(int s) : sock(s) {}
 
-        ~manager() override {
+        ~manager() {
             int fd = sock.exchange(INVALID_SOCKET, std::memory_order_acq_rel);
             if (fd != INVALID_SOCKET) {
+                util::native_workers_singleton::cleanup_fd(fd);
                 ::close(fd);
             }
         }
@@ -287,31 +433,6 @@ namespace fast_task::net {
 
         int detach_socket() noexcept {
             return sock.exchange(INVALID_SOCKET, std::memory_order_acq_rel);
-        }
-
-        void handle(util::native_worker_handle* overlap, int32_t res, uint32_t) override {
-            auto state = static_cast<native_state*>(overlap);
-            if (state->cancelled_by_dtor.load(std::memory_order_acquire)) {
-                if (state->on_complete)
-                    state->on_complete(static_cast<void*>(state));
-                state->awaiting_task = nullptr;
-                state->mark_completed();
-                return;
-            }
-            state->error = res < 0 ? -res : 0;
-
-            if (state->on_complete)
-                state->on_complete(static_cast<void*>(state));
-            task to_wake = std::move(state->awaiting_task);
-            if (to_wake && state->out_processed_bytes)
-                *state->out_processed_bytes = res > -1 ? res : -1;
-            state->mark_completed();
-            if (to_wake) {
-                {
-                    fast_task::lock_guard guard(get_data(to_wake));
-                }
-                transfer_task(std::move(to_wake));
-            }
         }
 
         bool set_configuration(const tcp_configuration& config) {
@@ -364,11 +485,8 @@ namespace fast_task::net {
 
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!tcp_socket::enter_connect(loc->curr_task, state, res, ip_port, config)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -396,11 +514,8 @@ namespace fast_task::net {
 
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!tcp_socket::enter_connect(loc->curr_task, state, res, ip_port, data, size, config)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -428,11 +543,8 @@ namespace fast_task::net {
 
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!tcp_socket::enter_recv(loc->curr_task, state, bytes_read, data)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -460,11 +572,8 @@ namespace fast_task::net {
 
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!tcp_socket::enter_recvv(loc->curr_task, state, bytes_read, data)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -492,11 +601,8 @@ namespace fast_task::net {
 
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!tcp_socket::enter_send(loc->curr_task, state, res, data)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -524,11 +630,8 @@ namespace fast_task::net {
 
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!tcp_socket::enter_sendv(loc->curr_task, state, res, data)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -555,11 +658,8 @@ namespace fast_task::net {
 
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!tcp_socket::enter_send_file(loc->curr_task, state, res, file_path, file_path_len, data_len, offset, chunks_size)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -586,11 +686,8 @@ namespace fast_task::net {
 
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!tcp_socket::enter_send_file(loc->curr_task, state, res, file, data_len, offset, chunks_size)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -617,11 +714,8 @@ namespace fast_task::net {
 
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!tcp_socket::enter_sendv_file(loc->curr_task, state, res, prefix, postfix, file_path, file_path_len, data_len, offset, chunks_size)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -648,11 +742,8 @@ namespace fast_task::net {
 
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!tcp_socket::enter_sendv_file(loc->curr_task, state, res, prefix, postfix, file, data_len, offset, chunks_size)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -675,89 +766,20 @@ namespace fast_task::net {
 
     void tcp_socket::shutdown(shutdown_mode mode) {
         opaque_network_state state;
-
-        auto* loc = get_loc();
-        if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
-            if (!tcp_socket::enter_shutdown(loc->curr_task, state, mode)) {
-                guard.release();
-                swapCtxUnlock(mut);
-            }
-        } else {
-            std::mutex mtx;
-            std::condition_variable cv;
-            bool done = false;
-            auto t = task::create([&] {
-                std::lock_guard lock(mtx);
-                done = true;
-                cv.notify_one();
-            });
-
-            if (!tcp_socket::enter_shutdown(t, state, mode)) {
-                scheduler::ensure_global_worker();
-                std::unique_lock lock(mtx);
-                cv.wait(lock, [&] { return done; });
-            }
-        }
+        (void)enter_shutdown(task{}, state, mode);
     }
 
     void tcp_socket::reset() {
-        opaque_network_state state;
-
-        auto* loc = get_loc();
-        if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
-            if (!tcp_socket::enter_reset(loc->curr_task, state)) {
-                guard.release();
-                swapCtxUnlock(mut);
-            }
-        } else {
-            std::mutex mtx;
-            std::condition_variable cv;
-            bool done = false;
-            auto t = task::create([&] {
-                std::lock_guard lock(mtx);
-                done = true;
-                cv.notify_one();
-            });
-
-            if (!tcp_socket::enter_reset(t, state)) {
-                scheduler::ensure_global_worker();
-                std::unique_lock lock(mtx);
-                cv.wait(lock, [&] { return done; });
-            }
-        }
+        close_fd_sync(handle, socket_completion_mgr(), [](int fd) {
+            linger lingerStruct;
+            lingerStruct.l_onoff = 1;
+            lingerStruct.l_linger = 0;
+            ::setsockopt(fd, SOL_SOCKET, SO_LINGER, &lingerStruct, sizeof(lingerStruct));
+        });
     }
 
     void tcp_socket::close() {
-        opaque_network_state state;
-
-        auto* loc = get_loc();
-        if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
-            if (!tcp_socket::enter_close(loc->curr_task, state)) {
-                guard.release();
-                swapCtxUnlock(mut);
-            }
-        } else {
-            std::mutex mtx;
-            std::condition_variable cv;
-            bool done = false;
-            auto t = task::create([&] {
-                std::lock_guard lock(mtx);
-                done = true;
-                cv.notify_one();
-            });
-
-            if (!tcp_socket::enter_close(t, state)) {
-                scheduler::ensure_global_worker();
-                std::unique_lock lock(mtx);
-                cv.wait(lock, [&] { return done; });
-            }
-        }
+        close_fd_sync(handle, socket_completion_mgr(), [](int) {});
     }
 
     void tcp_socket::set_configuration(const tcp_configuration& config) {
@@ -818,7 +840,7 @@ namespace fast_task::net {
     };
 
     bool tcp_socket::enter_connect(const task& t, opaque_network_state& state, std::optional<tcp_socket>& res, const address& ip_port, const tcp_configuration& config) {
-        SOCKET clientSocket = socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP);
+        SOCKET clientSocket = socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, IPPROTO_TCP);
         if (clientSocket == INVALID_SOCKET) {
             res = std::nullopt;
             return true;
@@ -829,13 +851,7 @@ namespace fast_task::net {
             return true;
         }
 
-        int argp = 1;
-        if (ioctl(clientSocket, FIONBIO, &argp) == -1) {
-            res = std::nullopt;
-            return true;
-        }
-
-        auto& n_state = *state.use<connect_state>(mgr.get(), &res, ip_port);
+        auto& n_state = *state.use<connect_state>(socket_completion_mgr(), &res, ip_port);
         n_state.awaiting_task = t;
 
         tcp_socket new_sock;
@@ -847,7 +863,7 @@ namespace fast_task::net {
     }
 
     bool tcp_socket::enter_connect(const task& t, opaque_network_state& state, std::optional<tcp_socket>& res, const address& ip_port, uint8_t* data, int32_t& size, const tcp_configuration& config) {
-        SOCKET clientSocket = socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP);
+        SOCKET clientSocket = socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, IPPROTO_TCP);
         if (clientSocket == INVALID_SOCKET) {
             res = std::nullopt;
             return true;
@@ -858,13 +874,7 @@ namespace fast_task::net {
             return true;
         }
 
-        int argp = 1;
-        if (ioctl(clientSocket, FIONBIO, &argp) == -1) {
-            res = std::nullopt;
-            return true;
-        }
-
-        auto& n_state = *state.use<connect_state>(mgr.get(), &res, ip_port);
+        auto& n_state = *state.use<connect_state>(socket_completion_mgr(), &res, ip_port);
         n_state.awaiting_task = t;
         n_state.out_processed_bytes = &size;
 
@@ -882,7 +892,7 @@ namespace fast_task::net {
             return true;
         }
 
-        auto& n_state = *state.use<native_state>(handle.get());
+        auto& n_state = *state.use<native_state>(socket_completion_mgr());
         n_state.awaiting_task = t;
         n_state.out_processed_bytes = &bytes_read;
         util::native_workers_singleton::post_recv(&n_state, handle->get_socket(), data.data(), data.size(), 0);
@@ -908,19 +918,21 @@ namespace fast_task::net {
             }
 
             ~recvv_state() {
+                cancel_and_wait();
                 if (uses_heap) {
                     delete[] bufs;
                     uses_heap = false;
                 }
             }
         };
+        static_assert(sizeof(recvv_state) <= sizeof(opaque_network_state::data), "recvv_state exceeded opaque_network_state::data");
 
         if (!handle || handle->get_socket() == INVALID_SOCKET) {
             bytes_read = -1;
             return true;
         }
 
-        auto& n_state = *state.use<recvv_state>(handle.get());
+        auto& n_state = *state.use<recvv_state>(socket_completion_mgr());
 
         if (data.size() <= max_inline_buffers)
             n_state.bufs = n_state.inline_bufs;
@@ -950,7 +962,7 @@ namespace fast_task::net {
             return true;
         }
 
-        auto& ns = *state.use<native_state>(handle.get());
+        auto& ns = *state.use<native_state>(socket_completion_mgr());
         ns.awaiting_task = t;
         ns.out_processed_bytes = &bytes_sent;
         util::native_workers_singleton::post_send(&ns, handle->get_socket(), (char*)data.data(), data.size(), 0);
@@ -976,19 +988,21 @@ namespace fast_task::net {
             }
 
             ~sendv_state() {
+                cancel_and_wait();
                 if (uses_heap) {
                     delete[] bufs;
                     uses_heap = false;
                 }
             }
         };
+        static_assert(sizeof(sendv_state) <= sizeof(opaque_network_state::data), "sendv_state exceeded opaque_network_state::data");
 
         if (!handle || handle->get_socket() == INVALID_SOCKET) {
             bytes_sent = -1;
             return true;
         }
 
-        auto& n_state = *state.use<sendv_state>(handle.get());
+        auto& n_state = *state.use<sendv_state>(socket_completion_mgr());
 
         if (data.size() <= max_inline_buffers)
             n_state.bufs = n_state.inline_bufs;
@@ -1037,6 +1051,7 @@ namespace fast_task::net {
         }
 
         ~transmit_file_state() {
+            cancel_and_wait();
             if (close_file_on_complete && file_handle != -1) {
                 ::close(file_handle);
                 file_handle = -1;
@@ -1057,7 +1072,7 @@ namespace fast_task::net {
             bytes_sent = -1;
             return true;
         }
-        auto& ns = *state.use<transmit_file_state>(handle.get());
+        auto& ns = *state.use<transmit_file_state>(socket_completion_mgr());
         ns.awaiting_task = t;
         ns.out_processed_bytes = &bytes_sent;
 
@@ -1095,12 +1110,17 @@ namespace fast_task::net {
             bytes_sent = -1;
             return true;
         }
-        auto& ns = *state.use<transmit_file_state>(handle.get());
+        auto& ns = *state.use<transmit_file_state>(socket_completion_mgr());
         ns.awaiting_task = t;
         ns.out_processed_bytes = &bytes_sent;
 
         ns.file_handle = static_cast<int>(file_path.internal_get_handle());
         ns.close_file_on_complete = false;
+        if (ns.file_handle < 0) {
+            bytes_sent = -1;
+            ns.error = EBADF;
+            return true;
+        }
 
         int pipe_fds[2];
         if (::pipe2(pipe_fds, O_CLOEXEC) == -1) {
@@ -1130,7 +1150,7 @@ namespace fast_task::net {
             return true;
         }
 
-        auto& ns = *state.use<transmit_filev_state>(handle.get());
+        auto& ns = *state.use<transmit_filev_state>(socket_completion_mgr());
         ns.awaiting_task = t;
         ns.out_processed_bytes = &bytes_sent;
         ns.prefix_data = prefix.data();
@@ -1173,7 +1193,7 @@ namespace fast_task::net {
             return true;
         }
 
-        auto& ns = *state.use<transmit_filev_state>(handle.get());
+        auto& ns = *state.use<transmit_filev_state>(socket_completion_mgr());
         ns.awaiting_task = t;
         ns.out_processed_bytes = &bytes_sent;
         ns.prefix_data = prefix.data();
@@ -1183,6 +1203,11 @@ namespace fast_task::net {
 
         ns.file_handle = static_cast<int>(file_path.internal_get_handle());
         ns.close_file_on_complete = false;
+        if (ns.file_handle < 0) {
+            bytes_sent = -1;
+            ns.error = EBADF;
+            return true;
+        }
 
         int pipe_fds[2];
         if (::pipe2(pipe_fds, O_CLOEXEC) == -1) {
@@ -1216,7 +1241,7 @@ namespace fast_task::net {
 
         int res = ::shutdown(handle->get_socket(), how);
 
-        auto& ns = *state.use<native_state>(handle.get());
+        auto& ns = *state.use<native_state>(socket_completion_mgr());
         ns.awaiting_task = nullptr;
 
         if (res == -1)
@@ -1237,7 +1262,7 @@ namespace fast_task::net {
         lingerStruct.l_linger = 0;
         ::setsockopt(fd, SOL_SOCKET, SO_LINGER, &lingerStruct, sizeof(lingerStruct));
 
-        auto& ns = *state.use<native_state>(handle.get());
+        auto& ns = *state.use<native_state>(socket_completion_mgr());
         ns.awaiting_task = t;
         util::native_workers_singleton::post_close(&ns, fd);
         return false;
@@ -1250,21 +1275,22 @@ namespace fast_task::net {
         if (fd == INVALID_SOCKET)
             return true;
 
-        auto& ns = *state.use<native_state>(handle.get());
+        auto& ns = *state.use<native_state>(socket_completion_mgr());
         ns.awaiting_task = t;
         util::native_workers_singleton::post_close(&ns, fd);
         return false;
     }
 
-    class tcp_listener::manager : public util::native_worker_manager {
+    class tcp_listener::manager {
         std::atomic<int> sock{-1};
 
     public:
         manager(int s) : sock(s) {}
 
-        ~manager() override {
+        ~manager() {
             int fd = sock.exchange(INVALID_SOCKET, std::memory_order_acq_rel);
             if (fd != INVALID_SOCKET) {
+                util::native_workers_singleton::cleanup_fd(fd);
                 ::close(fd);
             }
         }
@@ -1280,30 +1306,6 @@ namespace fast_task::net {
 
         int detach_socket() noexcept {
             return sock.exchange(INVALID_SOCKET, std::memory_order_acq_rel);
-        }
-
-        void handle(util::native_worker_handle* overlap, int32_t res, uint32_t) override {
-            auto state = static_cast<native_state*>(overlap);
-            if (state->cancelled_by_dtor.load(std::memory_order_acquire)) {
-                if (state->on_complete)
-                    state->on_complete(static_cast<void*>(state));
-                state->awaiting_task = nullptr;
-                state->mark_completed();
-                return;
-            }
-            state->error = res < 0 ? -res : 0;
-            if (state->out_processed_bytes)
-                *state->out_processed_bytes = res > -1 ? res : -1;
-            if (state->on_complete)
-                state->on_complete(static_cast<void*>(state));
-            task to_wake = std::move(state->awaiting_task);
-            state->mark_completed();
-            if (to_wake) {
-                {
-                    fast_task::lock_guard guard(get_data(to_wake));
-                }
-                transfer_task(std::move(to_wake));
-            }
         }
 
         bool set_configuration(const tcp_configuration& config) {
@@ -1360,14 +1362,11 @@ namespace fast_task::net {
     tcp_listener::~tcp_listener() = default;
 
     std::optional<tcp_listener> tcp_listener::bind(const address& ip_port, const tcp_configuration& config) {
-        int sock = ::socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP);
+        int sock = ::socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, IPPROTO_TCP);
         if (sock == INVALID_SOCKET)
             return std::nullopt;
         auto mgr = std::make_unique<manager>(sock);
         if (!mgr->set_configuration(config))
-            return std::nullopt;
-        int argp = 1;
-        if (ioctl(sock, FIONBIO, &argp) == -1)
             return std::nullopt;
         if (::bind(sock, (sockaddr*)ip_port.get_data(), ip_port.data_size()) == -1)
             return std::nullopt;
@@ -1385,11 +1384,8 @@ namespace fast_task::net {
 
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!enter_accept(loc->curr_task, state, res)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -1410,31 +1406,7 @@ namespace fast_task::net {
     }
 
     void tcp_listener::close() {
-        opaque_network_state state;
-
-        auto* loc = get_loc();
-        if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
-            if (!enter_close(loc->curr_task, state)) {
-                guard.release();
-                swapCtxUnlock(mut);
-            }
-        } else {
-            std::mutex mtx;
-            std::condition_variable cv;
-            bool done = false;
-            auto t = task::create([&] {
-                std::lock_guard lock(mtx);
-                done = true;
-                cv.notify_one();
-            });
-            if (!enter_close(t, state)) {
-                scheduler::ensure_global_worker();
-                std::unique_lock lock(mtx);
-                cv.wait(lock, [&] { return done; });
-            }
-        }
+        close_fd_sync(handle, common_net_completion_mgr(), [](int) {});
     }
 
     bool tcp_listener::is_open() const noexcept {
@@ -1461,7 +1433,7 @@ namespace fast_task::net {
         int fd = handle->detach_socket();
         if (fd == INVALID_SOCKET)
             return true;
-        auto& ns = *state.use<native_state>(handle.get());
+        auto& ns = *state.use<native_state>(common_net_completion_mgr());
         ns.awaiting_task = t;
         util::native_workers_singleton::post_close(&ns, fd);
         return false;
@@ -1472,7 +1444,7 @@ namespace fast_task::net {
             res = std::nullopt;
             return true;
         }
-        auto& ns = *state.use<accept_state>(handle.get());
+        auto& ns = *state.use<accept_state>(common_net_completion_mgr());
         ns.awaiting_task = t;
         ns.out_socket = &res;
         ns.on_complete = [](void* base) {
@@ -1485,22 +1457,23 @@ namespace fast_task::net {
                 *s->out_socket = std::nullopt;
             }
         };
-        util::native_workers_singleton::post_accept(&ns, handle->get_socket(), nullptr, nullptr, SOCK_CLOEXEC);
+        util::native_workers_singleton::post_accept(&ns, handle->get_socket(), nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
         return false;
     }
 
     #pragma endregion
     #pragma region UDP
 
-    class udp_handle : public util::native_worker_manager {
+    class udp_handle {
         std::atomic<int> sock{-1};
 
     public:
         udp_handle(int s) : sock(s) {}
 
-        ~udp_handle() override {
+        ~udp_handle() {
             int fd = sock.exchange(INVALID_SOCKET, std::memory_order_acq_rel);
             if (fd != INVALID_SOCKET) {
+                util::native_workers_singleton::cleanup_fd(fd);
                 ::close(fd);
             }
         }
@@ -1514,30 +1487,6 @@ namespace fast_task::net {
 
         int detach_socket() noexcept {
             return sock.exchange(INVALID_SOCKET, std::memory_order_acq_rel);
-        }
-
-        void handle(util::native_worker_handle* overlap, int32_t res, uint32_t) override {
-            auto state = static_cast<native_state*>(overlap);
-            if (state->cancelled_by_dtor.load(std::memory_order_acquire)) {
-                if (state->on_complete)
-                    state->on_complete(static_cast<void*>(state));
-                state->awaiting_task = nullptr;
-                state->mark_completed();
-                return;
-            }
-            state->error = res < 0 ? -res : 0;
-            if (state->out_processed_bytes)
-                *state->out_processed_bytes = res > -1 ? (int32_t)res : -1;
-            if (state->on_complete)
-                state->on_complete(static_cast<void*>(state));
-            task to_wake = std::move(state->awaiting_task);
-            state->mark_completed();
-            if (to_wake) {
-                {
-                    fast_task::lock_guard guard(get_data(to_wake));
-                }
-                transfer_task(std::move(to_wake));
-            }
         }
 
         bool set_configuration(const udp_configuration& config) {
@@ -1631,7 +1580,7 @@ namespace fast_task::net {
         struct msghdr msg{};
         sockaddr_storage sender_addr{};
 
-        udp_recv_state(udp_handle* h, address* sender, uint32_t* bytes, uint8_t* data, size_t size)
+        udp_recv_state(util::native_worker_manager* h, address* sender, uint32_t* bytes, uint8_t* data, size_t size)
             : native_state(h), out_sender(sender), out_bytes(bytes) {
             out_processed_bytes = &bytes_io;
             iov.iov_base = data;
@@ -1651,6 +1600,7 @@ namespace fast_task::net {
             };
         }
     };
+    static_assert(sizeof(udp_recv_state) <= sizeof(opaque_network_state::data), "udp_recv_state exceeded opaque_network_state::data");
 
     struct udp_send_state : public native_state {
         uint32_t* out_bytes;
@@ -1659,7 +1609,7 @@ namespace fast_task::net {
         struct msghdr msg{};
         sockaddr_storage dest_addr{};
 
-        udp_send_state(udp_handle* h, uint32_t* bytes, const uint8_t* data, size_t size, const address* to = nullptr)
+        udp_send_state(util::native_worker_manager* h, uint32_t* bytes, const uint8_t* data, size_t size, const address* to = nullptr)
             : native_state(h), out_bytes(bytes) {
             out_processed_bytes = &bytes_io;
             iov.iov_base = const_cast<uint8_t*>(data);
@@ -1687,7 +1637,7 @@ namespace fast_task::net {
         struct msghdr msg{};
         sockaddr_storage sender_addr{};
 
-        udp_recvv_state(udp_handle* h, address* sender, uint32_t* bytes)
+        udp_recvv_state(util::native_worker_manager* h, address* sender, uint32_t* bytes)
             : native_state(h), out_sender(sender), out_bytes(bytes) {
             out_processed_bytes = &bytes_io;
             if (sender) {
@@ -1706,6 +1656,7 @@ namespace fast_task::net {
         }
 
         ~udp_recvv_state() {
+            cancel_and_wait();
             delete[] bufs;
             bufs = nullptr;
         }
@@ -1718,7 +1669,7 @@ namespace fast_task::net {
         struct msghdr msg{};
         sockaddr_storage dest_addr{};
 
-        udp_sendv_state(udp_handle* h, uint32_t* bytes, const address* to = nullptr)
+        udp_sendv_state(util::native_worker_manager* h, uint32_t* bytes, const address* to = nullptr)
             : native_state(h), out_bytes(bytes) {
             out_processed_bytes = &bytes_io;
             if (to) {
@@ -1736,6 +1687,7 @@ namespace fast_task::net {
         }
 
         ~udp_sendv_state() {
+            cancel_and_wait();
             delete[] bufs;
             bufs = nullptr;
         }
@@ -1747,7 +1699,7 @@ namespace fast_task::net {
     udp_socket::~udp_socket() = default;
 
     std::optional<udp_socket> udp_socket::bind(const address& ip_port, const udp_configuration& config) {
-        int sock = ::socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+        int sock = ::socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, IPPROTO_UDP);
         if (sock == -1)
             return std::nullopt;
         udp_socket s;
@@ -1765,11 +1717,8 @@ namespace fast_task::net {
 
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!enter_recv(loc->curr_task, state, bytes_read, data, sender)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -1795,11 +1744,8 @@ namespace fast_task::net {
 
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!enter_send(loc->curr_task, state, bytes_sent, data, to)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -1826,11 +1772,8 @@ namespace fast_task::net {
 
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!enter_recvv(loc->curr_task, state, bytes_read, mbufs, sender)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -1856,11 +1799,8 @@ namespace fast_task::net {
 
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!enter_sendv(loc->curr_task, state, bytes_sent, data, to)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -1937,26 +1877,7 @@ namespace fast_task::net {
     }
 
     void udp_socket::close() {
-        opaque_network_state state;
-        auto* loc = get_loc();
-        if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
-            if (!enter_close(loc->curr_task, state)) {
-                guard.release();
-                swapCtxUnlock(mut);
-            }
-        } else {
-            std::mutex mtx;
-            std::condition_variable cv;
-            bool done = false;
-            auto t = task::create([&] { std::lock_guard lock(mtx); done = true; cv.notify_one(); });
-            if (!enter_close(t, state)) {
-                scheduler::ensure_global_worker();
-                std::unique_lock lock(mtx);
-                cv.wait(lock, [&] { return done; });
-            }
-        }
+        close_fd_sync(handle, common_net_completion_mgr(), [](int) {});
     }
 
     bool udp_socket::enter_recv(const task& t, opaque_network_state& state, uint32_t& bytes_read, std::span<uint8_t> data, address& sender) {
@@ -1964,7 +1885,7 @@ namespace fast_task::net {
             bytes_read = 0;
             return true;
         }
-        auto& ns = *state.use<udp_recv_state>(handle.get(), &sender, &bytes_read, data.data(), data.size());
+        auto& ns = *state.use<udp_recv_state>(common_net_completion_mgr(), &sender, &bytes_read, data.data(), data.size());
         ns.awaiting_task = t;
         util::native_workers_singleton::post_recvmsg(&ns, handle->get_socket(), &ns.msg, 0);
         return false;
@@ -1975,7 +1896,7 @@ namespace fast_task::net {
             bytes_sent = 0;
             return true;
         }
-        auto& ns = *state.use<udp_send_state>(handle.get(), &bytes_sent, data.data(), data.size(), &to);
+        auto& ns = *state.use<udp_send_state>(common_net_completion_mgr(), &bytes_sent, data.data(), data.size(), &to);
         ns.awaiting_task = t;
         util::native_workers_singleton::post_sendmsg(&ns, handle->get_socket(), &ns.msg, 0);
         return false;
@@ -1986,7 +1907,7 @@ namespace fast_task::net {
             bytes_read = 0;
             return true;
         }
-        auto& ns = *state.use<udp_recvv_state>(handle.get(), &sender, &bytes_read);
+        auto& ns = *state.use<udp_recvv_state>(common_net_completion_mgr(), &sender, &bytes_read);
         ns.bufs = new struct iovec[buffers.size()];
         size_t count = 0;
         for (const auto& span : buffers) {
@@ -2008,7 +1929,7 @@ namespace fast_task::net {
             bytes_sent = 0;
             return true;
         }
-        auto& ns = *state.use<udp_sendv_state>(handle.get(), &bytes_sent, &to);
+        auto& ns = *state.use<udp_sendv_state>(common_net_completion_mgr(), &bytes_sent, &to);
         ns.bufs = new struct iovec[data.size()];
         size_t count = 0;
         for (const auto& span : data) {
@@ -2031,7 +1952,7 @@ namespace fast_task::net {
         int fd = handle->detach_socket();
         if (fd == INVALID_SOCKET)
             return true;
-        auto& ns = *state.use<native_state>(handle.get());
+        auto& ns = *state.use<native_state>(common_net_completion_mgr());
         ns.awaiting_task = t;
         util::native_workers_singleton::post_close(&ns, fd);
         return false;
@@ -2043,7 +1964,7 @@ namespace fast_task::net {
     udp_peer::~udp_peer() = default;
 
     std::optional<udp_peer> udp_peer::connect(const address& ip_port, const udp_configuration& config) {
-        int sock = ::socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+        int sock = ::socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, IPPROTO_UDP);
         if (sock == -1)
             return std::nullopt;
         udp_peer p;
@@ -2060,11 +1981,8 @@ namespace fast_task::net {
         opaque_network_state state;
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!enter_recv(loc->curr_task, state, bytes_read, data)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -2085,11 +2003,8 @@ namespace fast_task::net {
         opaque_network_state state;
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!enter_send(loc->curr_task, state, bytes_sent, data)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -2111,11 +2026,8 @@ namespace fast_task::net {
         std::span<std::span<uint8_t>> mbufs{const_cast<std::span<uint8_t>*>(buffers.data()), buffers.size()};
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!enter_recvv(loc->curr_task, state, bytes_read, mbufs)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -2136,11 +2048,8 @@ namespace fast_task::net {
         opaque_network_state state;
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!enter_sendv(loc->curr_task, state, bytes_sent, data)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -2169,26 +2078,7 @@ namespace fast_task::net {
     }
 
     void udp_peer::close() {
-        opaque_network_state state;
-        auto* loc = get_loc();
-        if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
-            if (!enter_close(loc->curr_task, state)) {
-                guard.release();
-                swapCtxUnlock(mut);
-            }
-        } else {
-            std::mutex mtx;
-            std::condition_variable cv;
-            bool done = false;
-            auto t = task::create([&] { std::lock_guard lock(mtx); done = true; cv.notify_one(); });
-            if (!enter_close(t, state)) {
-                scheduler::ensure_global_worker();
-                std::unique_lock lock(mtx);
-                cv.wait(lock, [&] { return done; });
-            }
-        }
+        close_fd_sync(handle, common_net_completion_mgr(), [](int) {});
     }
 
     bool udp_peer::enter_recv(const task& t, opaque_network_state& state, uint32_t& bytes_read, std::span<uint8_t> data) {
@@ -2196,7 +2086,7 @@ namespace fast_task::net {
             bytes_read = 0;
             return true;
         }
-        auto& ns = *state.use<udp_recv_state>(handle.get(), nullptr, &bytes_read, data.data(), data.size());
+        auto& ns = *state.use<udp_recv_state>(common_net_completion_mgr(), nullptr, &bytes_read, data.data(), data.size());
         ns.awaiting_task = t;
         util::native_workers_singleton::post_recvmsg(&ns, handle->get_socket(), &ns.msg, 0);
         return false;
@@ -2207,7 +2097,7 @@ namespace fast_task::net {
             bytes_sent = 0;
             return true;
         }
-        auto& ns = *state.use<udp_send_state>(handle.get(), &bytes_sent, data.data(), data.size());
+        auto& ns = *state.use<udp_send_state>(common_net_completion_mgr(), &bytes_sent, data.data(), data.size());
         ns.awaiting_task = t;
         util::native_workers_singleton::post_sendmsg(&ns, handle->get_socket(), &ns.msg, 0);
         return false;
@@ -2218,7 +2108,7 @@ namespace fast_task::net {
             bytes_read = 0;
             return true;
         }
-        auto& ns = *state.use<udp_recvv_state>(handle.get(), nullptr, &bytes_read);
+        auto& ns = *state.use<udp_recvv_state>(common_net_completion_mgr(), nullptr, &bytes_read);
         ns.bufs = new struct iovec[buffers.size()];
         size_t count = 0;
         for (const auto& span : buffers) {
@@ -2240,7 +2130,7 @@ namespace fast_task::net {
             bytes_sent = 0;
             return true;
         }
-        auto& ns = *state.use<udp_sendv_state>(handle.get(), &bytes_sent);
+        auto& ns = *state.use<udp_sendv_state>(common_net_completion_mgr(), &bytes_sent);
         ns.bufs = new struct iovec[data.size()];
         size_t count = 0;
         for (const auto& span : data) {
@@ -2263,7 +2153,7 @@ namespace fast_task::net {
         int fd = handle->detach_socket();
         if (fd == INVALID_SOCKET)
             return true;
-        auto& ns = *state.use<native_state>(handle.get());
+        auto& ns = *state.use<native_state>(common_net_completion_mgr());
         ns.awaiting_task = t;
         util::native_workers_singleton::post_close(&ns, fd);
         return false;
@@ -2279,9 +2169,10 @@ namespace fast_task::net {
         int* out_error = nullptr;
         task awaiting_task;
 
-        std::atomic_flag processing{};
+        std::recursive_mutex mut;
         address::family preferred_family = address::family::none;
         bool done = false;
+        bool in_ares_call = false;
 
         struct sock_poll_handle : public util::native_worker_handle {
             std::shared_ptr<resolve_impl> owner;
@@ -2298,7 +2189,9 @@ namespace fast_task::net {
 
         ~resolve_impl() override {
             if (channel) {
+                in_ares_call = true;
                 ares_destroy(channel);
+                in_ares_call = false;
                 channel = nullptr;
             }
             while (active_polls) {
@@ -2314,58 +2207,106 @@ namespace fast_task::net {
             util::native_workers_singleton::post_poll_add(ph, ph->fd, ph->events);
         }
 
+        void cancel_from_dtor() noexcept {
+            std::vector<sock_poll_handle*> to_cancel;
+            {
+                std::lock_guard<std::recursive_mutex> lk(mut);
+                out_single = nullptr;
+                out_multi = nullptr;
+                out_error = nullptr;
+                awaiting_task = nullptr;
+                if (!done) {
+                    done = true;
+                    if (channel && !in_ares_call) {
+                        in_ares_call = true;
+                        ares_cancel(channel);
+                        ares_destroy(channel);
+                        in_ares_call = false;
+                        channel = nullptr;
+                    }
+                    for (auto* ph = active_polls; ph; ph = ph->next) {
+                        ph->events = 0;
+                        if (ph->is_active)
+                            to_cancel.push_back(ph);
+                    }
+                }
+            }
+            for (auto* ph : to_cancel) {
+                util::native_worker_handle cancel_req(nullptr);
+                try {
+                    auto* loc = get_loc();
+                    if (loc && loc->is_task_thread)
+                        util::native_workers_singleton::post_cancel_handle(&cancel_req, ph);
+                    else
+                        util::native_workers_singleton::post_cancel_handle_no_spawn(&cancel_req, ph);
+                    while (cancel_req.is_in_flight()) {
+                        if (glob.driver.driver_lock.try_lock()) {
+                            std::unique_lock<fast_task::native::spin_lock> dguard(glob.driver.driver_lock, std::adopt_lock);
+                            util::native_workers_singleton::poll_all(1);
+                            dguard.unlock();
+                            if (glob.driver.driver_needed())
+                                glob.driver.wake_existing_driver_no_spawn();
+                        } else {
+                            std::this_thread::yield();
+                        }
+                    }
+                } catch (...) {
+                }
+            }
+        }
+
         void handle(util::native_worker_handle* h, int32_t res, uint32_t) override {
             auto* ph = static_cast<sock_poll_handle*>(h);
             std::shared_ptr<resolve_impl> keep_alive = std::move(ph->owner);
 
-            while (processing.test_and_set(std::memory_order_acquire))
-                ;
+            task to_resume;
+            {
+                std::lock_guard<std::recursive_mutex> lk(mut);
+                ph->is_active = false;
+                ph->mark_completed();
 
-            ph->is_active = false;
+                if (in_ares_call)
+                    return;
 
-            if (!done && channel && ph->events != 0) {
-                ares_socket_t fd = ph->fd;
-                ares_socket_t rfd = ARES_SOCKET_BAD, wfd = ARES_SOCKET_BAD;
-                if (res > 0) {
-                    if (res & POLLIN)
-                        rfd = fd;
-                    if (res & POLLOUT)
-                        wfd = fd;
-                    if (res & (POLLERR | POLLHUP | POLLNVAL)) {
-                        rfd = fd;
-                        wfd = fd;
+                if (!done && channel && ph->events != 0) {
+                    ares_socket_t fd = ph->fd;
+                    ares_socket_t rfd = ARES_SOCKET_BAD, wfd = ARES_SOCKET_BAD;
+                    if (res > 0) {
+                        if (res & POLLIN)
+                            rfd = fd;
+                        if (res & POLLOUT)
+                            wfd = fd;
+                        if (res & (POLLERR | POLLHUP | POLLNVAL)) {
+                            rfd = fd;
+                            wfd = fd;
+                        }
+                    } else {
+                        rfd = wfd = fd;
                     }
+                    in_ares_call = true;
+                    ares_process_fd(channel, rfd, wfd);
+                    in_ares_call = false;
+                }
+
+                if (done) {
+                    if (channel) {
+                        in_ares_call = true;
+                        ares_destroy(channel);
+                        in_ares_call = false;
+                        channel = nullptr;
+                    }
+                    to_resume = std::move(awaiting_task);
+                    out_single = nullptr;
+                    out_multi = nullptr;
+                    out_error = nullptr;
                 } else {
-                    rfd = wfd = fd;
-                }
-                ares_process_fd(channel, rfd, wfd);
-            }
-
-            if (done) {
-                if (channel) {
-                    ares_destroy(channel);
-                    channel = nullptr;
-                }
-                task to_resume = std::move(awaiting_task);
-                out_single = nullptr;
-                out_multi = nullptr;
-                out_error = nullptr;
-                processing.clear(std::memory_order_release);
-
-                if (to_resume) {
-                    {
-                        fast_task::lock_guard guard(get_data(to_resume));
-                    }
-                    transfer_task(std::move(to_resume));
-                }
-                return;
-            } else {
-                if (!ph->is_active && ph->events != 0) {
-                    add_poll(ph);
+                    if (!ph->is_active && ph->events != 0)
+                        add_poll(ph);
                 }
             }
 
-            processing.clear(std::memory_order_release);
+            if (to_resume)
+                transfer_task(std::move(to_resume));
         }
     };
 
@@ -2375,7 +2316,13 @@ namespace fast_task::net {
         resolve_state() : native_state(nullptr), impl(std::make_shared<resolve_impl>()) {
             impl->out_error = &error;
         }
+
+        ~resolve_state() {
+            if (impl)
+                impl->cancel_from_dtor();
+        }
     };
+    static_assert(sizeof(resolve_state) <= sizeof(opaque_network_state::data), "resolve_state exceeded opaque_network_state::data");
 
     static void ares_sock_state_cb(void* data, ares_socket_t socket_fd, int readable, int writable) {
         auto* impl = static_cast<resolve_impl*>(data);
@@ -2397,7 +2344,10 @@ namespace fast_task::net {
         if (events == 0) {
             if (handle) {
                 handle->events = 0;
+                if (handle->is_active)
+                    handle->request_cancel();
             }
+            util::native_workers_singleton::cleanup_fd(socket_fd);
         } else {
             if (!handle) {
                 handle = new resolve_impl::sock_poll_handle(impl, socket_fd);
@@ -2471,8 +2421,7 @@ namespace fast_task::net {
             service_ptr = service_str.c_str();
         }
 
-        while (impl->processing.test_and_set(std::memory_order_acquire))
-            ;
+        std::lock_guard<std::recursive_mutex> lk(impl->mut);
 
         struct ares_options options{};
         int optmask = ARES_OPT_SOCK_STATE_CB;
@@ -2484,7 +2433,6 @@ namespace fast_task::net {
             impl->out_single = nullptr;
             impl->out_multi = nullptr;
             impl->out_error = nullptr;
-            impl->processing.clear(std::memory_order_release);
             return true;
         }
 
@@ -2496,21 +2444,23 @@ namespace fast_task::net {
             hints.ai_family = AF_INET6;
         hints.ai_socktype = SOCK_STREAM;
 
+        impl->in_ares_call = true;
         ares_getaddrinfo(impl->channel, host_str.c_str(), service_ptr, &hints, ares_addrinfo_cb, impl.get());
+        impl->in_ares_call = false;
 
         if (impl->done) {
             if (impl->channel) {
+                impl->in_ares_call = true;
                 ares_destroy(impl->channel);
+                impl->in_ares_call = false;
                 impl->channel = nullptr;
             }
             impl->out_single = nullptr;
             impl->out_multi = nullptr;
             impl->out_error = nullptr;
-            impl->processing.clear(std::memory_order_release);
             return true;
         }
         impl->awaiting_task = t;
-        impl->processing.clear(std::memory_order_release);
         return false;
     }
 
@@ -2536,11 +2486,8 @@ namespace fast_task::net {
         opaque_network_state state;
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(fast_task::get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!enter_resolve(loc->curr_task, state, res, host, service, preferred_family)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -2562,11 +2509,8 @@ namespace fast_task::net {
         opaque_network_state state;
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(fast_task::get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!enter_resolve(loc->curr_task, state, res, host, service, port, preferred_family)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -2588,11 +2532,8 @@ namespace fast_task::net {
         opaque_network_state state;
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(fast_task::get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!enter_resolve_multiple(loc->curr_task, state, res, host, service, preferred_family)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -2614,11 +2555,8 @@ namespace fast_task::net {
         opaque_network_state state;
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(fast_task::get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!enter_resolve_multiple(loc->curr_task, state, res, host, service, port, preferred_family)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;

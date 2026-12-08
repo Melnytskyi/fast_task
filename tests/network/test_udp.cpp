@@ -8,8 +8,10 @@
 #include <helpers.hpp>
 
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace fast_task::net;
@@ -220,4 +222,124 @@ TEST_F(UdpPeerTest, PeerVectoredRecv) {
         peer->close();
         server->close();
     });
+}
+
+TEST_F(UdpTest, ConcurrentRecvAndSendSameSocket) {
+    constexpr int N = 16;
+    run_task([] {
+        auto sock_a = udp_socket::bind(address("127.0.0.1", 0));
+        auto sock_b = udp_socket::bind(address("127.0.0.1", 0));
+        ASSERT_TRUE(sock_a.has_value());
+        ASSERT_TRUE(sock_b.has_value());
+        uint16_t port_b = sock_b->local_address().port();
+
+        int recv_sum = 0;
+        auto a_receiver = ft::task::create([&] {
+            for (int i = 0; i < N; ++i) {
+                uint8_t b{};
+                address from;
+                int32_t n = sock_a->recv(std::span<uint8_t>(&b, 1), from);
+                EXPECT_EQ(n, 1);
+                recv_sum += b;
+            }
+        });
+        ft::scheduler::start(a_receiver);
+
+        auto b_echo = ft::task::create([&] {
+            for (int i = 0; i < N; ++i) {
+                uint8_t b{};
+                address from;
+                int32_t n = sock_b->recv(std::span<uint8_t>(&b, 1), from);
+                EXPECT_EQ(n, 1);
+                sock_b->send(std::span<const uint8_t>(&b, 1), from);
+            }
+        });
+        ft::scheduler::start(b_echo);
+
+        // Let sock_a's recv arm EPOLLIN before sock_a concurrently sends
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        for (int i = 0; i < N; ++i) {
+            auto b = static_cast<uint8_t>(i + 1);
+            int32_t sent = sock_a->send(std::span<const uint8_t>(&b, 1), address("127.0.0.1", port_b));
+            EXPECT_EQ(sent, 1);
+        }
+
+        a_receiver.await_task();
+        b_echo.await_task();
+        EXPECT_EQ(recv_sum, N * (N + 1) / 2);
+
+        sock_a->close();
+        sock_b->close();
+    });
+}
+
+TEST(UdpDriverDeadlockTest, NativeCloseWithGlobalMaxWorkersZero) {
+    auto configure_zero_global = [] {
+        ft::scheduler::shut_down();
+        ft::scheduler::worker_pool_options gopts;
+        gopts.start_with_worker_per_core = false;
+        gopts.fixed_workers = true;
+        gopts.min_workers = 0;
+        gopts.max_workers = 0;
+        gopts.initial_workers = 0;
+        gopts.allow_driver_polling = true;
+        ft::scheduler::worker_pool::configure_global(gopts);
+    };
+
+    // Case A: 0 pools and 0 global workers -> native close must not deadlock or spawn global workers.
+    configure_zero_global();
+    {
+        auto server = udp_socket::bind(address("127.0.0.1", 0));
+        ASSERT_TRUE(server.has_value());
+        const uint16_t port = server->local_address().port();
+        ASSERT_GT(port, 0u);
+
+        auto peer = udp_peer::connect(address("127.0.0.1", port));
+        ASSERT_TRUE(peer.has_value());
+        EXPECT_GT(peer->local_address().port(), 0u);
+
+        peer->close();
+        server->close();
+        EXPECT_EQ(peer->local_address().port(), 0u);
+        EXPECT_EQ(server->local_address().port(), 0u);
+        EXPECT_EQ(ft::scheduler::worker_pool::global().stats().active_workers, 0u);
+    }
+
+    // Case B: isolated pool active while global max_workers == 0 -> native close must succeed.
+    {
+        ft::scheduler::worker_pool_options popts;
+        popts.start_with_worker_per_core = false;
+        popts.fixed_workers = true;
+        popts.min_workers = 2;
+        popts.max_workers = 2;
+        popts.initial_workers = 2;
+        popts.allow_driver_polling = true;
+        auto pool = ft::scheduler::worker_pool::create(popts);
+
+        auto server = udp_socket::bind(address("127.0.0.1", 0));
+        ASSERT_TRUE(server.has_value());
+        const uint16_t port = server->local_address().port();
+
+        auto peer = udp_peer::connect(address("127.0.0.1", port));
+        ASSERT_TRUE(peer.has_value());
+
+        auto ping_task = ft::task::create([&] {
+            const uint8_t msg[2] = {'U', 'D'};
+            EXPECT_EQ(peer->send(std::span<const uint8_t>(msg, 2)), 2u);
+            std::array<uint8_t, 8> buf{};
+            address from;
+            EXPECT_EQ(server->recv(std::span(buf), from), 2u);
+        });
+        pool.post(ping_task);
+        ping_task.await_task();
+
+        peer->close();
+        server->close();
+        EXPECT_EQ(peer->local_address().port(), 0u);
+        EXPECT_EQ(server->local_address().port(), 0u);
+        EXPECT_EQ(ft::scheduler::worker_pool::global().stats().active_workers, 0u);
+    }
+
+    ft::scheduler::shut_down();
+    ft::scheduler::worker_pool::configure_global({});
 }

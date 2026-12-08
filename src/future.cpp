@@ -63,6 +63,8 @@ namespace fast_task {
 
     void future<void>::cancel() {
         task_.await_notify_cancel();
+        if (queued_sync)
+            queued_sync->signal();
     }
 
     bool future<void>::is_canceled() const {

@@ -437,3 +437,94 @@ TEST_F(SyncPrimitivesExtTest, ParallelForAndReduceAndAsyncHelper) {
     EXPECT_EQ(f1->get(), 42);
     EXPECT_EQ(f2->get(), "deduced");
 }
+
+TEST_F(SyncPrimitivesExtTest, BarrierHighPhaseTurnoverStress) {
+    constexpr int kWorkers = 4;
+    constexpr int kPhases = 400;
+    std::atomic<int> completions{0};
+    fast_task::barrier bar(kWorkers, [&]() noexcept {
+        completions.fetch_add(1, std::memory_order_relaxed);
+    });
+
+    run_task([&] {
+        fast_task::task_group g;
+        for (int w = 0; w < kWorkers; ++w) {
+            g.run([&, w] {
+                for (int p = 0; p < kPhases; ++p) {
+                    auto tok = bar.arrive();
+                    if ((p + w) % 17 == 0)
+                        fast_task::this_task::yield();
+                    bar.wait(tok);
+                }
+            });
+        }
+        g.wait();
+    });
+
+    EXPECT_EQ(completions.load(), kPhases);
+}
+
+TEST_F(SyncPrimitivesExtTest, CancellationSourceMoveAssignUnregistersOldParent) {
+    fast_task::cancellation_source root1;
+    fast_task::cancellation_source root2;
+
+    fast_task::cancellation_source child(root1.token());
+    fast_task::cancellation_source replacement(root2.token());
+    child = std::move(replacement);
+
+    EXPECT_TRUE(root1.cancel());
+    EXPECT_FALSE(child.is_cancelled());
+
+    EXPECT_TRUE(root2.cancel());
+    EXPECT_TRUE(child.is_cancelled());
+}
+
+TEST_F(SyncPrimitivesExtTest, WatchChannelNonNothrowStringInCoroutines) {
+    fast_task::watch_channel<std::string> ch("init");
+    constexpr int kConsumers = 4;
+    constexpr int kUpdates = 50;
+    std::atomic<int> saw_final{0};
+
+    std::vector<fast_task::task_coro<void>> consumers;
+    consumers.reserve(kConsumers);
+    for (int i = 0; i < kConsumers; ++i) {
+        auto rx = ch.subscribe();
+        consumers.push_back([](fast_task::watch_receiver<std::string> r, std::atomic<int>& done) -> fast_task::task_coro<void> {
+            std::string last = r.borrow_copy();
+            while (co_await r.async_changed())
+                last = r.borrow_and_mark_seen();
+            EXPECT_EQ(last, "msg-50");
+            if (last == "msg-50")
+                done.fetch_add(1, std::memory_order_relaxed);
+            co_return;
+        }(std::move(rx), saw_final));
+        fast_task::scheduler::start(consumers.back().get_task());
+    }
+
+    auto producer = [](fast_task::watch_channel<std::string>& channel, int updates) -> fast_task::task_coro<void> {
+        for (int i = 1; i <= updates; ++i) {
+            EXPECT_TRUE(channel.send("msg-" + std::to_string(i)));
+            co_await fast_task::this_task::async_yield();
+        }
+        channel.close();
+        co_return;
+    }(ch, kUpdates);
+    fast_task::scheduler::start(producer.get_task());
+
+    producer->await_task();
+    for (auto& c : consumers)
+        c->await_task();
+    EXPECT_EQ(saw_final.load(), kConsumers);
+}
+
+TEST_F(SyncPrimitivesExtTest, EmptyOneshotReceiverAsyncMethodsSafe) {
+    fast_task::oneshot_receiver<int> empty_rx;
+    auto coro = [](fast_task::oneshot_receiver<int>& rx) -> fast_task::task_coro<void> {
+        auto r = co_await rx.async_recv();
+        EXPECT_FALSE(r.has_value());
+        EXPECT_THROW((void)co_await rx.async_get(), std::runtime_error);
+        co_return;
+    }(empty_rx);
+    fast_task::scheduler::start(coro.get_task());
+    coro->await_task();
+}

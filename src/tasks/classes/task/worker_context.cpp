@@ -19,17 +19,17 @@ namespace fast_task::scheduler {
     }
 
     namespace {
-        inline bool try_claim_driver() noexcept {
-            if (!glob.driver.driver_lock.try_lock())
-                return false;
-            glob.driver.claim_handoff.store(false, std::memory_order_relaxed);
-            return true;
-        }
-
         fast_task::time_point bounded_wait_deadline(fast_task::time_point limit) noexcept {
             if (glob.timing.enabled.load(std::memory_order_acquire)) {
                 auto next = glob.timing.wheel.next_deadline();
-                return next < limit ? next : limit;
+                auto res = next < limit ? next : limit;
+                if (!glob.driver.parked.load(std::memory_order_acquire) &&
+                    util::native_workers_singleton::has_active_or_pending_io()) {
+                    auto backstop = fast_task::clock::now() + std::chrono::milliseconds(10);
+                    if (backstop < res)
+                        res = backstop;
+                }
+                return res;
             }
             auto backstop = fast_task::clock::now() + std::chrono::milliseconds(10);
             return backstop < limit ? backstop : limit;
@@ -42,14 +42,16 @@ namespace fast_task::scheduler {
                    has_runnable_work(home, loc);
         }
 
-        bool poll_driver_once(executors_local* loc) {
-            if (!loc->options.allow_driver_polling || !glob.driver.driver_lock.try_lock())
+        bool poll_driver_once(executors_local* loc, uint64_t& out_handoff_seq) {
+            if (!loc->driver_polling_enabled || !glob.driver.driver_needed() || !glob.driver.try_claim()) {
+                out_handoff_seq = glob.driver.handoff_epoch.load(std::memory_order_seq_cst);
                 return false;
+            }
             {
                 std::unique_lock<fast_task::native::spin_lock> driver_guard(glob.driver.driver_lock, std::adopt_lock);
                 glob.driver.poll(loc);
             }
-            glob.driver.handoff();
+            out_handoff_seq = glob.driver.handoff_with_epoch();
             return true;
         }
 
@@ -60,6 +62,31 @@ namespace fast_task::scheduler {
             else
                 _set_name_thread_dbg("pool " + std::to_string(pool.pool_index) + " worker");
         }
+
+        struct host_waiter_guard {
+            worker_pool_storage& pool;
+            bool driver_capable;
+
+            host_waiter_guard(worker_pool_storage& p, bool driver_capable_) noexcept
+                : pool(p), driver_capable(driver_capable_) {
+                pool.host_waiters.fetch_add(1, std::memory_order_seq_cst);
+                if (driver_capable)
+                    pool.driver_host_waiters.fetch_add(1, std::memory_order_seq_cst);
+                else
+                    pool.non_driver_host_waiters.fetch_add(1, std::memory_order_seq_cst);
+            }
+
+            ~host_waiter_guard() noexcept {
+                if (driver_capable)
+                    pool.driver_host_waiters.fetch_sub(1, std::memory_order_seq_cst);
+                else
+                    pool.non_driver_host_waiters.fetch_sub(1, std::memory_order_seq_cst);
+                pool.host_waiters.fetch_sub(1, std::memory_order_relaxed);
+            }
+
+            host_waiter_guard(const host_waiter_guard&) = delete;
+            host_waiter_guard& operator=(const host_waiter_guard&) = delete;
+        };
     }
 
     void worker_context_impl::join(worker_pool_storage& target, bool is_spawned, bool count_live) {
@@ -74,7 +101,21 @@ namespace fast_task::scheduler {
         local.pool_index = target.pool_index;
         local.host_context = owner;
         local.llc_id = util::current_llc();
+        local.counters_enabled = target.counters_enabled;
+        local.driver_polling_enabled = local.options.allow_driver_polling && target.config.allow_driver_polling;
         local.registry_slot = target.ops.executors.claim(target, &local.local_tasks, local.llc_id);
+        local.counter_slot = (local.registry_slot != UINT32_MAX) ? target.ops.executors.counter_slot(target, local.registry_slot) : nullptr;
+        if (local.counter_slot) {
+            local.local_exec_seq = unpack_exec_seq(local.counter_slot->exec_packed.load(std::memory_order_acquire));
+            local.local_exec_delta = 0;
+            local.local_in_run = 0;
+            local.local_completed = 0;
+            local.local_busy_seq = unpack_busy_seq(local.counter_slot->busy_packed.load(std::memory_order_acquire));
+        }
+        local.is_busy = false;
+        local.self_suspended_no_tasks = false;
+        local.self_suspended_no_tasks_epoch = 0;
+        local.is_spawned = is_spawned;
         joined = true;
         spawned = is_spawned;
 
@@ -84,6 +125,7 @@ namespace fast_task::scheduler {
             name_joined_worker(saved_thread_name, target);
 
         target.threads.attach(is_spawned, count_live);
+        glob.stw.register_slot(local.stw);
         set_loc(&local);
         set_interruptTask();
     }
@@ -91,6 +133,7 @@ namespace fast_task::scheduler {
     void worker_context_impl::leave(bool count_live, bool count_active) noexcept {
         if (!joined)
             return;
+        stop_timer();
         joined = false;
         const bool was_spawned = spawned;
         spawned = false;
@@ -102,32 +145,89 @@ namespace fast_task::scheduler {
 
         worker_pool_storage* home = local.owner_pool;
         if (!home) {
+            glob.stw.unregister_slot(local.stw);
             if (get_loc() == &local)
                 set_loc(nullptr);
             local.host_context = nullptr;
             return;
         }
 
-        flush_completed_batch(local, home);
-        flush_executing_batch(local, home);
-
-        clear_local_nonempty(&local, *home);
-        home->ops.executors.release(*home, local.registry_slot);
-        local.registry_slot = UINT32_MAX;
-        {
-            fast_task::unique_lock guard(glob.no_tasks.guard);
-            task_object* raw = nullptr;
-            while (local.local_tasks.pop(raw))
-                home->ops.queue.requeue(*home, raw);
-            if (local.run_next) {
-                home->ops.queue.requeue(*home, local.run_next);
-                local.run_next = nullptr;
+        if (!local.local_tasks.empty()) {
+            if (!pool_counters_enabled(*home) && !local.is_busy) {
+                local.is_busy = true;
+                if (local.counter_slot)
+                    local.counter_slot->busy_packed.store(pack_busy(++local.local_busy_seq, true), std::memory_order_release);
+                else
+                    home->runtime.overflow_busy_packed.fetch_add(pack_overflow_busy(1, 1), std::memory_order_acq_rel);
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+            }
+            {
+                fast_task::unique_lock guard(glob.no_tasks.guard);
+                task_object* raw = nullptr;
+                while (local.local_tasks.pop(raw))
+                    home->ops.queue.requeue(*home, raw);
             }
         }
+        clear_local_nonempty(&local, *home);
 
+        if (local.counter_slot) {
+            if (home->counters_enabled &&
+                (local.local_exec_delta != 0 || local.local_in_run != 0 || local.local_completed != 0)) {
+                fast_task::lock_guard fold_guard(home->runtime.counter_fold_lock);
+                const uint64_t f = home->runtime.fold_seq.load(std::memory_order_relaxed);
+                home->runtime.fold_seq.store(f + 1, std::memory_order_release);
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+
+                if (local.local_completed != 0) {
+                    home->runtime.retired_completed.fetch_add(local.local_completed, std::memory_order_release);
+                    local.counter_slot->completed.store(0, std::memory_order_release);
+                    local.local_completed = 0;
+                }
+                if (local.local_in_run > 0) {
+                    home->runtime.retired_in_run.fetch_add(local.local_in_run, std::memory_order_release);
+                    local.counter_slot->in_run_delta.store(0, std::memory_order_release);
+                } else if (local.local_in_run < 0) {
+                    local.counter_slot->in_run_delta.store(0, std::memory_order_release);
+                    home->runtime.retired_in_run.fetch_add(local.local_in_run, std::memory_order_release);
+                }
+                local.local_in_run = 0;
+
+                if (local.local_exec_delta > 0) {
+                    home->runtime.retired_exec_delta.fetch_add(local.local_exec_delta, std::memory_order_release);
+                    local.counter_slot->exec_packed.store(pack_exec(++local.local_exec_seq, 0), std::memory_order_release);
+                } else if (local.local_exec_delta < 0) {
+                    local.counter_slot->exec_packed.store(pack_exec(++local.local_exec_seq, 0), std::memory_order_release);
+                    home->runtime.retired_exec_delta.fetch_add(local.local_exec_delta, std::memory_order_release);
+                }
+                local.local_exec_delta = 0;
+
+                home->runtime.fold_seq.store(f + 2, std::memory_order_release);
+            }
+            if (local.is_busy) {
+                local.is_busy = false;
+                local.counter_slot->busy_packed.store(pack_busy(++local.local_busy_seq, false), std::memory_order_release);
+            }
+            local.counter_slot = nullptr;
+        } else if (local.is_busy) {
+            local.is_busy = false;
+            home->runtime.overflow_busy_packed.fetch_add(pack_overflow_busy(1, -1), std::memory_order_acq_rel);
+        }
+
+        home->ops.executors.release(*home, local.registry_slot);
+        local.registry_slot = UINT32_MAX;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+
+        notify_pool_idle_and_no_tasks(*home);
         wake_work_all(*home);
         home->threads.detach(was_spawned, count_live, count_active);
+        if (was_spawned && count_active)
+            ensure_driver_worker_on_scale_down(*home, false);
+        else if (!was_spawned && local.driver_polling_enabled &&
+                 glob.driver.driver_needed() &&
+                 !glob.driver.driver_lock.is_locked())
+            glob.driver.handoff();
 
+        glob.stw.unregister_slot(local.stw);
         if (get_loc() == &local)
             set_loc(nullptr);
         local.owner_pool = nullptr;
@@ -147,159 +247,15 @@ namespace fast_task::scheduler {
     }
 
     namespace {
-        bool fetch_one(executors_local* loc) {
-            task_object* raw = nullptr;
-            if (loc->local_tasks.pop(raw)) {
-                loc->curr_task = task::adopt(raw);
-                return true;
-            }
-
-            worker_pool_storage* pool = loc->owner_pool;
-            if (!pool) {
-                loc->curr_task = nullptr;
-                return false;
-            }
-            clear_local_nonempty(loc, *pool);
-
-            constexpr size_t BATCH_SIZE = 32;
-            task_object* batch[BATCH_SIZE];
-            const size_t count = pool->ops.queue.dequeue_bulk(*pool, loc, batch, BATCH_SIZE);
-            if (count != 0) {
-                for (size_t i = 1; i < count; ++i)
-                    if (!loc->local_tasks.emplace(batch[i]))
-                        pool->ops.queue.requeue(*pool, batch[i]);
-                if (count > 1)
-                    mark_local_nonempty(loc, *pool);
-                loc->curr_task = task::adopt(batch[0]);
-                if (count > 1) {
-                    pool->work_event.clear_pending();
-                    wake_work(*pool);
-                }
-                return true;
-            }
-
-            if (pool->ops.queue.steal(*pool, loc, raw)) {
-                loc->curr_task = task::adopt(raw);
-                return true;
-            }
-
-            loc->curr_task = nullptr;
-            return false;
+        inline size_t run_batch(executors_local* loc, size_t count, bool* retire_requested = nullptr) noexcept {
+            if (!loc || !loc->owner_pool)
+                return 0;
+            return loc->owner_pool->ops.worker.run_batch(*loc->owner_pool, *loc, count, retire_requested);
         }
+    }
 
-        size_t run_batch(executors_local* loc, size_t count, bool* retire_requested = nullptr) {
-            size_t done = 0;
-            while (done < count) {
-                if (!fetch_one(loc))
-                    break;
-                if (!loc->curr_task) {
-                    if (retire_requested)
-                        *retire_requested = true;
-                    break;
-                }
-                auto& task_data = get_data(loc->curr_task);
-                if (task_data.get_pool_assigned() && task_data.pool_index != loc->pool_index) {
-                    transfer_task(std::move(loc->curr_task));
-                    continue;
-                }
-                execute_task();
-                ++done;
-            }
-            flush_completed_batch(*loc, loc->owner_pool);
-            flush_executing_batch(*loc, loc->owner_pool);
-            if (loc->owner_pool && loc->owner_pool->work_event.clear_pending() &&
-                has_queued_work(loc->owner_pool, loc))
-                loc->owner_pool->work_event.notify_one();
-            return done;
-        }
-
-        void pause_service(worker_pool_storage& pool, executors_local* loc, stw_active_guard& guard) {
-            if (loc->options.allow_driver_polling && try_claim_driver()) {
-                std::unique_lock<fast_task::native::spin_lock> driver_guard(glob.driver.driver_lock, std::adopt_lock);
-                const uint32_t token = glob.driver.wake_token.load(std::memory_order_seq_cst);
-                if (glob.timing.wheel.next_deadline() <= fast_task::clock::now())
-                    glob.driver.poll(nullptr);
-                guard.release();
-                glob.driver.park_until(nullptr, fast_task::clock::now() + std::chrono::milliseconds(10), token, 0);
-                guard.reacquire();
-                check_stw();
-                driver_guard.unlock();
-                glob.driver.handoff();
-                return;
-            }
-
-            guard.release();
-            pool.dormant_event.wait(
-                [&pool] {
-                    return !pool.runtime.paused.load(std::memory_order_acquire) ||
-                           pool.runtime.stop_requested.load(std::memory_order_acquire) ||
-                           glob.shutdown.executors_down.load(std::memory_order_acquire);
-                },
-                fast_task::time_point::max()
-            );
-            guard.reacquire();
-        }
-
-        inline bool dormant_should_exit(worker_pool_storage& home) noexcept {
-            return glob.shutdown.executors_down.load(std::memory_order_acquire) ||
-                   home.closing ||
-                   home.runtime.stop_requested.load(std::memory_order_acquire);
-        }
-
-        inline bool dormant_home_wants(worker_pool_storage& home) noexcept {
-            return home.threads.wants_worker() || home.ops.queue.has_runnable_work(home, nullptr);
-        }
-
-        void serve_dormant_lease(worker_context_impl& impl, worker_pool_storage& home, worker_pool_storage& borrower, executors_local* loc) {
-            try {
-                impl.join(borrower, true, true);
-            } catch (...) {
-                return_dormant_lease(home, borrower);
-                return;
-            }
-            constexpr size_t lease_batch = 32;
-            run_batch(loc, lease_batch);
-            impl.leave(true, true);
-            return_dormant_lease(home, borrower);
-        }
-
-        bool dormant_service(worker_context_impl& impl, worker_pool_storage& home, executors_local* loc, stw_active_guard& guard) {
-            impl.leave(false, false);
-            bool exit_thread = false;
-            for (;;) {
-                if (dormant_should_exit(home)) {
-                    exit_thread = true;
-                    break;
-                }
-                if (worker_pool_storage* borrower = take_dormant_lease(home)) {
-                    serve_dormant_lease(impl, home, *borrower, loc);
-                    continue;
-                }
-                if (dormant_home_wants(home))
-                    break;
-                guard.release();
-                home.dormant_event.wait(
-                    [&home] {
-                        return dormant_should_exit(home) || dormant_home_wants(home) ||
-                               home.threads.pending_leases() != 0;
-                    },
-                    fast_task::time_point::max()
-                );
-                guard.reacquire();
-            }
-            if (!exit_thread) {
-                try {
-                    impl.join(home, true, false);
-                } catch (...) {
-                    exit_thread = true;
-                }
-            }
-            if (exit_thread)
-                home.threads.detach_live();
-
-            home.threads.unpark();
-            return exit_thread;
-        }
+    size_t worker_context_impl::run_batch_step(size_t count, bool* retire_requested) {
+        return run_batch(&local, count, retire_requested);
     }
 
     size_t worker_context_impl::poll(size_t count) {
@@ -308,15 +264,19 @@ namespace fast_task::scheduler {
         if (count == 0)
             return 0;
 
-        stw_active_guard guard;
+        stw_active_guard guard(glob.stw, local.stw);
         check_stw();
 
         size_t done = run_batch(&local, count);
 
-        if (done < count && local.options.allow_driver_polling) {
-            if (try_claim_driver()) {
-                std::unique_lock<fast_task::native::spin_lock> driver_guard(glob.driver.driver_lock, std::adopt_lock);
-                glob.driver.poll(&local);
+        if (done < count && local.driver_polling_enabled && glob.driver.driver_needed()) {
+            if (glob.driver.try_claim()) {
+                {
+                    std::unique_lock<fast_task::native::spin_lock> driver_guard(glob.driver.driver_lock, std::adopt_lock);
+                    glob.driver.poll(&local);
+                }
+                if (glob.driver.driver_needed())
+                    glob.driver.handoff();
             }
             done += run_batch(&local, count - done);
         }
@@ -327,18 +287,19 @@ namespace fast_task::scheduler {
         if (!joined)
             throw std::logic_error("worker_context is not joined to a pool");
 
-        stw_active_guard guard;
+        stw_active_guard guard(glob.stw, local.stw);
         check_stw();
 
         bool retire = false;
         size_t total = run_batch(&local, SIZE_MAX, &retire);
 
-        if (!retire && local.options.allow_driver_polling && try_claim_driver()) {
+        if (!retire && local.driver_polling_enabled && glob.driver.driver_needed() && glob.driver.try_claim()) {
             {
                 std::unique_lock<fast_task::native::spin_lock> driver_guard(glob.driver.driver_lock, std::adopt_lock);
                 glob.driver.poll(&local);
             }
-            glob.driver.ensure_driver();
+            if (glob.driver.driver_needed())
+                glob.driver.handoff();
             total += run_batch(&local, SIZE_MAX);
         }
         return total;
@@ -358,95 +319,10 @@ namespace fast_task::scheduler {
             }
         } serving;
 
-        stw_active_guard guard;
-        check_stw();
-
         worker_pool_storage* home = local.owner_pool;
-        size_t total = 0;
-        while (!glob.shutdown.executors_down.load(std::memory_order_acquire)) {
-            if (home && home->runtime.paused.load(std::memory_order_acquire)) {
-                pause_service(*home, &local, guard);
-                continue;
-            }
-
-            if (home)
-                home->ops.balancer.run(*home);
-
-            if (home && claim_dormant_slot(*home, spawned)) {
-                if (dormant_service(*this, *home, &local, guard))
-                    break;
-                continue;
-            }
-
-            bool retire = false;
-            size_t done = run_batch(&local, SIZE_MAX, &retire);
-            total += done;
-            if (retire)
-                break;
-            if (done != 0)
-                continue;
-
-            if (home && home->runtime.stop_requested.load(std::memory_order_acquire)) {
-                glob.driver.handoff();
-                break;
-            }
-
-            if (local.options.allow_driver_polling && try_claim_driver()) {
-                std::unique_lock<fast_task::native::spin_lock> driver_guard(glob.driver.driver_lock, std::adopt_lock);
-
-                uint32_t token = glob.driver.wake_token.load(std::memory_order_seq_cst);
-                uint32_t work_epoch = work_event_of(local).current_epoch();
-
-                bool retire_before_poll = false;
-                const size_t ran_before_poll = run_batch(&local, SIZE_MAX, &retire_before_poll);
-                if (retire_before_poll) {
-                    driver_guard.unlock();
-                    glob.driver.handoff();
-                    break;
-                }
-                if (ran_before_poll != 0) {
-                    driver_guard.unlock();
-                    continue;
-                }
-
-                const bool drain = glob.shutdown.requested.load(std::memory_order_acquire);
-
-                const bool timer_due = drain || glob.timing.wheel.next_deadline() <= fast_task::clock::now();
-                if (timer_due || util::native_workers_singleton::has_ready_work())
-                    glob.driver.poll(&local);
-
-                bool retire_after_poll = false;
-                const size_t ran_after_poll = run_batch(&local, SIZE_MAX, &retire_after_poll);
-                if (retire_after_poll) {
-                    driver_guard.unlock();
-                    glob.driver.handoff();
-                    break;
-                }
-                if (ran_after_poll != 0) {
-                    driver_guard.unlock();
-                    continue;
-                }
-
-                if (drain) {
-                    driver_guard.unlock();
-                    continue;
-                }
-
-                guard.release();
-                glob.driver.park_until(&local, fast_task::time_point::max(), token, work_epoch);
-                guard.reacquire();
-                driver_guard.unlock();
-                continue;
-            }
-
-            if (!home)
-                break;
-
-            guard.release();
-            home->ops.queue.wait_until(*home, &local, fast_task::time_point::max());
-            guard.reacquire();
-        }
-        return total;
+        if (!home)
+            return 0;
+        return home->ops.worker.serve(*home, local, spawned);
     }
 
     size_t worker_context_impl::poll_until(size_t count, fast_task::time_point time_point) {
@@ -455,7 +331,7 @@ namespace fast_task::scheduler {
         if (count == 0)
             return 0;
 
-        stw_active_guard guard;
+        stw_active_guard guard(glob.stw, local.stw);
         check_stw();
 
         worker_pool_storage* home = local.owner_pool;
@@ -463,16 +339,16 @@ namespace fast_task::scheduler {
             return 0;
 
         scheduler_event& work_event = home->work_event;
-        auto pred = [this, home] {
-            return runnable_or_shutting_down(&local, home);
-        };
 
+        bool waited = false;
         size_t done = run_batch(&local, count);
         while (done < count && !shutting_down()) {
             if (fast_task::clock::now() >= time_point)
                 break;
 
-            if (poll_driver_once(&local)) {
+            uint64_t handoff_seq = 0;
+            const bool polled_driver = poll_driver_once(&local, handoff_seq);
+            if (polled_driver) {
                 size_t more = run_batch(&local, count - done);
                 done += more;
                 if (done >= count)
@@ -481,12 +357,33 @@ namespace fast_task::scheduler {
                     continue;
             }
 
+            const auto wait_deadline = bounded_wait_deadline(time_point);
+            auto pred = [this, home, time_point, wait_deadline, polled_driver, handoff_seq] {
+                if (runnable_or_shutting_down(&local, home))
+                    return true;
+                if (local.driver_polling_enabled &&
+                    (((!polled_driver || glob.driver.handoff_epoch.load(std::memory_order_seq_cst) != handoff_seq) &&
+                      glob.driver.driver_needed() && driver_claimable(&local)) ||
+                     bounded_wait_deadline(time_point) < wait_deadline ||
+                     util::native_workers_singleton::has_ready_work()))
+                    return true;
+                return false;
+            };
+
             guard.release();
-            work_event.wait(pred, bounded_wait_deadline(time_point));
+            {
+                host_waiter_guard waiter_guard(*home, local.driver_polling_enabled);
+                waited = true;
+                work_event.wait(pred, wait_deadline);
+            }
             guard.reacquire();
 
             done += run_batch(&local, count - done);
         }
+        if (waited && local.driver_polling_enabled &&
+            glob.driver.driver_needed() &&
+            !glob.driver.driver_lock.is_locked())
+            glob.driver.handoff();
         return done;
     }
 
@@ -499,7 +396,7 @@ namespace fast_task::scheduler {
         if (shutting_down())
             return false;
 
-        stw_active_guard guard;
+        stw_active_guard guard(glob.stw, local.stw);
         check_stw();
 
         worker_pool_storage* home = local.owner_pool;
@@ -507,26 +404,54 @@ namespace fast_task::scheduler {
             return false;
 
         scheduler_event& work_event = home->work_event;
-        auto pred = [this, home] {
-            return runnable_or_shutting_down(&local, home);
-        };
 
+        bool waited = false;
+        bool found = false;
         while (!shutting_down()) {
             if (fast_task::clock::now() >= time_point)
                 break;
 
-            if (poll_driver_once(&local) && run_batch(&local, 1) == 1)
-                return true;
+            uint64_t handoff_seq = 0;
+            const bool polled_driver = poll_driver_once(&local, handoff_seq);
+            if (polled_driver && run_batch(&local, 1) == 1) {
+                found = true;
+                break;
+            }
+
+            const auto wait_deadline = bounded_wait_deadline(time_point);
+            auto pred = [this, home, time_point, wait_deadline, polled_driver, handoff_seq] {
+                if (runnable_or_shutting_down(&local, home))
+                    return true;
+                if (local.driver_polling_enabled &&
+                    (((!polled_driver || glob.driver.handoff_epoch.load(std::memory_order_seq_cst) != handoff_seq) &&
+                      glob.driver.driver_needed() && driver_claimable(&local)) ||
+                     bounded_wait_deadline(time_point) < wait_deadline ||
+                     util::native_workers_singleton::has_ready_work()))
+                    return true;
+                return false;
+            };
 
             guard.release();
-            work_event.wait(pred, bounded_wait_deadline(time_point));
+            {
+                host_waiter_guard waiter_guard(*home, local.driver_polling_enabled);
+                waited = true;
+                work_event.wait(pred, wait_deadline);
+            }
             guard.reacquire();
 
-            if (run_batch(&local, 1) == 1)
-                return true;
+            if (run_batch(&local, 1) == 1) {
+                found = true;
+                break;
+            }
         }
 
-        return run_batch(&local, 1) == 1;
+        if (!found)
+            found = (run_batch(&local, 1) == 1);
+        if (waited && local.driver_polling_enabled &&
+            glob.driver.driver_needed() &&
+            !glob.driver.driver_lock.is_locked())
+            glob.driver.handoff();
+        return found;
     }
 
     worker_context::worker_context(worker_context_options options) {

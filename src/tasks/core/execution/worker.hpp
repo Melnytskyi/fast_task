@@ -30,7 +30,11 @@ namespace fast_task {
 
     void FT_API_LOCAL pool_worker_main(uint8_t slot);
 
+    template <counter_mode C>
     bool FT_API_LOCAL execute_task();
+
+    extern template bool FT_API_LOCAL execute_task<counter_mode::enabled>();
+    extern template bool FT_API_LOCAL execute_task<counter_mode::disabled>();
 }
 
 namespace fast_task::scheduler {

@@ -71,6 +71,36 @@ namespace fast_task {
         }
     }
 
+    void rw_mutex::read_rollback_cb(void* state_address) noexcept {
+        private_values& vals = values_of(state_address);
+        uint64_t previous = vals.state.fetch_sub(private_values::READER_ONE, std::memory_order_acq_rel);
+        reader_left(vals, previous);
+    }
+
+    void rw_mutex::write_rollback_cb(void* state_address, size_t task_id) noexcept {
+        private_values& vals = values_of(state_address);
+        uint64_t s = vals.state.load(std::memory_order_relaxed);
+        if ((s & private_values::WRITER_LOCKED) == 0 || vals.writer_owner.load(std::memory_order_relaxed) != task_id)
+            return;
+
+        vals.writer_owner.store(0, std::memory_order_relaxed);
+        uint64_t expected = s;
+        while (!vals.state.compare_exchange_weak(
+            expected,
+            expected & ~private_values::WRITER_LOCKED,
+            std::memory_order_release,
+            std::memory_order_relaxed
+        )) {
+        }
+
+        if ((expected & private_values::HAS_WRITER_WAITERS) != 0) {
+            if (wake_writers(vals, 1) == 0 && (vals.state.load(std::memory_order_acquire) & private_values::HAS_READER_WAITERS) != 0)
+                wake_readers(vals);
+        } else if ((expected & private_values::HAS_READER_WAITERS) != 0) {
+            wake_readers(vals);
+        }
+    }
+
     rw_mutex::rw_mutex() {
         FT_DEBUG_ONLY(register_object(this));
     }
@@ -154,12 +184,14 @@ namespace fast_task {
 
     void rw_mutex::lifecycle_read_lock(task&& lock_task) {
         {
-            fast_task::lock_guard guard(get_data(lock_task));
-            if (get_data(lock_task).is_running() || get_data(lock_task).is_ended())
+            const auto& ld = get_data(lock_task);
+            const uint64_t cur = ld.control.load(std::memory_order_acquire);
+            const auto st = task_object::extract_status(cur);
+            if (st == task_object::status_e::running || st == task_object::status_e::suspending || st == task_object::status_e::ended)
                 throw std::runtime_error("Task is running or completed and cannot be registered");
-            if (get_data(lock_task).is_scheduled() && (!get_data(lock_task).is_suspended() && get_data(lock_task).get_is_on_scheduler()))
+            if (st == task_object::status_e::scheduled)
                 throw std::runtime_error("Task is already in the scheduler queue");
-            if (!get_data(lock_task).vtable || !get_data(lock_task).vtable->on_start)
+            if (!ld.vtable || !ld.vtable->on_start)
                 throw std::logic_error("rw_mutex::lifecycle_read_lock requires the on_start callback to be set");
         }
         task::run([lock_task, this]() {
@@ -237,16 +269,7 @@ namespace fast_task {
                     time_point,
                     {private_values::WRITER_KEY}
                 )) {
-                uint64_t s = values.state.load(std::memory_order_acquire);
-                if ((s & private_values::OWNERSHIP_MASK) == 0) {
-                    if ((s & private_values::HAS_WRITER_WAITERS) != 0) {
-                        if (wake_writers(values, 1) == 0 &&
-                            (values.state.load(std::memory_order_acquire) & private_values::HAS_READER_WAITERS) != 0)
-                            wake_readers(values);
-                    } else if ((s & private_values::HAS_READER_WAITERS) != 0) {
-                        wake_readers(values);
-                    }
-                }
+                cleanup_timed_out_write_waiter();
                 return false;
             }
         }
@@ -278,18 +301,33 @@ namespace fast_task {
         }
     }
 
+    void rw_mutex::cleanup_timed_out_write_waiter() noexcept {
+        uint64_t s = values.state.load(std::memory_order_acquire);
+        if ((s & private_values::OWNERSHIP_MASK) == 0) {
+            if ((s & private_values::HAS_WRITER_WAITERS) != 0) {
+                if (wake_writers(values, 1) == 0 &&
+                    (values.state.load(std::memory_order_acquire) & private_values::HAS_READER_WAITERS) != 0)
+                    wake_readers(values);
+            } else if ((s & private_values::HAS_READER_WAITERS) != 0) {
+                wake_readers(values);
+            }
+        }
+    }
+
     bool rw_mutex::is_write_locked() {
         return (values.state.load(std::memory_order_relaxed) & private_values::WRITER_LOCKED) != 0;
     }
 
     void rw_mutex::lifecycle_write_lock(task&& lock_task) {
         {
-            fast_task::lock_guard guard(get_data(lock_task));
-            if (get_data(lock_task).is_running() || get_data(lock_task).is_ended())
+            const auto& ld = get_data(lock_task);
+            const uint64_t cur = ld.control.load(std::memory_order_acquire);
+            const auto st = task_object::extract_status(cur);
+            if (st == task_object::status_e::running || st == task_object::status_e::suspending || st == task_object::status_e::ended)
                 throw std::runtime_error("Task is running or completed and cannot be registered");
-            if (get_data(lock_task).is_scheduled() && (!get_data(lock_task).is_suspended() && get_data(lock_task).get_is_on_scheduler()))
+            if (st == task_object::status_e::scheduled)
                 throw std::runtime_error("Task is already in the scheduler queue");
-            if (!get_data(lock_task).vtable || !get_data(lock_task).vtable->on_start)
+            if (!ld.vtable || !ld.vtable->on_start)
                 throw std::logic_error("rw_mutex::lifecycle_write_lock requires the on_start callback to be set");
         }
         task::run([lock_task, this]() {
@@ -341,7 +379,8 @@ namespace fast_task {
             &rw_mutex::read_probe,
             lock_cb,
             state,
-            {private_values::READER_KEY}
+            {private_values::READER_KEY},
+            [](void* addr, size_t, futex::node_data) noexcept { rw_mutex::read_rollback_cb(addr); }
         );
     }
 
@@ -381,7 +420,8 @@ namespace fast_task {
             lock_cb,
             state,
             time_point,
-            {private_values::READER_KEY}
+            {private_values::READER_KEY},
+            [](void* addr, size_t, futex::node_data) noexcept { rw_mutex::read_rollback_cb(addr); }
         );
     }
 
@@ -423,7 +463,8 @@ namespace fast_task {
             &rw_mutex::write_probe,
             lock_cb,
             state,
-            {private_values::WRITER_KEY}
+            {private_values::WRITER_KEY},
+            [](void* addr, size_t tid, futex::node_data) noexcept { rw_mutex::write_rollback_cb(addr, tid); }
         );
     }
 
@@ -467,7 +508,8 @@ namespace fast_task {
             lock_cb,
             state,
             time_point,
-            {private_values::WRITER_KEY}
+            {private_values::WRITER_KEY},
+            [](void* addr, size_t tid, futex::node_data) noexcept { rw_mutex::write_rollback_cb(addr, tid); }
         );
     }
 }

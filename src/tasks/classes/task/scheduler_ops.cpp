@@ -10,29 +10,140 @@
 
 #include <fast_task/task.hpp>
 #include <tasks/_internal.hpp>
+#include <tasks/util/native_workers_singleton.hpp>
 
 namespace fast_task::scheduler {
     namespace {
-        size_t total_executing_tasks() {
-            size_t total = 0;
-            for (uint16_t i = 0; i < pool_table_size; ++i) {
-                if (auto pool = acquire_pool_ref(static_cast<uint8_t>(i)))
-                    total += pool->runtime.executing_tasks.load(std::memory_order_acquire);
+        bool all_pools_quiescent() {
+            uint64_t tok1[pool_table_size]{};
+            bool active1[pool_table_size]{};
+
+            for (;;) {
+                if (glob.driver.polling.load(std::memory_order_acquire))
+                    return false;
+                if (!glob.timing.wheel.empty_of_live_timers())
+                    return false;
+                if (util::native_workers_singleton::has_active_or_pending_io())
+                    return false;
+                if (glob.no_tasks.active_await_end_tasks.load(std::memory_order_acquire) != 0)
+                    return false;
+
+                for (uint16_t i = 0; i < pool_table_size; ++i) {
+                    active1[i] = false;
+                    tok1[i] = 0;
+                    auto pool = acquire_pool_ref(static_cast<uint8_t>(i));
+                    if (!pool)
+                        continue;
+                    active1[i] = true;
+                    if (!pool->ops.counters.quiescent_snapshot(*pool, tok1[i]))
+                        return false;
+                    if (pool->ops.queue.pending(*pool) != 0 || pool->ops.executors.any_work(*pool))
+                        return false;
+                }
+
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+
+                if (glob.driver.polling.load(std::memory_order_acquire))
+                    return false;
+                if (!glob.timing.wheel.empty_of_live_timers())
+                    return false;
+                if (util::native_workers_singleton::has_active_or_pending_io())
+                    return false;
+                if (glob.no_tasks.active_await_end_tasks.load(std::memory_order_acquire) != 0)
+                    return false;
+
+                bool changed = false;
+                for (uint16_t i = 0; i < pool_table_size; ++i) {
+                    auto pool = acquire_pool_ref(static_cast<uint8_t>(i));
+                    if (static_cast<bool>(pool) != active1[i]) {
+                        changed = true;
+                        break;
+                    }
+                    if (!pool)
+                        continue;
+                    uint64_t tok2 = 0;
+                    if (!pool->ops.counters.quiescent_snapshot(*pool, tok2))
+                        return false;
+                    if (pool->ops.queue.pending(*pool) != 0 || pool->ops.executors.any_work(*pool))
+                        return false;
+                    if (tok2 != tok1[i]) {
+                        changed = true;
+                        break;
+                    }
+                }
+                if (!changed)
+                    return true;
+                std::this_thread::yield();
             }
-            return total;
         }
 
-        bool any_pool_work() {
-            for (uint16_t i = 0; i < pool_table_size; ++i) {
-                auto pool = acquire_pool_ref(static_cast<uint8_t>(i));
-                if (!pool)
-                    continue;
-                if (pool->ops.queue.pending(*pool) != 0)
+        bool all_other_tasks_ended(const executors_local* loc) {
+            worker_pool_storage* self_pool = loc ? loc->owner_pool : nullptr;
+            const uint32_t self_slot = loc ? loc->registry_slot : UINT32_MAX;
+            const bool self_has_counter_slot = loc && loc->counter_slot != nullptr;
+
+            uint64_t tok1[pool_table_size]{};
+            bool active1[pool_table_size]{};
+
+            for (;;) {
+                if (glob.driver.polling.load(std::memory_order_acquire))
+                    return false;
+                if (!glob.timing.wheel.empty_of_live_timers())
+                    return false;
+                if (util::native_workers_singleton::has_active_or_pending_io())
+                    return false;
+
+                for (uint16_t i = 0; i < pool_table_size; ++i) {
+                    active1[i] = false;
+                    tok1[i] = 0;
+                    auto pool = acquire_pool_ref(static_cast<uint8_t>(i));
+                    if (!pool)
+                        continue;
+                    active1[i] = true;
+                    const bool ok = (pool.get() == self_pool)
+                                        ? pool->ops.counters.quiescent_other_snapshot(*pool, self_slot, self_has_counter_slot, tok1[i])
+                                        : pool->ops.counters.quiescent_snapshot(*pool, tok1[i]);
+                    if (!ok)
+                        return false;
+                    if (pool->ops.queue.pending(*pool) != 0 || pool->ops.executors.any_work(*pool))
+                        return false;
+                }
+
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+
+                if (glob.driver.polling.load(std::memory_order_acquire))
+                    return false;
+                if (!glob.timing.wheel.empty_of_live_timers())
+                    return false;
+                if (util::native_workers_singleton::has_active_or_pending_io())
+                    return false;
+
+                bool changed = false;
+                for (uint16_t i = 0; i < pool_table_size; ++i) {
+                    auto pool = acquire_pool_ref(static_cast<uint8_t>(i));
+                    if (static_cast<bool>(pool) != active1[i]) {
+                        changed = true;
+                        break;
+                    }
+                    if (!pool)
+                        continue;
+                    uint64_t tok2 = 0;
+                    const bool ok = (pool.get() == self_pool)
+                                        ? pool->ops.counters.quiescent_other_snapshot(*pool, self_slot, self_has_counter_slot, tok2)
+                                        : pool->ops.counters.quiescent_snapshot(*pool, tok2);
+                    if (!ok)
+                        return false;
+                    if (pool->ops.queue.pending(*pool) != 0 || pool->ops.executors.any_work(*pool))
+                        return false;
+                    if (tok2 != tok1[i]) {
+                        changed = true;
+                        break;
+                    }
+                }
+                if (!changed)
                     return true;
-                if (pool->ops.executors.any_work(*pool))
-                    return true;
+                std::this_thread::yield();
             }
-            return false;
         }
 
         void wake_all_pools() {
@@ -56,11 +167,23 @@ namespace fast_task::scheduler {
     }
 
     void ensure_global_worker() {
-        if (threads_manager::total_active() != 0)
-            return;
         auto& storage = global_storage();
-        if (storage.threads.live() == 0)
+        if (storage.closing.load(std::memory_order_acquire) ||
+            storage.runtime.stop_requested.load(std::memory_order_acquire) ||
+            storage.runtime.paused.load(std::memory_order_acquire))
+            return;
+        if (storage.config.fixed_workers) {
+            const uint16_t max_workers = storage.threads.max_limit();
+            if (max_workers != 0 && storage.threads.target() == 0)
+                spawn_pool_worker(storage, max_workers);
+            return;
+        }
+        if (storage.threads.active() == 0 && storage.threads.target() == 0 && storage.threads.max_limit() != 0) {
             spawn_pool_worker(storage, 1);
+            return;
+        }
+        if (storage.threads.dormant() != 0)
+            storage.dormant_event.notify_one();
     }
 
     void schedule_until(task&& task, fast_task::time_point time_point) {
@@ -75,26 +198,32 @@ namespace fast_task::scheduler {
         uint16_t awake_check = 0;
         {
             auto& td = get_data(lgr_task);
-            fast_task::lock_guard guard(td);
-            if (td.is_running() || td.is_ended()) {
+            bool was_created = false;
+            uint64_t cur = td.control.load(std::memory_order_acquire);
+            for (;;) {
+                const auto st = task_object::extract_status(cur);
+                if (st == task_object::status_e::running || st == task_object::status_e::suspending || st == task_object::status_e::ended) {
 #ifdef FT_ENABLE_ABORT_IF_ALREADY_STARTED
-                assert(false && "The task is already running or stopped.");
-                std::abort();
+                    assert(false && "The task is already running or stopped.");
+                    std::abort();
 #endif
-                return;
-            }
-            if (td.is_scheduled() && (!td.is_suspended() && td.get_is_on_scheduler())) {
+                    return;
+                }
+                if (st == task_object::status_e::scheduled) {
 #ifdef FT_ENABLE_ABORT_IF_ALREADY_STARTED
-                assert(false && "The task is already started.");
-                std::abort();
+                    assert(false && "The task is already started.");
+                    std::abort();
 #endif
-                return;
+                    return;
+                }
+                was_created = (st == task_object::status_e::created);
+                awake_check = task_object::extract_awake_check(cur);
+                const uint64_t next = task_object::with_status(cur, task_object::status_e::scheduled);
+                if (td.control.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire))
+                    break;
             }
-            if (td.is_created())
-                task_account_pool(td).runtime.executing_tasks.fetch_add(1, std::memory_order_acq_rel);
-
-            td.set_status(task_object::status_e::scheduled);
-            awake_check = td.awake_check;
+            if (was_created)
+                task_mark_created(td);
         }
 
         if (glob.shutdown.requested.load(std::memory_order_acquire)) {
@@ -120,70 +249,19 @@ namespace fast_task::scheduler {
             start(it);
     }
 
-    namespace {
-        bool claim_created(const task& tsk) noexcept {
-            task_object& raw = get_data(tsk);
-            task_object::status_e expected = task_object::status_e::created;
-            return raw.status.compare_exchange_strong(expected, task_object::status_e::scheduled, std::memory_order_acq_rel, std::memory_order_acquire);
-        }
-    }
-
     void start(task&& lgr_task) {
         if (!lgr_task) {
             start(static_cast<const task&>(lgr_task));
             return;
         }
-        ensure_global_worker();
-        if (claim_created(lgr_task)) {
-            route_task(std::move(lgr_task), nullptr, true);
-            return;
-        }
-        start(static_cast<const task&>(lgr_task));
+        route_start(std::move(lgr_task));
     }
 
     void start(const task& tsk) {
-        ensure_global_worker();
-
         assert(tsk && "Cannot start an empty task");
         if (!tsk)
             return;
-
-        if (claim_created(tsk)) {
-            route_task(task(tsk), nullptr, true);
-            return;
-        }
-
-        bool pre_scheduled = false;
-        {
-            auto& td = get_data(tsk);
-            fast_task::lock_guard guard(td);
-
-            // Reject if currently executing or completely dead
-            if (td.is_running() || td.is_ended()) {
-#ifdef FT_ENABLE_ABORT_IF_ALREADY_STARTED
-                assert(false && "The task is already running or stopped.");
-                std::abort();
-#endif
-                return;
-            }
-
-            // Reject if it is already scheduled but not yet executing
-            if (td.is_scheduled() && !td.is_suspended()) {
-#ifdef FT_ENABLE_ABORT_IF_ALREADY_STARTED
-                assert(false && "The task is already started.");
-                std::abort();
-#endif
-                return;
-            }
-
-            pre_scheduled = td.is_created();
-            td.set_status(task_object::status_e::scheduled);
-        }
-
-        if (pre_scheduled)
-            route_task(task(tsk), nullptr, true);
-        else
-            transfer_task(task(tsk));
+        route_start(task(tsk));
     }
 
     void become_task_executor() {
@@ -192,13 +270,33 @@ namespace fast_task::scheduler {
     }
 
     namespace {
+        thread_local uint64_t tl_expected_no_tasks_epoch = 0;
+
+        void wait_no_tasks_epoch(uint64_t seen_epoch) {
+            tl_expected_no_tasks_epoch = seen_epoch;
+            futex::wait_on_address(&glob.no_tasks.epoch, [](void* addr) {
+                return static_cast<std::atomic<uint64_t>*>(addr)->load(std::memory_order_acquire) != tl_expected_no_tasks_epoch;
+            });
+        }
+
+        void wait_no_tasks_epoch_until(uint64_t seen_epoch, fast_task::time_point deadline) {
+            tl_expected_no_tasks_epoch = seen_epoch;
+            futex::wait_on_address_until(
+                &glob.no_tasks.epoch,
+                [](void* addr) {
+                    return static_cast<std::atomic<uint64_t>*>(addr)->load(std::memory_order_acquire) != tl_expected_no_tasks_epoch;
+                },
+                deadline
+            );
+        }
+
         struct no_tasks_waiter_guard {
             no_tasks_waiter_guard() noexcept {
-                glob.no_tasks.waiters.fetch_add(1, std::memory_order_acq_rel);
+                glob.no_tasks.waiters.fetch_add(1, std::memory_order_seq_cst);
             }
 
             ~no_tasks_waiter_guard() {
-                glob.no_tasks.waiters.fetch_sub(1, std::memory_order_acq_rel);
+                glob.no_tasks.waiters.fetch_sub(1, std::memory_order_release);
             }
 
             no_tasks_waiter_guard(const no_tasks_waiter_guard&) = delete;
@@ -211,48 +309,100 @@ namespace fast_task::scheduler {
             threads_manager::count_thread_launch();
             taskExecutor({.mode = worker_entry::until_drained});
         } else {
-            mutex_unify uni(glob.no_tasks.guard);
-            fast_task::unique_lock l(uni);
+            fast_task::unique_lock l(glob.no_tasks.guard);
             no_tasks_waiter_guard waiter;
 
-            while (any_pool_work() || !glob.timing.wheel.empty() || total_executing_tasks()) {
+            for (;;) {
+                const uint64_t seen_epoch = glob.no_tasks.epoch.load(std::memory_order_acquire);
+                if (all_pools_quiescent())
+                    break;
                 ensure_global_worker();
 
                 if (glob.shutdown.requested.load(std::memory_order_acquire)) {
                     l.unlock();
-                    if (glob.driver.driver_lock.try_lock()) {
-                        std::unique_lock<fast_task::native::spin_lock> driver_guard(glob.driver.driver_lock, std::adopt_lock);
-                        glob.driver.poll(nullptr);
+                    if (glob.driver.try_claim()) {
+                        {
+                            std::unique_lock<fast_task::native::spin_lock> driver_guard(glob.driver.driver_lock, std::adopt_lock);
+                            glob.driver.poll(nullptr);
+                        }
+                        if (glob.driver.driver_needed())
+                            glob.driver.handoff();
                     }
+                    wait_no_tasks_epoch_until(seen_epoch, fast_task::clock::now() + std::chrono::milliseconds(1));
                     l.lock();
+                    continue;
                 }
 
-                glob.no_tasks.notifier.wait_for(l, std::chrono::milliseconds(10));
+                l.unlock();
+                wait_no_tasks_epoch_until(seen_epoch, fast_task::clock::now() + std::chrono::milliseconds(10));
+                l.lock();
             }
         }
     }
 
     void await_end_tasks(bool be_executor) {
         if (be_executor && !get_loc()) {
-            while (total_executing_tasks()) {
+            while (!all_pools_quiescent()) {
                 threads_manager::count_thread_launch();
                 taskExecutor({.mode = worker_entry::until_drained, .prevent_naming = true});
             }
         } else {
-            mutex_unify uni(glob.no_tasks.guard);
-            fast_task::unique_lock l(uni);
-            no_tasks_waiter_guard waiter;
+            if (auto* loc = get_loc(); loc && loc->is_task_thread) {
+                struct active_await_end_tasks_guard {
+                    active_await_end_tasks_guard() noexcept {
+                        glob.no_tasks.active_await_end_tasks.fetch_add(1, std::memory_order_seq_cst);
+                    }
 
-            if (auto* loc = get_loc(); loc && loc->is_task_thread)
-                while (total_executing_tasks() != 1) {
+                    ~active_await_end_tasks_guard() noexcept {
+                        glob.no_tasks.active_await_end_tasks.fetch_sub(1, std::memory_order_release);
+                        std::atomic_thread_fence(std::memory_order_seq_cst);
+                        notify_no_tasks_waiters();
+                    }
+
+                    active_await_end_tasks_guard(const active_await_end_tasks_guard&) = delete;
+                    active_await_end_tasks_guard& operator=(const active_await_end_tasks_guard&) = delete;
+                } active_guard;
+
+                fast_task::unique_lock l(glob.no_tasks.guard);
+                no_tasks_waiter_guard waiter;
+
+                for (;;) {
+                    auto* cur_loc = get_loc();
+                    const uint64_t seen_epoch = glob.no_tasks.epoch.load(std::memory_order_acquire);
+                    if (all_other_tasks_ended(cur_loc))
+                        break;
                     ensure_global_worker();
-                    glob.no_tasks.notifier.wait_for(l, std::chrono::milliseconds(1));
+                    struct self_suspended_guard {
+                        ~self_suspended_guard() noexcept {
+                            if (auto* resumed_loc = get_loc())
+                                resumed_loc->self_suspended_no_tasks = false;
+                        }
+                    };
+                    if (cur_loc) {
+                        cur_loc->self_suspended_no_tasks_epoch = seen_epoch;
+                        cur_loc->self_suspended_no_tasks = true;
+                    }
+                    l.unlock();
+                    {
+                        self_suspended_guard suspended_guard;
+                        wait_no_tasks_epoch(seen_epoch);
+                    }
+                    l.lock();
                 }
-            else
-                while (total_executing_tasks()) {
+            } else {
+                fast_task::unique_lock l(glob.no_tasks.guard);
+                no_tasks_waiter_guard waiter;
+
+                for (;;) {
+                    const uint64_t seen_epoch = glob.no_tasks.epoch.load(std::memory_order_acquire);
+                    if (all_pools_quiescent())
+                        break;
                     ensure_global_worker();
-                    glob.no_tasks.notifier.wait_for(l, std::chrono::milliseconds(1));
+                    l.unlock();
+                    wait_no_tasks_epoch_until(seen_epoch, fast_task::clock::now() + std::chrono::milliseconds(1));
+                    l.lock();
                 }
+            }
         }
     }
 
@@ -308,6 +458,7 @@ namespace fast_task::scheduler {
             for (task_object* raw : leftovers)
                 task::adopt(raw);
         }
+        glob.driver.claim_handoff.store(false, std::memory_order_seq_cst);
         glob.shutdown.executors_down.store(false, std::memory_order_release);
     }
 

@@ -112,6 +112,7 @@ namespace fast_task {
             }
 
             void await_resume() noexcept {
+                state.release();
                 if (mut) {
                     lock = Lock(*mut, AdoptTag{});
                     mut = nullptr;
@@ -150,6 +151,7 @@ namespace fast_task {
             }
 
             bool await_resume() noexcept {
+                state.release();
                 if (timed_out_early)
                     return false;
                 if (mut) {

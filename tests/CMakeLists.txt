@@ -55,6 +55,7 @@ add_subdirectory(stackfull)
 add_subdirectory(stackless)
 add_subdirectory(futures)
 add_subdirectory(mixed)
+add_subdirectory(e2e)
 
 if(NOT FAST_TASK_DISABLE_IO_TESTS)
     add_subdirectory(io)

@@ -123,3 +123,98 @@ TEST_F(TaskLimiterTest, MultipleSlots) {
     t3.await_task();
     EXPECT_FALSE(lim.is_locked());
 }
+
+TEST_F(TaskLimiterTest, ReentrantLockThrowsAtDefaultThreshold1) {
+    fast_task::limiter lim;
+    run_task([&] {
+        lim.lock();
+        EXPECT_THROW(lim.lock(), std::logic_error);
+        EXPECT_TRUE(lim.is_locked());
+        lim.unlock();
+        EXPECT_FALSE(lim.is_locked());
+    });
+}
+
+TEST_F(TaskLimiterTest, ReentrantLockThrowsAtThreshold2BothStates) {
+    fast_task::limiter lim;
+    lim.set_max_threshold(2);
+
+    // Case 1: count == 1 (1 permit still free)
+    run_task([&] {
+        lim.lock();
+        EXPECT_FALSE(lim.is_locked());
+        EXPECT_THROW(lim.lock(), std::logic_error);
+        lim.unlock();
+        EXPECT_FALSE(lim.is_locked());
+    });
+
+    // Case 2: count == 0 (second permit held by another task)
+    std::atomic<bool> holder_locked{false};
+    std::atomic<bool> release{false};
+    auto holder = fast_task::task::run([&] {
+        lim.lock();
+        holder_locked.store(true, std::memory_order_release);
+        while (!release.load(std::memory_order_acquire))
+            fast_task::this_task::sleep_for(std::chrono::milliseconds(2));
+        lim.unlock();
+    });
+
+    while (!holder_locked.load(std::memory_order_acquire))
+        fast_task::native::this_thread::yield();
+
+    run_task([&] {
+        lim.lock();
+        EXPECT_TRUE(lim.is_locked());
+        EXPECT_THROW(lim.lock(), std::logic_error);
+        lim.unlock();
+    });
+
+    release.store(true, std::memory_order_release);
+    holder.await_task();
+    EXPECT_FALSE(lim.is_locked());
+}
+
+TEST_F(TaskLimiterTest, ReentrantTryLockAndTryLockForReturnFalse) {
+    for (size_t thresh : {size_t(1), size_t(2)}) {
+        fast_task::limiter lim;
+        lim.set_max_threshold(thresh);
+        run_task([&] {
+            lim.lock();
+            EXPECT_FALSE(lim.try_lock());
+            EXPECT_FALSE(lim.try_lock_for(std::chrono::milliseconds(5)));
+            lim.unlock();
+            EXPECT_FALSE(lim.is_locked());
+        });
+    }
+}
+
+TEST_F(TaskLimiterTest, AsyncLockExceedingInlineCapacityDoesNotSpin) {
+    constexpr int kHolders = 40;
+    fast_task::limiter lim;
+    lim.set_max_threshold(kHolders);
+    fast_task::latch all_locked(kHolders);
+    fast_task::manual_reset_event release;
+    std::atomic<int> acquired{0};
+
+    std::vector<fast_task::task_coro<void>> coros;
+    coros.reserve(kHolders);
+    for (int i = 0; i < kHolders; ++i) {
+        coros.push_back([](fast_task::limiter& l, fast_task::latch& latch_ref, fast_task::manual_reset_event& rel, std::atomic<int>& acq) -> fast_task::task_coro<void> {
+            co_await l.async_lock();
+            acq.fetch_add(1, std::memory_order_relaxed);
+            latch_ref.count_down();
+            co_await rel.async_wait();
+            l.unlock();
+            co_return;
+        }(lim, all_locked, release, acquired));
+        fast_task::scheduler::start(coros.back().get_task());
+    }
+
+    all_locked.wait();
+    EXPECT_EQ(acquired.load(), kHolders);
+    EXPECT_TRUE(lim.is_locked());
+    release.set();
+    for (auto& c : coros)
+        c->await_task();
+    EXPECT_FALSE(lim.is_locked());
+}

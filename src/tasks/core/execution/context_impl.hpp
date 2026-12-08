@@ -36,6 +36,7 @@ namespace fast_task::scheduler {
         size_t poll_all();
         size_t poll_until(size_t count, fast_task::time_point time_point);
         bool next_until(fast_task::time_point time_point);
+        size_t run_batch_step(size_t count, bool* retire_requested = nullptr);
     };
 }
 

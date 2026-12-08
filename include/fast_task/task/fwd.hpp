@@ -19,8 +19,6 @@ namespace fast_task {
     class mutex;
     class recursive_mutex;
     class rw_mutex;
-    class mutex_unify;
-    class multiply_mutex;
     class condition_variable;
     class semaphore;
     class limiter;

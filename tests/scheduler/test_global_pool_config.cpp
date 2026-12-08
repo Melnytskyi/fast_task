@@ -33,15 +33,17 @@ TEST(GlobalPoolConfig, AcceptsNonDefaultPolicyBeforeUse) {
     fast_task::scheduler::shut_down();
     auto& pool = fast_task::scheduler::worker_pool::global();
 
+    constexpr auto non_default_balancer = fast_task::scheduler::worker_balancer::hill_climb;
+
     fast_task::scheduler::worker_pool::configure_global(global_options(
         fast_task::scheduler::queue_policy::priority_fifo,
         fast_task::scheduler::idle_policy::busy_spin,
-        fast_task::scheduler::worker_balancer::hill_climb
+        non_default_balancer
     ));
 
     ASSERT_TRUE(pool.is_global());
     const auto stats = pool.stats();
-    expect_policy(stats, fast_task::scheduler::queue_policy::priority_fifo, fast_task::scheduler::idle_policy::busy_spin, fast_task::scheduler::worker_balancer::hill_climb);
+    expect_policy(stats, fast_task::scheduler::queue_policy::priority_fifo, fast_task::scheduler::idle_policy::busy_spin, non_default_balancer);
     EXPECT_EQ(stats.name, std::string("global"));
     EXPECT_EQ(stats.max_workers, 4u);
     fast_task::scheduler::shut_down();
@@ -51,10 +53,12 @@ TEST(GlobalPoolConfig, LastConfigurationWinsBeforeUse) {
     fast_task::scheduler::shut_down();
     auto& pool = fast_task::scheduler::worker_pool::global();
 
+    constexpr auto first_balancer = fast_task::scheduler::worker_balancer::hill_climb;
+
     fast_task::scheduler::worker_pool::configure_global(global_options(
         fast_task::scheduler::queue_policy::priority_fifo,
         fast_task::scheduler::idle_policy::busy_spin,
-        fast_task::scheduler::worker_balancer::hill_climb
+        first_balancer
     ));
     fast_task::scheduler::worker_pool::configure_global(global_options(
         fast_task::scheduler::queue_policy::priority_fifo,

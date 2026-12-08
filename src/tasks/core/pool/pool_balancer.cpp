@@ -104,7 +104,7 @@ namespace fast_task {
             return;
         }
 
-        const uint64_t completions = pool.runtime.completed_tasks.load(std::memory_order_relaxed);
+        const uint64_t completions = pool.ops.counters.completed(pool);
         if (window.last_ns == 0 || now - window.last_ns > balance_max_window_ns) {
             restart_window(window, now, completions);
             return;

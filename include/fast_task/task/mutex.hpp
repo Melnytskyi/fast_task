@@ -21,7 +21,6 @@ namespace fast_task {
     class FT_API mutex {
         friend class recursive_mutex;
         friend struct debug::_debug_collect;
-        friend class mutex_unify;
         friend class condition_variable;
 
         std::atomic_size_t state;
@@ -71,7 +70,6 @@ namespace fast_task {
 
     class FT_API recursive_mutex {
         friend struct debug::_debug_collect;
-        friend class mutex_unify;
         mutex mut;
         std::atomic<uint32_t> recursive_count{0};
 
@@ -114,7 +112,6 @@ namespace fast_task {
 
     class FT_API rw_mutex {
         friend struct debug::_debug_collect;
-        friend class mutex_unify;
 
         struct FT_API_LOCAL private_values {
             static constexpr inline uint64_t READER_ONE = 1;
@@ -162,6 +159,9 @@ namespace fast_task {
         static size_t wake_writers(private_values& values, size_t count);
         static size_t wake_readers(private_values& values);
         static void reader_left(private_values& values, uint64_t state) noexcept;
+        static void read_rollback_cb(void* state_address) noexcept;
+        static void write_rollback_cb(void* state_address, size_t task_id) noexcept;
+        void cleanup_timed_out_write_waiter() noexcept;
 
 
     public:
@@ -239,7 +239,9 @@ namespace fast_task {
                 return !mutex.enter_read_wait(h.promise().task_object, state);
             }
 
-            void await_resume() noexcept {}
+            void await_resume() noexcept {
+                state.release();
+            }
         };
 
         struct write_lock_awaiter {
@@ -255,7 +257,9 @@ namespace fast_task {
                 return !mutex.enter_write_wait(h.promise().task_object, state);
             }
 
-            void await_resume() noexcept {}
+            void await_resume() noexcept {
+                state.release();
+            }
         };
 
         struct try_read_lock_until_awaiter {
@@ -264,6 +268,7 @@ namespace fast_task {
             fast_task::time_point time_point;
             fast_task::task task_obj;
             bool successful = false;
+            bool suspended = false;
 
             bool await_ready() noexcept {
                 if (mutex.try_read_lock()) {
@@ -280,13 +285,18 @@ namespace fast_task {
                     successful = !task_obj.has_wait_timed_out();
                     return false;
                 }
+                suspended = true;
                 return true;
             }
 
             bool await_resume() noexcept {
+                state.release();
                 if (successful)
                     return true;
-                successful = !task_obj.has_wait_timed_out();
+                if (suspended)
+                    successful = !task_obj.has_wait_timed_out();
+                if (!successful)
+                    mutex.cleanup_timed_out_write_waiter();
                 return successful;
             }
         };
@@ -297,6 +307,7 @@ namespace fast_task {
             fast_task::time_point time_point;
             fast_task::task task_obj;
             bool successful = false;
+            bool suspended = false;
 
             bool await_ready() noexcept {
                 if (mutex.try_write_lock()) {
@@ -313,13 +324,18 @@ namespace fast_task {
                     successful = !task_obj.has_wait_timed_out();
                     return false;
                 }
+                suspended = true;
                 return true;
             }
 
             bool await_resume() noexcept {
+                state.release();
                 if (successful)
                     return true;
-                successful = !task_obj.has_wait_timed_out();
+                if (suspended)
+                    successful = !task_obj.has_wait_timed_out();
+                if (!successful)
+                    mutex.cleanup_timed_out_write_waiter();
                 return successful;
             }
         };

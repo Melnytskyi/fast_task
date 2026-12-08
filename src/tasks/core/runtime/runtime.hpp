@@ -28,8 +28,10 @@ namespace fast_task {
     struct FT_API_LOCAL scheduler_runtime {
         struct no_tasks_state {
             fast_task::native::rw_mutex guard;
-            condition_variable_any notifier;
+            std::atomic<uint64_t> epoch{0};
             std::atomic<uint32_t> waiters{0};
+            std::atomic<uint32_t> active_await_end_tasks{0};
+            std::atomic<uint32_t> pool_idle_waiters{0};
         };
 
         struct timing_state {

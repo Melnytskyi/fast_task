@@ -78,6 +78,13 @@ namespace fast_task {
             bool allow_dormant_sharing = false;
             bool inherit_pool_on_spawn = false;
             bool allow_implicit_start = false;
+            bool fixed_workers = false;
+            // When false, omits hot-path executing/in_run/completed counter updates (stats() reports 0).
+            // Quiescence checks (wait_idle, await_no_tasks, await_end_tasks) track queued work, active worker
+            // bursts, timers, active I/O, and active await_end_tasks() waiters; tasks suspended on general
+            // user synchronization primitives (e.g., mutex, manual_reset_event) without timers/I/O are not
+            // tracked when enable_counters == false.
+            bool enable_counters = true;
 
             queue_policy queue = queue_policy::work_stealing_lifo;
             idle_policy idle = idle_policy::wait;
@@ -110,6 +117,8 @@ namespace fast_task {
             uint32_t affinity_failures = 0;
             bool paused = false;
             bool shutting_down = false;
+            bool fixed_workers = false;
+            bool counters_enabled = true;
         };
 
         struct runtime_stats {
@@ -174,7 +183,7 @@ namespace fast_task {
         };
 
         class FT_API worker_pool {
-            static constexpr size_t storage_size = 8192 + 64;
+            static constexpr size_t storage_size = 12288 + 64;
             alignas(64) std::byte storage[storage_size];
 
             struct global_pool_tag {};

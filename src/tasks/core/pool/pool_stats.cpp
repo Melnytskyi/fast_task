@@ -30,13 +30,21 @@ namespace fast_task::scheduler {
             ws.borrowed_out = counts.borrowed_out;
             ws.live_threads = counts.live;
             ws.queued_tasks_approx = pool.ops.queue.pending(pool);
-            ws.executing_tasks = pool.runtime.executing_tasks.load(std::memory_order_relaxed);
-            ws.in_run_tasks = pool_in_run_tasks(pool);
-            ws.completed_tasks = pool.runtime.completed_tasks.load(std::memory_order_relaxed);
+            if (pool_counters_enabled(pool)) {
+                ws.executing_tasks = pool.ops.counters.executing(pool, 0);
+                ws.in_run_tasks = pool.ops.counters.in_run(pool);
+                ws.completed_tasks = pool.ops.counters.completed(pool);
+            } else {
+                ws.executing_tasks = 0;
+                ws.in_run_tasks = 0;
+                ws.completed_tasks = 0;
+            }
             ws.balance_samples = pool.ops.balancer.samples(pool);
             ws.affinity_failures = pool.runtime.affinity_failures.load(std::memory_order_relaxed);
             ws.paused = pool.runtime.paused.load(std::memory_order_relaxed);
             ws.shutting_down = pool.closing;
+            ws.fixed_workers = pool.config.fixed_workers;
+            ws.counters_enabled = pool_counters_enabled(pool);
             return ws;
         }
     }
@@ -47,13 +55,30 @@ namespace fast_task::scheduler {
 
     bool worker_pool::wait_idle(fast_task::time_point deadline) {
         auto* pool = &storage_of(*this);
-        while (pool->runtime.executing_tasks.load(std::memory_order_acquire) != 0 ||
-               pool_in_run_tasks(*pool) != 0) {
-            if (fast_task::clock::now() >= deadline)
-                return false;
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        return true;
+        if (pool->ops.counters.quiescent(*pool))
+            return true;
+
+        struct idle_waiter_guard {
+            std::atomic<uint32_t>& waiters;
+
+            explicit idle_waiter_guard(std::atomic<uint32_t>& w) noexcept : waiters(w) {
+                waiters.fetch_add(1, std::memory_order_seq_cst);
+                glob.no_tasks.pool_idle_waiters.fetch_add(1, std::memory_order_seq_cst);
+            }
+
+            ~idle_waiter_guard() noexcept {
+                glob.no_tasks.pool_idle_waiters.fetch_sub(1, std::memory_order_release);
+                waiters.fetch_sub(1, std::memory_order_release);
+            }
+
+            idle_waiter_guard(const idle_waiter_guard&) = delete;
+            idle_waiter_guard& operator=(const idle_waiter_guard&) = delete;
+        } waiter_guard(pool->runtime.idle_waiters);
+
+        return pool->runtime.idle_event.wait(
+            [pool] { return pool->ops.counters.quiescent(*pool); },
+            deadline
+        );
     }
 
     runtime_stats get_runtime_stats() {

@@ -18,6 +18,8 @@ namespace fast_task {
                 return;
             storage.closing = true;
         }
+        if (!storage.is_global)
+            glob.driver.unregister_driver_pool(storage.pool_index);
         storage.runtime.stop_requested.store(true, std::memory_order_release);
         storage.runtime.paused.store(false, std::memory_order_release);
         if (storage.config.allow_implicit_start)
@@ -74,6 +76,14 @@ namespace fast_task {
         wait_until_quiet(no_borrowed_in, wake);
         wait_until_quiet(no_borrowed_out, wake);
 
+        const uint8_t old_pool_index = storage.pool_index;
+        const uint32_t old_slot_token = storage.slot_token();
+        if (!storage.is_global) {
+            release_pool_slot(old_pool_index);
+            storage.pool_index = global_pool_index;
+            storage.pool_gen = 0;
+        }
+
         std::vector<task_object*> drained;
         storage.ops.queue.drain_all(storage, drained);
 
@@ -82,31 +92,25 @@ namespace fast_task {
             if (!curr_task)
                 continue;
             if (!abort_tasks) {
-                retarget_task(*obj, global_storage());
+                if (obj->get_pool_slot() == old_slot_token)
+                    retarget_task(*obj, global_storage());
                 transfer_task(std::move(curr_task));
                 continue;
             }
-            bool should_decrement = false;
-            {
-                fast_task::lock_guard task_guard(get_data(curr_task));
-                if (!get_data(curr_task).get_completed()) {
-                    get_data(curr_task).set_completed(true);
-                    should_decrement = true;
-                }
-            }
-            get_data(curr_task).end_of_life_notify();
-            if (should_decrement)
-                task_mark_completed(get_data(curr_task));
+            auto& data = get_data(curr_task);
+            uint32_t acc_pool_slot = task_object::unassigned_pool_slot;
+            const bool claimed = data.claim_completion_for_end(&acc_pool_slot);
+            if (claimed && acc_pool_slot != task_object::unassigned_pool_slot)
+                task_mark_completed(data, nullptr, acc_pool_slot, false);
+            data.publish_ended_and_notify(false, false);
+            if (claimed && acc_pool_slot != task_object::unassigned_pool_slot)
+                task_notify_completed(nullptr, acc_pool_slot);
         }
 
-        if (!storage.is_global) {
-            release_pool_slot(storage.pool_index);
-            auto no_refs = [&storage] {
-                return storage.active_refs.load(std::memory_order_acquire) == 0;
-            };
-            auto noop = [] {};
-            wait_until_quiet(no_refs, noop);
-            storage.pool_index = global_pool_index;
+        if (!storage.is_global &&
+            !glob.shutdown.executors_down.load(std::memory_order_acquire) &&
+            glob.driver.driver_needed()) {
+            glob.driver.handoff();
         }
     }
 }

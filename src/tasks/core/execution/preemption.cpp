@@ -51,10 +51,11 @@ namespace fast_task {
     #endif
         {
             auto& task_data = get_data(loc->curr_task);
-            worker_pool_storage* pool = task_data.get_pool_assigned()
-                                            ? pool_for_index(task_data.pool_index)
-                                            : nullptr;
-            if (!pool)
+            pool_ref pool_guard = task_data.get_pool_assigned()
+                                    ? acquire_pool_ref_slot(task_data.get_pool_slot())
+                                    : pool_ref{};
+            worker_pool_storage* pool = pool_guard.get();
+            if (!pool || (!pool->is_global && pool->closing.load(std::memory_order_acquire)))
                 pool = &global_storage();
             if (!has_queued_work(pool, loc)) {
                 timer_reinit();
@@ -69,11 +70,8 @@ namespace fast_task {
         ++glob.interrupts;
         auto curr_task = loc->curr_task;
         ++get_execution_data(curr_task).interrupt_count;
-        auto old_relock = get_data(curr_task).get_relock();
-        get_data(curr_task).set_relock(nullptr);
         loc->yield_request = true;
         swapCtx();
-        get_data(curr_task).set_relock(old_relock);
     }
 
     void set_interruptTask() {

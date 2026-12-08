@@ -18,7 +18,7 @@ namespace fast_task {
         if (glob.timing.enabled.load(std::memory_order_acquire))
             return;
         bool expected = false;
-        if (glob.timing.enabled.compare_exchange_strong(expected, true, std::memory_order_acquire))
+        if (glob.timing.enabled.compare_exchange_strong(expected, true, std::memory_order_acq_rel, std::memory_order_acquire))
             glob.driver.wake();
     }
 
@@ -32,7 +32,7 @@ namespace fast_task {
             task& awake
         ) {
             const uint64_t tick = wheel.to_ticks(t);
-            wheel.insert(tick, awake, get_data(awake).awake_check, !can_be_scheduled_task_to_hot());
+            wheel.insert(tick, awake, get_data(awake).get_awake_check(), !can_be_scheduled_task_to_hot());
             return tick;
         }
 

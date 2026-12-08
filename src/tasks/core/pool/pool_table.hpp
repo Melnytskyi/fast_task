@@ -15,24 +15,24 @@
 namespace fast_task {
     struct FT_API_LOCAL pool_ref {
         worker_pool_storage* ptr = nullptr;
-        bool counted = false;
+        std::atomic<uint32_t>* ref_counter = nullptr;
 
         pool_ref() noexcept = default;
-        explicit pool_ref(worker_pool_storage* p, bool ref_counted = true) noexcept
-            : ptr(p), counted(p != nullptr && ref_counted) {}
+        explicit pool_ref(worker_pool_storage* p, std::atomic<uint32_t>* rc = nullptr) noexcept
+            : ptr(p), ref_counter(p != nullptr ? rc : nullptr) {}
         pool_ref(const pool_ref&) = delete;
         pool_ref& operator=(const pool_ref&) = delete;
-        pool_ref(pool_ref&& other) noexcept : ptr(other.ptr), counted(other.counted) {
+        pool_ref(pool_ref&& other) noexcept : ptr(other.ptr), ref_counter(other.ref_counter) {
             other.ptr = nullptr;
-            other.counted = false;
+            other.ref_counter = nullptr;
         }
         pool_ref& operator=(pool_ref&& other) noexcept {
             if (this != &other) {
                 reset();
                 ptr = other.ptr;
-                counted = other.counted;
+                ref_counter = other.ref_counter;
                 other.ptr = nullptr;
-                other.counted = false;
+                other.ref_counter = nullptr;
             }
             return *this;
         }
@@ -42,10 +42,10 @@ namespace fast_task {
 
         void reset() noexcept {
             if (ptr) {
-                if (counted)
-                    ptr->active_refs.fetch_sub(1, std::memory_order_release);
+                if (ref_counter)
+                    ref_counter->fetch_sub(1, std::memory_order_release);
                 ptr = nullptr;
-                counted = false;
+                ref_counter = nullptr;
             }
         }
 
@@ -63,13 +63,16 @@ namespace fast_task {
         }
     };
 
+    struct executors_local;
+
     pool_ref FT_API_LOCAL acquire_pool_ref(uint8_t index) noexcept;
+    pool_ref FT_API_LOCAL acquire_pool_ref_slot(uint32_t slot_state) noexcept;
     pool_ref FT_API_LOCAL acquire_implicit_pool_ref() noexcept;
     uint8_t allocate_pool_slot(worker_pool_storage* storage);
     worker_pool_storage* release_pool_slot(uint8_t index) noexcept;
     void FT_API_LOCAL refresh_implicit_pool();
     bool FT_API_LOCAL pool_pristine(const worker_pool_storage& pool) noexcept;
-    void FT_API_LOCAL retarget_task(task_object& t, worker_pool_storage& to) noexcept;
+    void FT_API_LOCAL retarget_task(task_object& t, worker_pool_storage& to, executors_local* loc = nullptr) noexcept;
 }
 
 #endif /* FAST_TASK_CORE_POOL_TABLE */

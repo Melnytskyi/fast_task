@@ -61,11 +61,11 @@ namespace fast_task {
         futex_word send_futex_;
 
         bool has_item() const noexcept {
-            return head_.load(std::memory_order_acquire) != tail_.load(std::memory_order_acquire);
+            return head_.load(std::memory_order_seq_cst) != tail_.load(std::memory_order_seq_cst);
         }
 
         bool has_space() const noexcept {
-            return (head_.load(std::memory_order_acquire) - tail_.load(std::memory_order_acquire)) < capacity_;
+            return (head_.load(std::memory_order_seq_cst) - tail_.load(std::memory_order_seq_cst)) < capacity_;
         }
 
         static bool check_recv_ready(void* addr) noexcept {
@@ -85,12 +85,12 @@ namespace fast_task {
         }
 
         void wake_receiver() noexcept {
-            if ((recv_futex_.bits.load(std::memory_order_acquire) & detail::channel_has_waiter_bit) != 0)
+            if ((recv_futex_.bits.load(std::memory_order_seq_cst) & detail::channel_has_waiter_bit) != 0)
                 futex::wake_on_address(&recv_futex_.bits, detail::channel_release_waiter_bit, 1);
         }
 
         void wake_sender() noexcept {
-            if ((send_futex_.bits.load(std::memory_order_acquire) & detail::channel_has_waiter_bit) != 0)
+            if ((send_futex_.bits.load(std::memory_order_seq_cst) & detail::channel_has_waiter_bit) != 0)
                 futex::wake_on_address(&send_futex_.bits, detail::channel_release_waiter_bit, 1);
         }
 

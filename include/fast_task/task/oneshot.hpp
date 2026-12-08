@@ -29,10 +29,14 @@
 #endif
 
 namespace fast_task {
+    template <class T>
+    class oneshot_receiver;
+
     // Lock-free single-use one-shot value channel.
     // Can be stack-embedded (0 heap allocations) or shared via make_oneshot<T>().
     template <class T>
     class oneshot {
+        friend class oneshot_receiver<T>;
         static constexpr uint8_t STATUS_MASK = 0x07;
         static constexpr uint8_t WAITER_BIT = 0x80;
 
@@ -200,47 +204,57 @@ namespace fast_task {
     private:
         struct recv_awaiter {
             enter_state state;
-            oneshot& os;
+            oneshot* os;
+            std::shared_ptr<oneshot> guard{};
 
             bool await_ready() noexcept {
-                return os.is_ready();
+                return !os || os->is_ready();
             }
 
             template <class Promise>
             bool await_suspend(std::coroutine_handle<Promise> h) {
+                if (!os)
+                    return false;
                 if constexpr (std::derived_from<Promise, task_promise_base>) {
-                    return !os.enter_wait(h.promise().task_object, state);
+                    return !os->enter_wait(h.promise().task_object, state);
                 } else {
                     auto bridge = detail::make_event_foreign_bridge_task(h.address());
-                    return !os.enter_wait(bridge, state);
+                    return !os->enter_wait(bridge, state);
                 }
             }
 
             std::optional<T> await_resume() {
-                return os.try_recv();
+                if (!os)
+                    return std::nullopt;
+                return os->try_recv();
             }
         };
 
         struct get_awaiter {
             enter_state state;
-            oneshot& os;
+            oneshot* os;
+            std::shared_ptr<oneshot> guard{};
 
             bool await_ready() noexcept {
-                return os.is_ready();
+                return !os || os->is_ready();
             }
 
             template <class Promise>
             bool await_suspend(std::coroutine_handle<Promise> h) {
+                if (!os)
+                    return false;
                 if constexpr (std::derived_from<Promise, task_promise_base>) {
-                    return !os.enter_wait(h.promise().task_object, state);
+                    return !os->enter_wait(h.promise().task_object, state);
                 } else {
                     auto bridge = detail::make_event_foreign_bridge_task(h.address());
-                    return !os.enter_wait(bridge, state);
+                    return !os->enter_wait(bridge, state);
                 }
             }
 
             T await_resume() {
-                auto res = os.try_recv();
+                if (!os)
+                    throw std::runtime_error("fast_task::oneshot_receiver is empty");
+                auto res = os->try_recv();
                 if (!res.has_value())
                     throw std::runtime_error("fast_task::oneshot closed without value");
                 return std::move(*res);
@@ -249,11 +263,11 @@ namespace fast_task {
 
     public:
         [[nodiscard]] auto async_recv() {
-            return recv_awaiter{{}, *this};
+            return recv_awaiter{{}, this};
         }
 
         [[nodiscard]] auto async_get() {
-            return get_awaiter{{}, *this};
+            return get_awaiter{{}, this};
         }
 #endif
     };
@@ -357,11 +371,11 @@ namespace fast_task {
 
 #if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)
         [[nodiscard]] auto async_recv() {
-            return state_->async_recv();
+            return typename oneshot<T>::recv_awaiter{{}, state_.get(), state_};
         }
 
         [[nodiscard]] auto async_get() {
-            return state_->async_get();
+            return typename oneshot<T>::get_awaiter{{}, state_.get(), state_};
         }
 #endif
     };

@@ -316,3 +316,212 @@ TEST_F(ChannelTest, TaskGroupDestructorAwaitsRemainingTasks) {
 
     EXPECT_LE(completed.load(), 4);
 }
+
+TEST_F(ChannelTest, ContendedOneSlotCoroutineChannelAcrossPools) {
+    fast_task::scheduler::worker_pool_options opts;
+    opts.min_workers = 2;
+    opts.max_workers = 2;
+    opts.initial_workers = 2;
+    fast_task::scheduler::worker_pool pool_a(opts);
+    fast_task::scheduler::worker_pool pool_b(opts);
+
+    constexpr int kProducers = 8;
+    constexpr int kConsumers = 8;
+    constexpr int kPerProducer = 100;
+    const int kExpectedSum = kProducers * (kPerProducer * (kPerProducer + 1) / 2);
+
+    fast_task::bounded_channel<int> ch(1);
+    std::atomic<int> sum{0};
+    std::atomic<int> done_producers{0};
+    std::atomic<int> completed_coros{0};
+
+    std::vector<fast_task::task_coro<void>> tasks;
+    tasks.reserve(kProducers + kConsumers);
+
+    for (int p = 0; p < kProducers; ++p) {
+        auto c = [](fast_task::bounded_channel<int>& channel, std::atomic<int>& done_prod, std::atomic<int>& comp, int per_prod, int num_prod) -> fast_task::task_coro<void> {
+            for (int i = 1; i <= per_prod; ++i)
+                EXPECT_TRUE(co_await channel.async_send(i));
+            if (done_prod.fetch_add(1, std::memory_order_acq_rel) + 1 == num_prod)
+                channel.close();
+            comp.fetch_add(1, std::memory_order_relaxed);
+            co_return;
+        }(ch, done_producers, completed_coros, kPerProducer, kProducers);
+        pool_a.bind(c.get_task());
+        fast_task::scheduler::start(c.get_task());
+        tasks.push_back(std::move(c));
+    }
+
+    for (int k = 0; k < kConsumers; ++k) {
+        auto c = [](fast_task::bounded_channel<int>& channel, std::atomic<int>& out_sum, std::atomic<int>& comp) -> fast_task::task_coro<void> {
+            while (auto v = co_await channel.async_recv())
+                out_sum.fetch_add(*v, std::memory_order_relaxed);
+            comp.fetch_add(1, std::memory_order_relaxed);
+            co_return;
+        }(ch, sum, completed_coros);
+        pool_b.bind(c.get_task());
+        fast_task::scheduler::start(c.get_task());
+        tasks.push_back(std::move(c));
+    }
+
+    for (auto& c : tasks)
+        c->await_task();
+
+    EXPECT_EQ(completed_coros.load(), kProducers + kConsumers);
+    EXPECT_EQ(sum.load(), kExpectedSum);
+}
+
+TEST_F(ChannelTest, ContendedThrowingTypeCoroutineChannels) {
+    constexpr int kProducers = 4;
+    constexpr int kConsumers = 4;
+    constexpr int kPerProducer = 60;
+    const int kExpectedSum = kProducers * (kPerProducer * (kPerProducer + 1) / 2);
+
+    // Bounded blocking channel (throwing_value) inside task_coro
+    {
+        fast_task::bounded_channel<throwing_value> ch(1);
+        std::atomic<int> sum{0};
+        std::atomic<int> done_producers{0};
+        std::vector<fast_task::task_coro<void>> tasks;
+
+        for (int p = 0; p < kProducers; ++p) {
+            auto c = [](fast_task::bounded_channel<throwing_value>& channel, std::atomic<int>& done_prod, int per_prod, int num_prod) -> fast_task::task_coro<void> {
+                for (int i = 1; i <= per_prod; ++i)
+                    EXPECT_TRUE(co_await channel.async_send(throwing_value{i}));
+                if (done_prod.fetch_add(1, std::memory_order_acq_rel) + 1 == num_prod)
+                    channel.close();
+                co_return;
+            }(ch, done_producers, kPerProducer, kProducers);
+            fast_task::scheduler::start(c.get_task());
+            tasks.push_back(std::move(c));
+        }
+
+        for (int k = 0; k < kConsumers; ++k) {
+            auto c = [](fast_task::bounded_channel<throwing_value>& channel, std::atomic<int>& out_sum) -> fast_task::task_coro<void> {
+                while (auto v = co_await channel.async_recv())
+                    out_sum.fetch_add(v->v, std::memory_order_relaxed);
+                co_return;
+            }(ch, sum);
+            fast_task::scheduler::start(c.get_task());
+            tasks.push_back(std::move(c));
+        }
+
+        for (auto& c : tasks)
+            c->await_task();
+        EXPECT_EQ(sum.load(), kExpectedSum);
+    }
+
+    // Unbounded blocking channel (throwing_value) inside task_coro
+    {
+        fast_task::unbounded_channel<throwing_value> ch;
+        std::atomic<int> sum{0};
+        std::atomic<int> done_producers{0};
+        std::vector<fast_task::task_coro<void>> tasks;
+
+        for (int p = 0; p < kProducers; ++p) {
+            auto c = [](fast_task::unbounded_channel<throwing_value>& channel, std::atomic<int>& done_prod, int per_prod, int num_prod) -> fast_task::task_coro<void> {
+                for (int i = 1; i <= per_prod; ++i)
+                    EXPECT_TRUE(channel.send(throwing_value{i}));
+                if (done_prod.fetch_add(1, std::memory_order_acq_rel) + 1 == num_prod)
+                    channel.close();
+                co_return;
+            }(ch, done_producers, kPerProducer, kProducers);
+            fast_task::scheduler::start(c.get_task());
+            tasks.push_back(std::move(c));
+        }
+
+        for (int k = 0; k < kConsumers; ++k) {
+            auto c = [](fast_task::unbounded_channel<throwing_value>& channel, std::atomic<int>& out_sum) -> fast_task::task_coro<void> {
+                while (auto v = co_await channel.async_recv())
+                    out_sum.fetch_add(v->v, std::memory_order_relaxed);
+                co_return;
+            }(ch, sum);
+            fast_task::scheduler::start(c.get_task());
+            tasks.push_back(std::move(c));
+        }
+
+        for (auto& c : tasks)
+            c->await_task();
+        EXPECT_EQ(sum.load(), kExpectedSum);
+    }
+}
+
+TEST_F(ChannelTest, CoroutineAsyncSendRecvTimeoutAndCancel) {
+    // async_recv_for and async_send_for timeouts
+    {
+        fast_task::bounded_channel<int> ch(1);
+        bool recv_timed_out = false;
+        bool send_timed_out = false;
+        auto coro = [](fast_task::bounded_channel<int>& channel, bool& r_to, bool& s_to) -> fast_task::task_coro<void> {
+            auto r = co_await channel.async_recv_for(std::chrono::milliseconds(15));
+            r_to = !r.has_value();
+            EXPECT_TRUE(co_await channel.async_send(7));
+            s_to = !(co_await channel.async_send_for(8, std::chrono::milliseconds(15)));
+            co_return;
+        }(ch, recv_timed_out, send_timed_out);
+        fast_task::scheduler::start(coro.get_task());
+        coro->await_task();
+        EXPECT_TRUE(recv_timed_out);
+        EXPECT_TRUE(send_timed_out);
+    }
+
+    // notify_cancel mid-wait on async_recv and async_send
+    {
+        fast_task::bounded_channel<int> ch(1);
+        auto recv_coro = [](fast_task::bounded_channel<int>& channel) -> fast_task::task_coro<int> {
+            auto v = co_await channel.async_recv();
+            co_return v.value_or(-1);
+        }(ch);
+        fast_task::scheduler::start(recv_coro.get_task());
+        fast_task::native::this_thread::sleep_for(std::chrono::milliseconds(15));
+        recv_coro->notify_cancel();
+        recv_coro->await_task();
+        EXPECT_THROW((void)recv_coro.sync_get(), fast_task::no_return_value);
+
+        EXPECT_TRUE(ch.try_send(1));
+        auto send_coro = [](fast_task::bounded_channel<int>& channel) -> fast_task::task_coro<bool> {
+            co_return co_await channel.async_send(2);
+        }(ch);
+        fast_task::scheduler::start(send_coro.get_task());
+        fast_task::native::this_thread::sleep_for(std::chrono::milliseconds(15));
+        send_coro->notify_cancel();
+        send_coro->await_task();
+        EXPECT_THROW((void)send_coro.sync_get(), fast_task::no_return_value);
+
+        // set_timeout expired while waiting in async_send_for -> cleanup_aborted_coroutine + on_destruct
+        auto timed_send_coro = [](fast_task::bounded_channel<int>& channel) -> fast_task::task_coro<bool> {
+            co_return co_await channel.async_send_for(3, std::chrono::milliseconds(40));
+        }(ch);
+        timed_send_coro->set_timeout(fast_task::deadline_after(std::chrono::milliseconds(15)));
+        fast_task::scheduler::start(timed_send_coro.get_task());
+        timed_send_coro->await_task();
+        EXPECT_THROW((void)timed_send_coro.sync_get(), fast_task::no_return_value);
+    }
+}
+
+TEST_F(ChannelTest, ForeignCoroutineContendedOneSlot) {
+    fast_task::bounded_channel<int> ch(1);
+    constexpr int kCount = 40;
+    std::atomic<int> sum{0};
+
+    auto prod = [](fast_task::bounded_channel<int>& c) -> foreign_coro {
+        for (int i = 1; i <= kCount; ++i)
+            EXPECT_TRUE(co_await c.async_send(i));
+        c.close();
+    }(ch);
+
+    auto cons1 = [](fast_task::bounded_channel<int>& c, std::atomic<int>& out) -> foreign_coro {
+        while (auto v = co_await c.async_recv())
+            out.fetch_add(*v, std::memory_order_relaxed);
+    }(ch, sum);
+
+    auto cons2 = [](fast_task::bounded_channel<int>& c, std::atomic<int>& out) -> foreign_coro {
+        while (auto v = co_await c.async_recv())
+            out.fetch_add(*v, std::memory_order_relaxed);
+    }(ch, sum);
+
+    prod.wait();
+    cons1.wait();
+    cons2.wait();
+    EXPECT_EQ(sum.load(), kCount * (kCount + 1) / 2);
+}

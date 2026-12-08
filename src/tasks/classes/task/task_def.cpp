@@ -9,6 +9,24 @@
 #include <tasks/_internal.hpp>
 
 namespace fast_task {
+    namespace {
+        bool task_needs_global_worker(const task_object& obj) noexcept {
+            if (obj.is_ended())
+                return false;
+            if (!obj.get_pool_assigned())
+                return true;
+            const uint32_t slot = obj.get_pool_slot();
+            if (task_object::slot_index(slot) == global_pool_index)
+                return true;
+            auto pool = acquire_pool_ref_slot(slot);
+            if (!pool || pool->closing.load(std::memory_order_acquire))
+                return true;
+            if ((!pool->config.allow_driver_polling || pool->threads.active() == 0) && glob.driver.driver_needed())
+                return true;
+            return false;
+        }
+    }
+
     bool task::enable_task_naming = false;
 
     void task::init_pointer(void* heap_state, task_vtable* vtable, bool is_restartable, bool is_on_scheduler) {
@@ -103,9 +121,8 @@ namespace fast_task {
             return;
         obj->set_priority(p);
 #ifdef FT_ENABLE_PREEMPTIVE_SCHEDULER
-        if (!obj->exdata.load(std::memory_order_acquire) && p == task_priority::semi_realtime)
-            return;
-        get_execution_data(*this).priority = p;
+        if (auto* ex = obj->exdata.load(std::memory_order_acquire))
+            ex->priority = p;
 #endif
     }
 
@@ -152,11 +169,10 @@ namespace fast_task {
     bool task::has_wait_timed_out() const noexcept {
         if (!obj)
             return false;
-        obj->lock();
-        bool time_end_flag = obj->get_time_end();
-        obj->reset_wait_flags();
-        obj->unlock();
-        return time_end_flag;
+        const uint64_t mask = static_cast<uint64_t>(task_object::state_f::time_end) |
+                              static_cast<uint64_t>(task_object::state_f::awaked);
+        return (obj->control.fetch_and(~mask, std::memory_order_acq_rel) &
+                static_cast<uint64_t>(task_object::state_f::time_end)) != 0;
     }
 
     bool task::is_cancellation_requested() const noexcept {
@@ -174,7 +190,6 @@ namespace fast_task {
     void task::await_task() const {
         if (!obj)
             return;
-        scheduler::ensure_global_worker();
 
         if (!obj->is_scheduled() && obj->vtable && obj->vtable->on_start)
             scheduler::start(*this);
@@ -184,6 +199,8 @@ namespace fast_task {
             return;
         if (!obj->is_scheduled())
             return;
+        if (task_needs_global_worker(*obj))
+            scheduler::ensure_global_worker();
         obj->wait();
     }
 
@@ -193,53 +210,72 @@ namespace fast_task {
         if (obj == cbtask.obj)
             throw std::logic_error("task::callback cannot register a task as a callback of itself");
 
-        auto& cd = get_data(cbtask);
-        task_object* first = obj < &cd ? obj : &cd;
-        task_object* second = obj < &cd ? &cd : obj;
+        if (obj->is_ended()) {
+            scheduler::start(cbtask);
+            return;
+        }
 
-        bool already_ended = false;
-        {
-            fast_task::lock_guard guard1(*first);
-            fast_task::lock_guard guard2(*second);
-            if (obj->is_ended()) {
+        auto& cd = get_data(cbtask);
+        if (!cd.vtable || !cd.vtable->on_start)
+            throw std::logic_error("task::callback requires the on_start callback to be set");
+
+        struct redefine_start_callback : public to_start_override {
+            enter_state state;
+
+            redefine_start_callback() {}
+
+            virtual void callback(task_object* cb) {
+                cb->on_start_override.store(nullptr, std::memory_order_release);
+                auto* vtable = cb->vtable;
+                void* udata = cb->user_data();
+                delete this;
+                if (vtable && vtable->on_start)
+                    vtable->on_start(udata);
+            }
+
+            virtual void on_destruct(to_start_override* self) {
+                delete self;
+            }
+
+            virtual ~redefine_start_callback() = default;
+        };
+
+        auto res = new redefine_start_callback();
+        to_start_override* expected_ov = nullptr;
+        if (!cd.on_start_override.compare_exchange_strong(expected_ov, res, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            delete res;
+            throw std::logic_error("task::callback requires the on_start_override variable to be unset");
+        }
+
+        bool was_created = false;
+        uint64_t cur_cd = cd.control.load(std::memory_order_acquire);
+        for (;;) {
+            const auto st = task_object::extract_status(cur_cd);
+            if (st == task_object::status_e::running || st == task_object::status_e::suspending || st == task_object::status_e::ended) {
+                cd.on_start_override.store(nullptr, std::memory_order_release);
+                delete res;
+                throw std::runtime_error("Task is running or completed and cannot be registered");
+            }
+            if (st == task_object::status_e::scheduled) {
+                cd.on_start_override.store(nullptr, std::memory_order_release);
+                delete res;
+                throw std::runtime_error("Task is already in the scheduler queue");
+            }
+            was_created = (st == task_object::status_e::created);
+            const uint64_t next_cd = task_object::with_status(cur_cd, task_object::status_e::scheduled);
+            if (cd.control.compare_exchange_weak(cur_cd, next_cd, std::memory_order_acq_rel, std::memory_order_acquire))
+                break;
+        }
+        if (was_created)
+            task_mark_created(cd);
+
+        bool already_ended = obj->is_ended();
+        if (!already_ended) {
+            const uint64_t prev_obj = obj->control.fetch_or(task_object::ctrl_waiter_hint_bit, std::memory_order_seq_cst);
+            if (task_object::extract_status(prev_obj) == task_object::status_e::ended) {
                 already_ended = true;
             } else {
-                if (cd.is_running() || cd.is_ended())
-                    throw std::runtime_error("Task is running or completed and cannot be registered");
-                if (cd.is_scheduled() && (!cd.is_suspended() && cd.get_is_on_scheduler()))
-                    throw std::runtime_error("Task is already in the scheduler queue");
-                if (!cd.vtable || !cd.vtable->on_start)
-                    throw std::logic_error("task::callback requires the on_start callback to be set");
-
-                struct redefine_start_callback : public to_start_override {
-                    enter_state state;
-
-                    redefine_start_callback() {}
-
-                    virtual void callback(task_object* cb) {
-                        cb->on_start_override = nullptr;
-                        auto* vtable = cb->vtable;
-                        void* udata = cb->user_data();
-                        delete this;
-                        if (vtable && vtable->on_start)
-                            vtable->on_start(udata);
-                    }
-
-                    virtual void on_destruct(to_start_override* self) {
-                        delete self;
-                    }
-
-                    virtual ~redefine_start_callback() = default;
-                };
-
-                auto res = new redefine_start_callback();
-                cd.on_start_override = res;
-
-                if (cd.is_created()) {
-                    task_mark_created(cd);
-                    cd.set_status(task_object::status_e::scheduled);
-                }
-                futex::enter_wait_on_address(
+                already_ended = futex::enter_wait_on_address(
                     cbtask,
                     obj,
                     [](void* self) {
@@ -250,7 +286,7 @@ namespace fast_task {
             }
         }
         if (already_ended)
-            scheduler::start(cbtask);
+            route_task(task(cbtask), nullptr, was_created);
     }
 
     void task::notify_cancel() const {
@@ -260,13 +296,20 @@ namespace fast_task {
             obj->vtable->on_cancel(obj->user_data());
 
         bool should_transfer = false;
-        {
-            fast_task::lock_guard guard(*obj);
-            obj->set_cancellation_requested(true);
-            if (obj->is_suspended() && !obj->get_time_end()) {
-                obj->set_time_end(true);
-                obj->set_awaked(true);
-                should_transfer = true;
+        uint64_t cur = obj->control.load(std::memory_order_acquire);
+        for (;;) {
+            uint64_t next = cur | static_cast<uint64_t>(task_object::state_f::cancellation_requested);
+            const bool can_wake = (task_object::extract_status(cur) == task_object::status_e::suspended) &&
+                                  ((cur & static_cast<uint64_t>(task_object::state_f::time_end | task_object::state_f::awaked)) == 0);
+            if (can_wake)
+                next |= static_cast<uint64_t>(task_object::state_f::time_end | task_object::state_f::awaked);
+            if (next == cur) {
+                should_transfer = false;
+                break;
+            }
+            if (obj->control.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                should_transfer = can_wake;
+                break;
             }
         }
         if (should_transfer)
@@ -290,7 +333,6 @@ namespace fast_task {
     void task::start() const {
         if (!obj)
             return;
-        scheduler::ensure_global_worker();
         if (!obj->is_scheduled())
             scheduler::start(*this);
     }
@@ -319,8 +361,6 @@ namespace fast_task {
     }
 
     void task::await_task(const task& lgr_task, bool make_start) {
-        scheduler::ensure_global_worker();
-
         auto& d = get_data(lgr_task);
         if (d.is_created() && make_start)
             scheduler::start(lgr_task);
@@ -330,13 +370,14 @@ namespace fast_task {
             return;
         if (!(make_start || d.is_scheduled() || d.get_is_restartable()))
             return;
+        if (task_needs_global_worker(d))
+            scheduler::ensure_global_worker();
         d.wait();
     }
 
     bool task::await_task_until(fast_task::time_point time_point) const {
         if (!obj)
             return true;
-        scheduler::ensure_global_worker();
 
         if (obj->vtable && obj->vtable->on_await)
             obj->vtable->on_await(obj->user_data());
@@ -344,6 +385,8 @@ namespace fast_task {
             return true;
         if (!obj->is_scheduled() && !obj->get_is_restartable())
             return true;
+        if (task_needs_global_worker(*obj))
+            scheduler::ensure_global_worker();
         obj->wait_until(time_point);
         return obj->is_ended();
     }
@@ -364,5 +407,59 @@ namespace fast_task {
 
     size_t task::get_id() const noexcept {
         return reinterpret_cast<size_t>(obj) & native_thread_mask;
+    }
+
+    namespace {
+        struct coro_retry_override : public to_start_override {
+            bool (*fn)(void*) = nullptr;
+            void* ctx = nullptr;
+            to_start_override* prev_override = nullptr;
+
+            coro_retry_override(bool (*f)(void*), void* c, to_start_override* prev) noexcept
+                : fn(f), ctx(c), prev_override(prev) {}
+
+            void callback(task_object* cb) override {
+                if (fn && !fn(ctx))
+                    return;
+                auto* prev = prev_override;
+                cb->on_start_override.store(prev, std::memory_order_release);
+                delete this;
+                if (prev)
+                    prev->callback(cb);
+                else if (cb->vtable && cb->vtable->on_start)
+                    cb->vtable->on_start(cb->user_data());
+            }
+
+            void on_destruct(to_start_override* self) override {
+                auto* me = static_cast<coro_retry_override*>(self);
+                auto* prev = me->prev_override;
+                delete me;
+                if (prev)
+                    prev->on_destruct(prev);
+            }
+
+            ~coro_retry_override() override = default;
+        };
+    }
+
+    coro_resume_hook_token install_coro_resume_hook(const task& t, bool (*fn)(void*), void* ctx) {
+        if (!t)
+            return {};
+        auto& td = get_data(t);
+        auto* prev = td.on_start_override.load(std::memory_order_acquire);
+        auto* ov = new coro_retry_override(fn, ctx, prev);
+        while (!td.on_start_override.compare_exchange_weak(prev, ov, std::memory_order_acq_rel, std::memory_order_acquire))
+            ov->prev_override = prev;
+        return coro_resume_hook_token{ov};
+    }
+
+    void uninstall_coro_resume_hook(const task& t, coro_resume_hook_token tok) noexcept {
+        if (!t || !tok.handle)
+            return;
+        auto& td = get_data(t);
+        auto* target = static_cast<coro_retry_override*>(tok.handle);
+        to_start_override* expected = target;
+        if (td.on_start_override.compare_exchange_strong(expected, target->prev_override, std::memory_order_acq_rel, std::memory_order_acquire))
+            delete target;
     }
 }

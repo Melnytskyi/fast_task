@@ -107,13 +107,27 @@ namespace fast_task {
         curr_task.reset();
         transfer_state.pending.reset();
         pending_timer = fast_task::time_point::min();
-        run_next = nullptr;
-        batch.completed = 0;
-        batch.executing = 0;
+        pending_unlock_spin = nullptr;
+        pending_post_unlock_fn = nullptr;
+        pending_post_unlock_arg = nullptr;
+        counter_slot = nullptr;
+        local_in_run = 0;
+        local_completed = 0;
+        local_exec_delta = 0;
+        local_exec_seq = 0;
+        local_busy_seq = 0;
+        self_suspended_no_tasks_epoch = 0;
+        is_busy = false;
+        self_suspended_no_tasks = false;
+        counters_enabled = true;
+        driver_polling_enabled = false;
+        is_spawned = false;
         slot_flags = 0;
     }
 
     executors_local::~executors_local() {
         reset();
+        if (stw.registered)
+            glob.stw.unregister_slot(stw);
     }
 }

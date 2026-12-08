@@ -333,3 +333,159 @@ TEST(PreemptionTest, RegistersAndSimdPreservedAcrossPreemptionAndMigration) {
 
     fast_task::scheduler::shut_down();
 }
+
+TEST(PreemptionTest, KB1_PreemptDuringCustomPoolShutdownAndLazyPriority) {
+    if (!fast_task::scheduler::preemption_enabled())
+        GTEST_SKIP() << "Built without FAST_TASK_ENABLE_PREEMPTIVE_SCHEDULER";
+
+    auto pool = fast_task::scheduler::worker_pool::create(single_worker_options(1));
+    ASSERT_TRUE(wait_workers(pool, 1));
+
+    // Verify set_priority works cleanly before scheduling (KB-1: no eager exdata allocation crash)
+    // and preemption continues safely across rapid custom-pool creation/destruction.
+    std::atomic<bool> stop_pools{false};
+    std::thread pool_churner([&] {
+        while (!stop_pools.load(std::memory_order_acquire)) {
+            auto tmp = fast_task::scheduler::worker_pool::create(single_worker_options(1));
+            auto work = fast_task::task::create([] {
+                volatile uint64_t x = 0;
+                for (int i = 0; i < 2048; ++i)
+                    x = x + static_cast<uint64_t>(i);
+            });
+            work.set_priority(fast_task::task_priority::background);
+            work.set_priority(fast_task::task_priority::high);
+            tmp.post(work);
+            work.await_task();
+        }
+    });
+
+    std::atomic<bool> high_ran{false};
+    auto bg = fast_task::task::create([&] {
+        const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        volatile uint64_t sink = 0;
+        while (!high_ran.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < dl) {
+            for (int i = 0; i < 4096; ++i)
+                sink = sink + static_cast<uint64_t>(i);
+        }
+    });
+    bg.set_priority(fast_task::task_priority::background);
+
+    auto hi = fast_task::task::create([&] {
+        high_ran.store(true, std::memory_order_release);
+    });
+    hi.set_priority(fast_task::task_priority::high);
+
+    pool.post(bg);
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    pool.post(hi);
+
+    bg.await_task();
+    hi.await_task();
+    stop_pools.store(true, std::memory_order_release);
+    pool_churner.join();
+
+    EXPECT_TRUE(high_ran.load(std::memory_order_acquire));
+    EXPECT_GE(bg.get_counter_interrupt(), 1u);
+
+    fast_task::scheduler::shut_down();
+}
+
+TEST(PreemptionTest, PartB_GuardZonesBalancedAfterContendedFutexUnderPreemption) {
+    if (!fast_task::scheduler::preemption_enabled())
+        GTEST_SKIP() << "Built without FAST_TASK_ENABLE_PREEMPTIVE_SCHEDULER";
+
+    auto pool = fast_task::scheduler::worker_pool::create(single_worker_options(1));
+    ASSERT_TRUE(wait_workers(pool, 1));
+
+    // Contended futex wait + timed futex wait on a single-worker pool (swapCtxUnlock path).
+    // Part B fix must leave interrupt_unsafe_region guard_zones == 0 on both the resumed waiter
+    // and the worker thread (preemption must still fire afterward!).
+    for (int round = 0; round < 20; ++round) {
+        fast_task::mutex mut;
+        std::atomic<bool> holder_locked{false};
+        std::atomic<bool> holder_release{false};
+        std::atomic<bool> waiter_resumed{false};
+        std::size_t guard_after_lock = 999;
+        std::size_t guard_after_unlock = 999;
+
+        auto holder = fast_task::task::create([&] {
+            mut.lock();
+            holder_locked.store(true, std::memory_order_release);
+            while (!holder_release.load(std::memory_order_acquire))
+                fast_task::this_task::yield();
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            mut.unlock();
+        });
+
+        auto waiter = fast_task::task::create([&] {
+            while (!holder_locked.load(std::memory_order_acquire))
+                fast_task::this_task::yield();
+            holder_release.store(true, std::memory_order_release);
+            if ((round & 1) == 0) {
+                mut.lock();
+                guard_after_lock = fast_task::interrupt_unsafe_region::lock_swap(0);
+                if (guard_after_lock != 0)
+                    fast_task::interrupt_unsafe_region::lock_swap(guard_after_lock);
+                mut.unlock();
+            } else {
+                EXPECT_TRUE(mut.try_lock_for(std::chrono::seconds(2)));
+                guard_after_lock = fast_task::interrupt_unsafe_region::lock_swap(0);
+                if (guard_after_lock != 0)
+                    fast_task::interrupt_unsafe_region::lock_swap(guard_after_lock);
+                mut.unlock();
+            }
+            guard_after_unlock = fast_task::interrupt_unsafe_region::lock_swap(0);
+            if (guard_after_unlock != 0)
+                fast_task::interrupt_unsafe_region::lock_swap(guard_after_unlock);
+            waiter_resumed.store(true, std::memory_order_release);
+        });
+
+        pool.post(holder);
+        pool.post(waiter);
+        holder.await_task();
+        waiter.await_task();
+
+        EXPECT_TRUE(waiter_resumed.load(std::memory_order_acquire));
+        EXPECT_EQ(guard_after_lock, 0u) << "round " << round;
+        EXPECT_EQ(guard_after_unlock, 0u) << "round " << round;
+    }
+
+    // Verify preemption STILL fires on this exact single worker (worker guard_zones did not underflow).
+    std::atomic<bool> spinner_started{false};
+    std::atomic<bool> preempted_other_ran{false};
+    auto spinner = fast_task::task::create(
+        [&] {
+            spinner_started.store(true, std::memory_order_release);
+            const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            volatile uint64_t sink = 0;
+            while (!preempted_other_ran.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < dl) {
+                for (int i = 0; i < 4096; ++i)
+                    sink = sink + static_cast<uint64_t>(i);
+            }
+        },
+        nullptr,
+        fast_task::time_point::min(),
+        fast_task::task_priority::background
+    );
+    auto other = fast_task::task::create(
+        [&] {
+            preempted_other_ran.store(true, std::memory_order_release);
+        },
+        nullptr,
+        fast_task::time_point::min(),
+        fast_task::task_priority::high
+    );
+
+    pool.post(spinner);
+    while (!spinner_started.load(std::memory_order_acquire))
+        std::this_thread::yield();
+    pool.post(other);
+
+    spinner.await_task();
+    other.await_task();
+
+    EXPECT_TRUE(preempted_other_ran.load(std::memory_order_acquire));
+    EXPECT_GE(spinner.get_counter_interrupt(), 1u);
+
+    fast_task::scheduler::shut_down();
+}

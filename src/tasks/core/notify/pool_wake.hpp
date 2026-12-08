@@ -14,14 +14,12 @@ namespace fast_task {
     struct executors_local;
 
     inline void wake_driver_if_parked(uint8_t pool_index) noexcept {
-        if (glob.driver.parked_pool.load(std::memory_order_seq_cst) == pool_index)
+        if (glob.driver.parked_pool.load(std::memory_order_relaxed) == pool_index)
             glob.driver.wake();
     }
 
     inline void wake_work(worker_pool_storage& pool) noexcept {
-        if (pool.work_event.notify_one())
-            return;
-        wake_driver_if_parked(pool.pool_index);
+        pool.ops.wake.wake_work(pool);
     }
 
     inline bool has_queued_work(const worker_pool_storage* pool, const executors_local* loc) noexcept {
@@ -42,8 +40,7 @@ namespace fast_task {
     }
 
     inline void wake_work_all(worker_pool_storage& pool) noexcept {
-        pool.work_event.notify_all();
-        wake_driver_if_parked(pool.pool_index);
+        pool.ops.wake.wake_work_all(pool);
     }
 
     inline void wake_control(worker_pool_storage& pool) noexcept {

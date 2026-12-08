@@ -173,6 +173,21 @@ namespace fast_task {
         return (values.state.load(std::memory_order_relaxed) & SEM_COUNT_MASK) == 0;
     }
 
+    void semaphore::rollback_release(void* addr) noexcept {
+        static_assert(offsetof(semaphore::private_values, state) == 0, "semaphore::private_values::state must be at offset 0");
+        auto* vals = reinterpret_cast<semaphore::private_values*>(addr);
+        size_t cached = vals->state.load(std::memory_order_relaxed);
+        size_t max = vals->max_threshold.load(std::memory_order_relaxed);
+        while (true) {
+            if ((cached & SEM_COUNT_MASK) >= max)
+                return;
+            if (vals->state.compare_exchange_weak(cached, cached + 1, std::memory_order_release, std::memory_order_relaxed))
+                break;
+        }
+        if ((cached & SEM_HAS_WAITER) != 0)
+            semaphore_wake_some(vals->state, 1);
+    }
+
     bool semaphore::enter_wait(const task& task, enter_state& state) {
         interrupt_unsafe_region region;
         size_t expected = values.state.load(std::memory_order_relaxed);
@@ -185,7 +200,9 @@ namespace fast_task {
             &values.state,
             &sem_enter_check_callback,
             &sem_enter_lock_callback,
-            state
+            state,
+            {0},
+            [](void* addr, size_t, futex::node_data) noexcept { semaphore::rollback_release(addr); }
         );
     }
 
@@ -203,7 +220,9 @@ namespace fast_task {
             &sem_enter_check_callback,
             &sem_enter_lock_callback,
             state,
-            time_point
+            time_point,
+            {0},
+            [](void* addr, size_t, futex::node_data) noexcept { semaphore::rollback_release(addr); }
         );
     }
 }

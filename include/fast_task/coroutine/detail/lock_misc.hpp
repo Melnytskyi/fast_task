@@ -24,7 +24,9 @@ namespace fast_task::detail {
             return !mutex.enter_wait(h.promise().task_object, state);
         }
 
-        void await_resume() {}
+        void await_resume() {
+            state.release();
+        }
     };
 
     template <class T>
@@ -39,6 +41,7 @@ namespace fast_task::detail {
         fast_task::time_point time_point;
         fast_task::task task_obj;
         bool successful = false;
+        bool suspended = false;
 
         bool await_ready() {
             successful = mutex.try_lock();
@@ -49,15 +52,17 @@ namespace fast_task::detail {
         bool await_suspend(std::coroutine_handle<Promise> h) {
             task_obj = h.promise().task_object;
             if (mutex.enter_wait_until(task_obj, state, time_point)) {
-                successful = true;
+                successful = !task_obj.has_wait_timed_out();
                 return false;
             }
+            suspended = true;
             return true;
         }
 
         bool await_resume() {
-            if (successful)
-                return true;
+            state.release();
+            if (!suspended || successful)
+                return successful;
             successful = !task_obj.has_wait_timed_out();
             return successful;
         }

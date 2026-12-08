@@ -10,7 +10,35 @@
 #include <tasks/_internal.hpp>
 
 namespace fast_task::scheduler {
-    static_assert(worker_pool_storage_size == 8192, "worker_pool::storage_size must match worker_pool_storage_size");
+    static_assert(worker_pool_storage_size == 12288, "worker_pool::storage_size must match worker_pool_storage_size");
+
+    namespace {
+        uint16_t resolve_fixed_count(const worker_pool_options& options) noexcept {
+            if (options.initial_workers > 0)
+                return options.initial_workers;
+            if (options.start_with_worker_per_core) {
+                unsigned cores = std::thread::hardware_concurrency();
+                if (cores == 0)
+                    cores = 1;
+                if (cores > options.max_workers)
+                    cores = options.max_workers;
+                if (cores < options.min_workers)
+                    cores = options.min_workers;
+                return static_cast<uint16_t>(cores);
+            }
+            return options.min_workers;
+        }
+
+        void prepare_pool_options(worker_pool_options& options) {
+            validate_pool_options(options);
+            if (options.fixed_workers) {
+                const uint16_t fixed_count = resolve_fixed_count(options);
+                options.min_workers = fixed_count;
+                options.max_workers = fixed_count;
+                options.initial_workers = fixed_count;
+            }
+        }
+    }
 
     worker_pool::worker_pool(global_pool_tag) {
         ::new (static_cast<void*>(storage)) worker_pool_impl();
@@ -18,17 +46,14 @@ namespace fast_task::scheduler {
     }
 
     worker_pool::worker_pool(worker_pool_options options) {
+        prepare_pool_options(options);
+
         auto& impl = *::new (static_cast<void*>(storage)) worker_pool_impl();
-        auto* pool = construct_pool_storage(storage + worker_pool_impl::layer_offset, options.queue, options.idle, options.balancer, options.max_workers <= 1);
+        auto* pool = construct_pool_storage(storage + worker_pool_impl::layer_offset, options);
         impl.base = pool;
         pool->config = std::move(options);
         pool->started = true;
 
-        if (pool->config.affinity.mode == scheduler::pool_affinity_mode::round_robin &&
-            pool->config.affinity.cpus.empty()) {
-            pool->ops.queue.destroy(*pool);
-            throw std::invalid_argument("worker_pool: round_robin affinity requires at least one cpu");
-        }
         pool->threads.set_limits(pool->config.min_workers, pool->config.max_workers);
         pool->ops.balancer.arm(*pool);
 
@@ -93,10 +118,8 @@ namespace fast_task::scheduler {
     }
 
     void worker_pool::configure_global(worker_pool_options options) {
-        validate_pool_policies(options.queue, options.idle);
-        if (options.affinity.mode == scheduler::pool_affinity_mode::round_robin &&
-            options.affinity.cpus.empty())
-            throw std::invalid_argument("worker_pool: round_robin affinity requires at least one cpu");
+        prepare_pool_options(options);
+        options.allow_driver_polling = true;
 
         {
             fast_task::unique_lock guard(glob.pools.safety);
@@ -108,10 +131,9 @@ namespace fast_task::scheduler {
             scheduler::worker_pool* handle = current->public_handle;
             current->ops.queue.destroy(*current);
 
-            auto* storage = construct_global_pool_storage(glob.pools.global_storage_buffer, options.queue, options.idle, options.balancer, options.max_workers <= 1);
+            auto* storage = construct_global_pool_storage(glob.pools.global_storage_buffer, options);
             if (options.name.empty())
                 options.name = "global";
-            options.allow_driver_polling = true;
             storage->pool_index = index;
             storage->is_global = true;
             storage->started = true;
@@ -145,11 +167,11 @@ namespace fast_task::scheduler {
     }
 
     void worker_pool::post(task&& t) {
+        if (!t)
+            return;
         auto* pool = &storage_of(*this);
-        bind(t);
-        transfer_task(std::move(t));
-        ensure_pool_worker(*pool);
-        try_borrow_dormant(*pool);
+        route_to_pool(*pool, std::move(t));
+        pool->ops.post_hook(*pool);
     }
 
     void worker_pool::post(const task& t) {
@@ -165,20 +187,38 @@ namespace fast_task::scheduler {
         for (const auto& t : tasks) {
             if (!t)
                 continue;
-            bind(t);
-            transfer_task(task(t));
+            route_to_pool(*pool, task(t));
         }
         if (wake)
             wake_work_all(*pool);
-        ensure_pool_worker(*pool);
-        try_borrow_dormant(*pool);
+        pool->ops.post_hook(*pool);
     }
 
     void worker_pool::schedule_until(task&& t, fast_task::time_point time_point) {
         auto* pool = &storage_of(*this);
         bind(t);
-        if (!pool->runtime.paused.load(std::memory_order_acquire) && pool->threads.live() == 0)
-            spawn_pool_worker(*pool, 1);
+        if (!pool->runtime.paused.load(std::memory_order_acquire)) {
+            if (pool->config.fixed_workers) {
+                const uint16_t max_workers = pool->threads.max_limit();
+                if (max_workers != 0 && pool->threads.target() == 0)
+                    spawn_pool_worker(*pool, max_workers);
+            } else if (pool->threads.dormant() != 0) {
+                pool->dormant_event.notify_one();
+            } else if (pool->threads.active() == 0 && pool->threads.target() == 0) {
+                bool skip_spawn = false;
+                if (pool->threads.live() != 0) {
+                    if (!pool->is_global) {
+                        skip_spawn = true;
+                    } else if (!pool->explicitly_configured ||
+                               (pool->config.initial_workers == 0 && pool->threads.min_limit() == 0)) {
+                        if (auto* loc = get_loc(); loc && loc->owner_pool == pool && !loc->is_task_thread)
+                            skip_spawn = true;
+                    }
+                }
+                if (!skip_spawn)
+                    spawn_pool_worker(*pool, 1);
+            }
+        }
         scheduler::schedule_until(std::move(t), time_point);
     }
 
@@ -189,6 +229,8 @@ namespace fast_task::scheduler {
 
     void worker_pool::add_workers(uint16_t count) {
         auto* pool = &storage_of(*this);
+        if (pool->config.fixed_workers)
+            throw std::logic_error("worker_pool: worker count is fixed");
         {
             fast_task::lock_guard guard(pool->no_race);
             if (pool->closing)
@@ -198,11 +240,16 @@ namespace fast_task::scheduler {
     }
 
     void worker_pool::remove_workers(uint16_t count) {
-        shrink_pool_workers(storage_of(*this), count);
+        auto* pool = &storage_of(*this);
+        if (pool->config.fixed_workers)
+            throw std::logic_error("worker_pool: worker count is fixed");
+        shrink_pool_workers(*pool, count);
     }
 
     void worker_pool::request_workers(uint16_t target) {
         auto* pool = &storage_of(*this);
+        if (pool->config.fixed_workers)
+            throw std::logic_error("worker_pool: worker count is fixed");
         const uint16_t min = pool->threads.min_limit();
         const uint16_t max = pool->threads.max_limit();
         if (target < min)
@@ -235,11 +282,13 @@ namespace fast_task::scheduler {
 
     void worker_pool::set_min_workers(uint16_t min) {
         auto* pool = &storage_of(*this);
-        {
-            fast_task::lock_guard guard(pool->no_race);
-            if (pool->closing)
-                throw std::logic_error("worker_pool: cannot reconfigure a stopping pool");
-        }
+        if (pool->config.fixed_workers)
+            throw std::logic_error("worker_pool: worker count is fixed");
+        fast_task::lock_guard guard(pool->no_race);
+        if (pool->closing)
+            throw std::logic_error("worker_pool: cannot reconfigure a stopping pool");
+        if (min > 1 && pool->config.queue == scheduler::queue_policy::work_stealing_lifo && pool->ops.queue.multi_worker_steal)
+            pool->ops.queue.steal = pool->ops.queue.multi_worker_steal;
         pool->threads.set_min(min);
         const uint16_t target = pool->threads.target();
         if (target < min)
@@ -248,16 +297,16 @@ namespace fast_task::scheduler {
 
     void worker_pool::set_max_workers(uint16_t max) {
         auto* pool = &storage_of(*this);
-        {
-            fast_task::lock_guard guard(pool->no_race);
-            if (pool->closing)
-                throw std::logic_error("worker_pool: cannot reconfigure a stopping pool");
-        }
+        if (pool->config.fixed_workers)
+            throw std::logic_error("worker_pool: worker count is fixed");
+        fast_task::lock_guard guard(pool->no_race);
+        if (pool->closing)
+            throw std::logic_error("worker_pool: cannot reconfigure a stopping pool");
         if (max > 1 && pool->config.queue == scheduler::queue_policy::work_stealing_lifo && pool->ops.queue.multi_worker_steal)
             pool->ops.queue.steal = pool->ops.queue.multi_worker_steal;
         pool->threads.set_max(max);
         const uint16_t target = pool->threads.target();
         if (target > max)
-            remove_workers(static_cast<uint16_t>(target - max));
+            shrink_pool_workers(*pool, static_cast<uint16_t>(target - max));
     }
 }

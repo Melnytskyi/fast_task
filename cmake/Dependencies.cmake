@@ -65,26 +65,28 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(fast_task_dependencies INTERFACE atomic)
 
     #liburing
-    find_package(PkgConfig REQUIRED)
-    pkg_check_modules(LIBURING IMPORTED_TARGET liburing)
-    if(LIBURING_FOUND)
-        target_include_directories(fast_task_dependencies INTERFACE ${LIBURING_INCLUDE_DIRS})
-        target_link_libraries(fast_task_dependencies INTERFACE PkgConfig::LIBURING)
-    else()
-        include(ExternalProject)
-        ExternalProject_Add(
-            liburing
-            GIT_REPOSITORY https://github.com/axboe/liburing.git
-            GIT_TAG        liburing-2.13
-            CONFIGURE_COMMAND <SOURCE_DIR>/configure
-            BUILD_COMMAND make -C <SOURCE_DIR> src/liburing.a
-            INSTALL_COMMAND ""
-            BUILD_IN_SOURCE 1
-        )
-        ExternalProject_Get_Property(liburing SOURCE_DIR)
-        target_include_directories(fast_task_dependencies INTERFACE ${SOURCE_DIR}/src/include)
-        add_dependencies(fast_task_dependencies liburing)
-        target_link_libraries(fast_task_dependencies INTERFACE ${SOURCE_DIR}/src/liburing.a)
+    if(FAST_TASK_ENABLE_IO_URING)
+        find_package(PkgConfig REQUIRED)
+        pkg_check_modules(LIBURING IMPORTED_TARGET liburing)
+        if(LIBURING_FOUND)
+            target_include_directories(fast_task_dependencies INTERFACE ${LIBURING_INCLUDE_DIRS})
+            target_link_libraries(fast_task_dependencies INTERFACE PkgConfig::LIBURING)
+        else()
+            include(ExternalProject)
+            ExternalProject_Add(
+                liburing
+                GIT_REPOSITORY https://github.com/axboe/liburing.git
+                GIT_TAG        liburing-2.13
+                CONFIGURE_COMMAND <SOURCE_DIR>/configure
+                BUILD_COMMAND make -C <SOURCE_DIR> src/liburing.a
+                INSTALL_COMMAND ""
+                BUILD_IN_SOURCE 1
+            )
+            ExternalProject_Get_Property(liburing SOURCE_DIR)
+            target_include_directories(fast_task_dependencies INTERFACE ${SOURCE_DIR}/src/include)
+            add_dependencies(fast_task_dependencies liburing)
+            target_link_libraries(fast_task_dependencies INTERFACE ${SOURCE_DIR}/src/liburing.a)
+        endif()
     endif()
 
         

@@ -36,19 +36,20 @@ namespace fast_task {
 
             virtual void callback(task_object* cb) override {
                 auto* handle = tqh;
+                bool was_started = started;
                 tqh = nullptr;
-                cb->on_start_override = nullptr;
+                cb->on_start_override.store(nullptr, std::memory_order_release);
                 auto* on_start = cb->vtable->on_start;
                 void* user_data = cb->user_data();
                 delete this;
                 try {
                     on_start(user_data);
                 } catch (...) {
-                    if (handle)
+                    if (handle && was_started)
                         __TaskQueue_add_task_leave(handle);
                     throw;
                 }
-                if (handle)
+                if (handle && was_started)
                     __TaskQueue_add_task_leave(handle);
             }
 
@@ -99,7 +100,7 @@ namespace fast_task {
             while (tqh->now_at_execution < tqh->at_execution_max && !tqh->tasks.empty()) {
                 auto awake_task = std::move(tqh->tasks.front());
                 tqh->tasks.pop_front();
-                if (auto* ov = static_cast<redefine_start_queue*>(get_data(awake_task).on_start_override))
+                if (auto* ov = static_cast<redefine_start_queue*>(get_data(awake_task).on_start_override.load(std::memory_order_acquire)))
                     ov->started = true;
                 tqh->now_at_execution++;
                 scheduler::start(std::move(awake_task));
@@ -114,30 +115,64 @@ namespace fast_task {
     }
 
     redefine_start_queue* redefine_start_function(task& task, queue_handle* tqh) {
-        if (!get_data(task).vtable || !get_data(task).vtable->on_start)
+        auto& td = get_data(task);
+        if (!td.vtable || !td.vtable->on_start)
             throw std::logic_error("queue::add requires the on_start variable to be set");
-        else if (get_data(task).on_start_override)
+        auto* ov = new redefine_start_queue(tqh);
+        to_start_override* expected_ov = nullptr;
+        if (!td.on_start_override.compare_exchange_strong(expected_ov, ov, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            delete ov;
             throw std::logic_error("queue::add requires the on_start_override variable to be unset");
-        else {
-            auto* ov = new redefine_start_queue(tqh);
-            get_data(task).on_start_override = ov;
-            return ov;
         }
+        return ov;
     }
 
     void queue::add(task&& queueing_task) {
+        auto& td = get_data(queueing_task);
+        redefine_start_queue* ov = nullptr;
         {
-            fast_task::lock_guard guard(get_data(queueing_task));
-            if (get_data(queueing_task).is_running() || get_data(queueing_task).is_ended())
-                throw std::runtime_error("Task is running or completed and cannot be added");
-            if (get_data(queueing_task).is_scheduled() && (!get_data(queueing_task).is_suspended() && get_data(queueing_task).get_is_on_scheduler()))
-                throw std::runtime_error("Task is already in the scheduler queue");
-            if (!get_data(queueing_task).vtable || !get_data(queueing_task).vtable->on_start)
+            struct migrating_guard {
+                task_object& td;
+                bool active = false;
+
+                ~migrating_guard() {
+                    if (active)
+                        td.control.fetch_and(~task_object::ctrl_pool_migrating_bit, std::memory_order_release);
+                }
+            } mig_guard{td};
+
+            uint64_t cur = td.control.load(std::memory_order_acquire);
+            for (;;) {
+                const auto st = task_object::extract_status(cur);
+                if (st == task_object::status_e::running || st == task_object::status_e::suspending || st == task_object::status_e::ended)
+                    throw std::runtime_error("Task is running or completed and cannot be added");
+                if (st == task_object::status_e::scheduled)
+                    throw std::runtime_error("Task is already in the scheduler queue");
+                if ((cur & task_object::ctrl_pool_migrating_bit) != 0) {
+                    cpu_relax();
+                    cur = td.control.load(std::memory_order_acquire);
+                    continue;
+                }
+                if (td.control.compare_exchange_weak(cur, cur | task_object::ctrl_pool_migrating_bit, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                    mig_guard.active = true;
+                    break;
+                }
+            }
+            if (!td.vtable || !td.vtable->on_start)
                 throw std::logic_error("queue::add requires the on_start callback to be set");
+
+            ov = redefine_start_function(queueing_task, handle);
         }
 
-        auto* ov = redefine_start_function(queueing_task, handle);
         fast_task::lock_guard lock(handle->no_race);
+        {
+            const uint64_t cur = td.control.load(std::memory_order_acquire);
+            const auto st = task_object::extract_status(cur);
+            if (st == task_object::status_e::running || st == task_object::status_e::suspending || st == task_object::status_e::ended)
+                throw std::runtime_error("Task is running or completed and cannot be added");
+            if (st == task_object::status_e::scheduled)
+                throw std::runtime_error("Task is already in the scheduler queue");
+        }
         handle->wait_futex.store(1, std::memory_order_release);
 
         if (handle->is_running && handle->now_at_execution < handle->at_execution_max) {
@@ -150,18 +185,51 @@ namespace fast_task {
     }
 
     void queue::add(task& queueing_task) {
+        auto& td = get_data(queueing_task);
+        redefine_start_queue* ov = nullptr;
         {
-            fast_task::lock_guard guard(get_data(queueing_task));
-            if (get_data(queueing_task).is_running() || get_data(queueing_task).is_ended())
-                throw std::runtime_error("Task is running or completed and cannot be added");
-            if (get_data(queueing_task).is_scheduled() && (!get_data(queueing_task).is_suspended() && get_data(queueing_task).get_is_on_scheduler()))
-                throw std::runtime_error("Task is already in the scheduler queue");
-            if (!get_data(queueing_task).vtable || !get_data(queueing_task).vtable->on_start)
+            struct migrating_guard {
+                task_object& td;
+                bool active = false;
+
+                ~migrating_guard() {
+                    if (active)
+                        td.control.fetch_and(~task_object::ctrl_pool_migrating_bit, std::memory_order_release);
+                }
+            } mig_guard{td};
+
+            uint64_t cur = td.control.load(std::memory_order_acquire);
+            for (;;) {
+                const auto st = task_object::extract_status(cur);
+                if (st == task_object::status_e::running || st == task_object::status_e::suspending || st == task_object::status_e::ended)
+                    throw std::runtime_error("Task is running or completed and cannot be added");
+                if (st == task_object::status_e::scheduled)
+                    throw std::runtime_error("Task is already in the scheduler queue");
+                if ((cur & task_object::ctrl_pool_migrating_bit) != 0) {
+                    cpu_relax();
+                    cur = td.control.load(std::memory_order_acquire);
+                    continue;
+                }
+                if (td.control.compare_exchange_weak(cur, cur | task_object::ctrl_pool_migrating_bit, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                    mig_guard.active = true;
+                    break;
+                }
+            }
+            if (!td.vtable || !td.vtable->on_start)
                 throw std::logic_error("queue::add requires the on_start callback to be set");
+
+            ov = redefine_start_function(queueing_task, handle);
         }
 
-        auto* ov = redefine_start_function(queueing_task, handle);
         fast_task::lock_guard lock(handle->no_race);
+        {
+            const uint64_t cur = td.control.load(std::memory_order_acquire);
+            const auto st = task_object::extract_status(cur);
+            if (st == task_object::status_e::running || st == task_object::status_e::suspending || st == task_object::status_e::ended)
+                throw std::runtime_error("Task is running or completed and cannot be added");
+            if (st == task_object::status_e::scheduled)
+                throw std::runtime_error("Task is already in the scheduler queue");
+        }
         handle->wait_futex.store(1, std::memory_order_release);
 
         if (handle->is_running && handle->now_at_execution < handle->at_execution_max) {
@@ -179,7 +247,7 @@ namespace fast_task {
         while (handle->now_at_execution < handle->at_execution_max && !handle->tasks.empty()) {
             auto awake_task = std::move(handle->tasks.front());
             handle->tasks.pop_front();
-            if (auto* ov = static_cast<redefine_start_queue*>(get_data(awake_task).on_start_override))
+            if (auto* ov = static_cast<redefine_start_queue*>(get_data(awake_task).on_start_override.load(std::memory_order_acquire)))
                 ov->started = true;
             handle->now_at_execution++;
             scheduler::start(std::move(awake_task));
@@ -193,10 +261,11 @@ namespace fast_task {
 
     bool queue::in_queue(const task& task) {
         {
-            fast_task::lock_guard guard(get_data(task));
-            if (get_data(task).is_running() || get_data(task).is_ended())
+            const uint64_t cur = get_data(task).control.load(std::memory_order_acquire);
+            const auto st = task_object::extract_status(cur);
+            if (st == task_object::status_e::running || st == task_object::status_e::suspending || st == task_object::status_e::ended)
                 return false;
-            if (get_data(task).is_scheduled() && (!get_data(task).is_suspended() && get_data(task).get_is_on_scheduler()))
+            if (st == task_object::status_e::scheduled)
                 return false;
         }
         fast_task::lock_guard lock(handle->no_race);
@@ -239,11 +308,9 @@ namespace fast_task {
                 unstarted.swap(handle->tasks);
                 for (auto& t : unstarted) {
                     auto& td = get_data(t);
-                    fast_task::lock_guard tguard(td);
-                    if (td.on_start_override) {
-                        auto* ov = static_cast<redefine_start_queue*>(td.on_start_override);
+                    if (auto* raw = td.on_start_override.exchange(nullptr, std::memory_order_acq_rel)) {
+                        auto* ov = static_cast<redefine_start_queue*>(raw);
                         ov->tqh = nullptr;
-                        td.on_start_override = nullptr;
                         delete ov;
                     }
                 }

@@ -42,7 +42,6 @@ namespace fast_task {
 
         friend task_object& get_data(task* task);
         friend task_object& get_data(const task& task);
-        friend struct mutex_unify_relock_access;
 
         template <typename Func, typename ExHandle = std::nullptr_t>
         struct task_state {
@@ -274,5 +273,12 @@ namespace fast_task {
             return await_task_until(fast_task::clock::now() + duration);
         }
     };
+
+    struct FT_API coro_resume_hook_token {
+        void* handle = nullptr;
+    };
+
+    FT_API coro_resume_hook_token install_coro_resume_hook(const task& t, bool (*fn)(void*), void* ctx);
+    FT_API void uninstall_coro_resume_hook(const task& t, coro_resume_hook_token tok) noexcept;
 }
 #endif /* FAST_TASK_INCLUDE_TASK_TASK */

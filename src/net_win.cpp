@@ -330,9 +330,6 @@ namespace fast_task::net {
                     else
                         *state->out_processed_bytes = dwBytesTransferred;
                 }
-                {
-                    fast_task::lock_guard guard(get_data(state->awaiting_task));
-                }
                 transfer_task(std::move(state->awaiting_task));
             }
         }
@@ -396,11 +393,8 @@ namespace fast_task::net {
 
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!tcp_socket::enter_connect(loc->curr_task, state, res, ip_port, config)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -428,11 +422,8 @@ namespace fast_task::net {
 
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!tcp_socket::enter_connect(loc->curr_task, state, res, ip_port, data, size, config)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -460,11 +451,8 @@ namespace fast_task::net {
 
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!tcp_socket::enter_recv(loc->curr_task, state, bytes_read, data)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -492,11 +480,8 @@ namespace fast_task::net {
 
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!tcp_socket::enter_recvv(loc->curr_task, state, bytes_read, data)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -524,11 +509,8 @@ namespace fast_task::net {
 
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!tcp_socket::enter_send(loc->curr_task, state, res, data)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -556,11 +538,8 @@ namespace fast_task::net {
 
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!tcp_socket::enter_sendv(loc->curr_task, state, res, data)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -587,11 +566,8 @@ namespace fast_task::net {
 
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!tcp_socket::enter_send_file(loc->curr_task, state, res, file_path, file_path_len, data_len, offset, chunks_size)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -618,11 +594,8 @@ namespace fast_task::net {
 
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!tcp_socket::enter_send_file(loc->curr_task, state, res, file, data_len, offset, chunks_size)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -649,11 +622,8 @@ namespace fast_task::net {
 
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!tcp_socket::enter_sendv_file(loc->curr_task, state, res, prefix, postfix, file_path, file_path_len, data_len, offset, chunks_size)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -680,11 +650,8 @@ namespace fast_task::net {
 
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!tcp_socket::enter_sendv_file(loc->curr_task, state, res, prefix, postfix, file, data_len, offset, chunks_size)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -710,11 +677,8 @@ namespace fast_task::net {
 
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!tcp_socket::enter_shutdown(loc->curr_task, state, mode)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -739,11 +703,8 @@ namespace fast_task::net {
 
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!tcp_socket::enter_reset(loc->curr_task, state)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -768,11 +729,8 @@ namespace fast_task::net {
 
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!tcp_socket::enter_close(loc->curr_task, state)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -1494,9 +1452,6 @@ namespace fast_task::net {
                     else
                         *state->out_processed_bytes = static_cast<int32_t>(dwBytesTransferred);
                 }
-                {
-                    fast_task::lock_guard guard(get_data(state->awaiting_task));
-                }
                 transfer_task(std::move(state->awaiting_task));
             }
         }
@@ -1582,11 +1537,8 @@ namespace fast_task::net {
 
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!enter_accept(loc->curr_task, state, res)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -1611,11 +1563,8 @@ namespace fast_task::net {
 
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!enter_close(loc->curr_task, state)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -1746,9 +1695,6 @@ namespace fast_task::net {
             if (state->on_complete)
                 state->on_complete(static_cast<void*>(state));
             if (state->awaiting_task) {
-                {
-                    fast_task::lock_guard guard(get_data(state->awaiting_task));
-                }
                 transfer_task(std::move(state->awaiting_task));
             }
         }
@@ -1963,11 +1909,8 @@ namespace fast_task::net {
 
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!enter_recv(loc->curr_task, state, bytes_read, data, sender)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -1993,11 +1936,8 @@ namespace fast_task::net {
 
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!enter_send(loc->curr_task, state, bytes_sent, data, to)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -2024,11 +1964,8 @@ namespace fast_task::net {
 
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!enter_recvv(loc->curr_task, state, bytes_read, mbufs, sender)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -2054,11 +1991,8 @@ namespace fast_task::net {
 
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!enter_sendv(loc->curr_task, state, bytes_sent, data, to)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -2138,11 +2072,8 @@ namespace fast_task::net {
         opaque_network_state state;
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!enter_close(loc->curr_task, state)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -2289,11 +2220,8 @@ namespace fast_task::net {
         opaque_network_state state;
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!enter_recv(loc->curr_task, state, bytes_read, data)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -2314,11 +2242,8 @@ namespace fast_task::net {
         opaque_network_state state;
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!enter_send(loc->curr_task, state, bytes_sent, data)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -2340,11 +2265,8 @@ namespace fast_task::net {
         std::span<std::span<uint8_t>> mbufs{const_cast<std::span<uint8_t>*>(buffers.data()), buffers.size()};
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!enter_recvv(loc->curr_task, state, bytes_read, mbufs)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -2365,11 +2287,8 @@ namespace fast_task::net {
         opaque_network_state state;
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!enter_sendv(loc->curr_task, state, bytes_sent, data)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -2401,11 +2320,8 @@ namespace fast_task::net {
         opaque_network_state state;
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!enter_close(loc->curr_task, state)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -2602,9 +2518,6 @@ namespace fast_task::net {
 
         auto to_resume = std::move(rs->awaiting_task);
         if (to_resume) {
-            {
-                fast_task::lock_guard guard(get_data(to_resume));
-            }
             transfer_task(std::move(to_resume));
         }
     }
@@ -2693,11 +2606,8 @@ namespace fast_task::net {
         opaque_network_state state;
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(fast_task::get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!enter_resolve(loc->curr_task, state, res, host, service, preferred_family)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -2718,11 +2628,8 @@ namespace fast_task::net {
         opaque_network_state state;
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(fast_task::get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!enter_resolve(loc->curr_task, state, res, host, service, port, preferred_family)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -2743,11 +2650,8 @@ namespace fast_task::net {
         opaque_network_state state;
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(fast_task::get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!enter_resolve_multiple(loc->curr_task, state, res, host, service, preferred_family)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
@@ -2768,11 +2672,8 @@ namespace fast_task::net {
         opaque_network_state state;
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            mutex_unify mut(fast_task::get_data(loc->curr_task).get_self_unify());
-            std::unique_lock guard(mut);
             if (!enter_resolve_multiple(loc->curr_task, state, res, host, service, port, preferred_family)) {
-                guard.release();
-                swapCtxUnlock(mut);
+                swapCtx();
             }
         } else {
             std::mutex mtx;
