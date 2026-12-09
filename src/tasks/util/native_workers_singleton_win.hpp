@@ -32,6 +32,8 @@ namespace fast_task::util {
         virtual ~native_worker_manager() noexcept(false) = default;
     };
 
+    inline std::atomic<uint64_t> active_win_io_ops{0};
+
     class FT_API_LOCAL native_worker_handle {
         friend class native_workers_singleton;
 
@@ -42,6 +44,11 @@ namespace fast_task::util {
         native_worker_handle(native_worker_manager* manager)
             : manager(manager) {
             SecureZeroMemory(&overlapped, sizeof(OVERLAPPED));
+            active_win_io_ops.fetch_add(1, std::memory_order_acq_rel);
+        }
+
+        ~native_worker_handle() {
+            active_win_io_ops.fetch_sub(1, std::memory_order_release);
         }
 
         native_worker_handle() = delete;
@@ -58,7 +65,6 @@ namespace fast_task::util {
 
         std::shared_ptr<void> m_hCompletionPort;
         std::vector<OVERLAPPED_ENTRY> m_entries;
-        static inline std::atomic<uint64_t> active_io_ops{0};
 
         native_workers_singleton() {
                 HANDLE hPort = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
@@ -98,10 +104,6 @@ namespace fast_task::util {
                         overlap,
                         entry.dwNumberOfBytesTransferred
                     );
-                    if (entry.lpCompletionKey == 0) {
-                        uint64_t cur = active_io_ops.load(std::memory_order_relaxed);
-                        while (cur != 0 && !active_io_ops.compare_exchange_weak(cur, cur - 1, std::memory_order_release, std::memory_order_relaxed)) {}
-                    }
                     processed = true;
                 }
 
@@ -137,7 +139,7 @@ namespace fast_task::util {
         }
 
         static bool has_active_or_pending_io() noexcept {
-            return active_io_ops.load(std::memory_order_acquire) != 0;
+            return active_win_io_ops.load(std::memory_order_acquire) != 0;
         }
 
         static bool poll_all(int timeout_ms) {
@@ -153,14 +155,7 @@ namespace fast_task::util {
         }
 
         static bool post_work(native_worker_handle* overlapped, size_t completion_key, DWORD dwBytesTransferred = 0) {
-            if (completion_key == 0)
-                active_io_ops.fetch_add(1, std::memory_order_acq_rel);
-            if (!PostQueuedCompletionStatus(get_instance().m_hCompletionPort.get(), dwBytesTransferred, completion_key, (OVERLAPPED*)overlapped)) {
-                if (completion_key == 0)
-                    active_io_ops.fetch_sub(1, std::memory_order_release);
-                return false;
-            }
-            return true;
+            return PostQueuedCompletionStatus(get_instance().m_hCompletionPort.get(), dwBytesTransferred, completion_key, (OVERLAPPED*)overlapped);
         }
     };
 }

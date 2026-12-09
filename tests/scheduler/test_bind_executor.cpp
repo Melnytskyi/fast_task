@@ -96,6 +96,7 @@ TEST(BindExecutor, CloseAbortTasksAbortsQueuedAndAllowsShutdown) {
     std::atomic<bool> queued_ran{false};
     {
         auto opts = pool_options(0);
+        opts.max_workers = 0;
         opts.abort_tasks_on_shutdown = true;
         auto pool = fast_task::scheduler::worker_pool::create(opts);
 

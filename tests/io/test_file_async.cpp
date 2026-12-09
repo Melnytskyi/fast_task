@@ -282,16 +282,17 @@ TEST_F(FileAsyncTest, CancelAndConcurrentReadWrite) {
         auto cc = cancel_coro();
         fast_task::scheduler::start(cc.get_task());
 
+        auto write_read_coro = [&](size_t idx) -> fast_task::task_coro<void> {
+            const uint64_t off = static_cast<uint64_t>(idx * SLICE_SIZE);
+            std::vector<uint8_t> payload(SLICE_SIZE, static_cast<uint8_t>(0xA0 + idx));
+            co_await f.async_write_at(off, payload.data(), static_cast<uint32_t>(payload.size()));
+            auto back = co_await f.async_read_at(off, static_cast<uint32_t>(SLICE_SIZE));
+            EXPECT_EQ(back, payload);
+        };
         std::vector<fast_task::task_coro<void>> workers;
         workers.reserve(NUM_TASKS);
         for (size_t i = 0; i < NUM_TASKS; ++i) {
-            auto w = [&](size_t idx) -> fast_task::task_coro<void> {
-                const uint64_t off = static_cast<uint64_t>(idx * SLICE_SIZE);
-                std::vector<uint8_t> payload(SLICE_SIZE, static_cast<uint8_t>(0xA0 + idx));
-                co_await f.async_write_at(off, payload.data(), static_cast<uint32_t>(payload.size()));
-                auto back = co_await f.async_read_at(off, static_cast<uint32_t>(SLICE_SIZE));
-                EXPECT_EQ(back, payload);
-            }(i);
+            auto w = write_read_coro(i);
             fast_task::scheduler::start(w.get_task());
             workers.push_back(std::move(w));
         }

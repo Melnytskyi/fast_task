@@ -3,6 +3,21 @@
 #include <iostream>
 #include <string>
 
+#if defined(__SANITIZE_ADDRESS__)
+    #define FT_ASAN_ENABLED 1
+#elif defined(__has_feature)
+    #if __has_feature(address_sanitizer)
+        #define FT_ASAN_ENABLED 1
+    #endif
+#endif
+
+#if defined(FT_ASAN_ENABLED) && !defined(_WIN32)
+extern "C" const char* __asan_default_options() {
+    // Boost.Context fcontext stack switches across threads are incompatible with ASan's fake-stack UAR detector.
+    return "detect_stack_use_after_return=0";
+}
+#endif
+
 #ifdef _WIN32
     #include <csignal>
     #include <windows.h>

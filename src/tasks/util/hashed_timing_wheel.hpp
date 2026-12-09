@@ -119,6 +119,7 @@ namespace fast_task {
             size_t to_release : 1;
         };
 
+        fast_task::native::spin_lock stack_lock_;
         fast_task::native::spin_lock arena_lock;
         arena* arena_list_ = nullptr;
         size_t last_arena_size_ = 0;

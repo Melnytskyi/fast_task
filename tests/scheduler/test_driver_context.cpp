@@ -268,6 +268,7 @@ TEST(DriverContext, AllowDriverPollingPropagationAndKB3) {
     }
 
     // Part A (KB-4): worker_context(allow_driver_polling=true) joined to pool with allow_driver_polling=false
+    std::atomic<bool> timer_fired{false};
     {
         fast_task::scheduler::worker_pool_options popts;
         popts.start_with_worker_per_core = false;
@@ -278,7 +279,6 @@ TEST(DriverContext, AllowDriverPollingPropagationAndKB3) {
         popts.allow_driver_polling = false;
         auto no_drv_pool = fast_task::scheduler::worker_pool::create(popts);
 
-        std::atomic<bool> timer_fired{false};
         fast_task::scheduler::schedule(
             fast_task::task::create([&] { timer_fired.store(true, std::memory_order_release); }),
             1ms

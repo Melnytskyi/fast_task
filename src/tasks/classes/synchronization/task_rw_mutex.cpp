@@ -8,6 +8,7 @@
 #include <fast_task/internal/futex.hpp>
 #include <fast_task/internal/task_object.hpp>
 #include <fast_task/task.hpp>
+#include <tasks/core/execution/task_access.hpp>
 #include <tasks/core/runtime/debug_objects.hpp>
 
 namespace fast_task {

@@ -605,6 +605,8 @@ TEST(E2EFixedWorkers, ConcurrentMutatorCallsThrowSafelyUnderLoad) {
     }
 
     EXPECT_TRUE(wait_idle_for(pool));
+    while (exceptions_caught.load(std::memory_order_relaxed) == 0)
+        std::this_thread::yield();
     stop.store(true, std::memory_order_relaxed);
     for (auto& th : mutators)
         th.join();

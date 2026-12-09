@@ -79,9 +79,25 @@ namespace fast_task::debug {
         bool _init_stack_trace = false;
     };
 
+    inline std::atomic<bool> g_dbg_registry_dead{false};
+
     protected_value<debug_registry, native::rw_mutex>& dbg_registry() {
-        static protected_value<debug_registry, native::rw_mutex> d;
-        return d;
+        struct registry_holder {
+            protected_value<debug_registry, native::rw_mutex> d;
+
+            ~registry_holder() noexcept {
+                g_dbg_registry_dead.store(true, std::memory_order_release);
+            }
+        };
+        static registry_holder holder;
+        return holder.d;
+    }
+
+    template <class Fn>
+    void with_dbg_registry(Fn&& fn) {
+        if (g_dbg_registry_dead.load(std::memory_order_acquire))
+            return;
+        dbg_registry().set(std::forward<Fn>(fn));
     }
 
     debug_data::debug_data(debug_registry& reg) : virtual_id(reg.task_id_counter++) {
@@ -550,109 +566,109 @@ namespace fast_task::debug {
 
 namespace fast_task {
     void register_object(mutex* val) {
-        debug::dbg_registry().set([val](auto& reg) {
+        debug::with_dbg_registry([val](auto& reg) {
             reg.mutex_instances.emplace(val, reg);
         });
     }
 
     void register_object(recursive_mutex* val) {
-        debug::dbg_registry().set([val](auto& reg) {
+        debug::with_dbg_registry([val](auto& reg) {
             reg.rec_mutex_instances.emplace(val, reg);
         });
     }
 
     void register_object(rw_mutex* val) {
-        debug::dbg_registry().set([val](auto& reg) {
+        debug::with_dbg_registry([val](auto& reg) {
             reg.rw_mutex_instances.emplace(val, reg);
         });
     }
 
     void register_object(condition_variable* val) {
-        debug::dbg_registry().set([val](auto& reg) {
+        debug::with_dbg_registry([val](auto& reg) {
             reg.cv_instances.emplace(val, reg);
         });
     }
 
     void register_object(task_object* val) {
-        debug::dbg_registry().set([val](auto& reg) {
+        debug::with_dbg_registry([val](auto& reg) {
             reg.task_instances.emplace(val->get_id(), reg);
         });
     }
 
     void register_object(semaphore* val) {
-        debug::dbg_registry().set([val](auto& reg) {
+        debug::with_dbg_registry([val](auto& reg) {
             reg.sem_instances.emplace(val, reg);
         });
     }
 
     void register_object(limiter* val) {
-        debug::dbg_registry().set([val](auto& reg) {
+        debug::with_dbg_registry([val](auto& reg) {
             reg.limiter_instances.emplace(val, reg);
         });
     }
 
     void register_object(queue* val) {
-        debug::dbg_registry().set([val](auto& reg) {
+        debug::with_dbg_registry([val](auto& reg) {
             reg.queue_instances.emplace(val, reg);
         });
     }
 
     void register_object(deadline_timer* val) {
-        debug::dbg_registry().set([val](auto& reg) {
+        debug::with_dbg_registry([val](auto& reg) {
             reg.dtimer_instances.emplace(val, reg);
         });
     }
 
     void unregister_object(mutex* val) {
-        debug::dbg_registry().set([val](auto& reg) {
+        debug::with_dbg_registry([val](auto& reg) {
             reg.mutex_instances.erase(val);
         });
     }
 
     void unregister_object(recursive_mutex* val) {
-        debug::dbg_registry().set([val](auto& reg) {
+        debug::with_dbg_registry([val](auto& reg) {
             reg.rec_mutex_instances.erase(val);
         });
     }
 
     void unregister_object(rw_mutex* val) {
-        debug::dbg_registry().set([val](auto& reg) {
+        debug::with_dbg_registry([val](auto& reg) {
             reg.rw_mutex_instances.erase(val);
         });
     }
 
     void unregister_object(condition_variable* val) {
-        debug::dbg_registry().set([val](auto& reg) {
+        debug::with_dbg_registry([val](auto& reg) {
             reg.cv_instances.erase(val);
         });
     }
 
     void unregister_object(task_object* val) {
-        debug::dbg_registry().set([val](auto& reg) {
+        debug::with_dbg_registry([val](auto& reg) {
             reg.task_instances.erase(val->get_id());
         });
     }
 
     void unregister_object(semaphore* val) {
-        debug::dbg_registry().set([val](auto& reg) {
+        debug::with_dbg_registry([val](auto& reg) {
             reg.sem_instances.erase(val);
         });
     }
 
     void unregister_object(limiter* val) {
-        debug::dbg_registry().set([val](auto& reg) {
+        debug::with_dbg_registry([val](auto& reg) {
             reg.limiter_instances.erase(val);
         });
     }
 
     void unregister_object(queue* val) {
-        debug::dbg_registry().set([val](auto& reg) {
+        debug::with_dbg_registry([val](auto& reg) {
             reg.queue_instances.erase(val);
         });
     }
 
     void unregister_object(deadline_timer* val) {
-        debug::dbg_registry().set([val](auto& reg) {
+        debug::with_dbg_registry([val](auto& reg) {
             reg.dtimer_instances.erase(val);
         });
     }

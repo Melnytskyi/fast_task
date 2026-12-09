@@ -10,6 +10,7 @@
 
 #include <fast_task/task.hpp>
 #include <tasks/core/execution/executors_local.hpp>
+#include <tasks/core/execution/task_access.hpp>
 #include <tasks/core/execution/task_accounting.hpp>
 #include <tasks/core/notify/pool_wake.hpp>
 #include <tasks/core/pool/pool_dormant.hpp>

@@ -7,6 +7,7 @@
 #include <fast_task/exceptions.hpp>
 #include <fast_task/task.hpp>
 #include <tasks/core/execution/executors_local.hpp>
+#include <tasks/core/execution/task_access.hpp>
 #include <tasks/core/execution/task_accounting.hpp>
 #include <tasks/core/pool/pool_impl.hpp>
 #include <tasks/core/runtime/debug_objects.hpp>

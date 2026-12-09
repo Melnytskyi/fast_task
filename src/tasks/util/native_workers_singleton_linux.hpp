@@ -287,6 +287,7 @@ namespace fast_task::util {
 
 #if FT_ENABLE_IO_URING
         io_uring ring{};
+        std::mutex cq_lock;
         bool wake_armed = false;
         bool ring_initialized = false;
         int ring_init_error = 0;
@@ -652,12 +653,20 @@ namespace fast_task::util {
             if (!self.ring_initialized)
                 return;
 
-            io_uring_cqe* cqe = nullptr;
-            while (io_uring_peek_cqe(&self.ring, &cqe) == 0) {
-                auto user_data = reinterpret_cast<uintptr_t>(io_uring_cqe_get_data(cqe));
-                int32_t res = cqe->res;
-                uint32_t flags = cqe->flags;
-                io_uring_cqe_seen(&self.ring, cqe);
+            for (;;) {
+                io_uring_cqe* cqe = nullptr;
+                uintptr_t user_data = 0;
+                int32_t res = 0;
+                uint32_t flags = 0;
+                {
+                    std::lock_guard cq_guard(self.cq_lock);
+                    if (io_uring_peek_cqe(&self.ring, &cqe) != 0)
+                        break;
+                    user_data = reinterpret_cast<uintptr_t>(io_uring_cqe_get_data(cqe));
+                    res = cqe->res;
+                    flags = cqe->flags;
+                    io_uring_cqe_seen(&self.ring, cqe);
+                }
 
                 if (user_data == static_cast<uintptr_t>(LIBURING_UDATA_TIMEOUT))
                     continue;
@@ -2061,6 +2070,9 @@ namespace fast_task::util {
             if (self.backend == backend_kind::epoll)
                 return self.ready_completions.load(std::memory_order_acquire) != 0;
 #if FT_ENABLE_IO_URING
+            if (!self.cq_lock.try_lock())
+                return false;
+            std::lock_guard cq_guard(self.cq_lock, std::adopt_lock);
             return io_uring_cq_ready(&self.ring) != 0 || io_uring_cq_has_overflow(&self.ring);
 #else
             return false;

@@ -4,6 +4,7 @@
 // (See accompanying file LICENSE or copy at
 // http://www.boost.org/LICENSE_1_0.txt)
 
+#include <new>
 #include <stdexcept>
 #include <thread>
 
@@ -266,6 +267,41 @@ namespace fast_task {
             }
         }
 
+        template <class T>
+        struct snapshot_holder {
+            static constexpr bool use_heap = sizeof(T) > 1024;
+            struct empty_t {};
+            [[no_unique_address]] std::conditional_t<use_heap, empty_t, T> inline_val{};
+            std::conditional_t<use_heap, T*, empty_t> heap_ptr = {};
+
+            snapshot_holder() noexcept {
+                if constexpr (use_heap)
+                    heap_ptr = new (std::nothrow) T();
+            }
+
+            ~snapshot_holder() {
+                if constexpr (use_heap)
+                    delete heap_ptr;
+            }
+
+            snapshot_holder(const snapshot_holder&) = delete;
+            snapshot_holder& operator=(const snapshot_holder&) = delete;
+
+            explicit operator bool() const noexcept {
+                if constexpr (use_heap)
+                    return heap_ptr != nullptr;
+                else
+                    return true;
+            }
+
+            T& get() noexcept {
+                if constexpr (use_heap)
+                    return *heap_ptr;
+                else
+                    return inline_val;
+            }
+        };
+
         template <class StorageT, bool IsGlobal, counter_mode C>
         size_t counter_executing(const worker_pool_storage& base, int64_t threshold) noexcept {
             if constexpr (C == counter_mode::disabled) {
@@ -402,12 +438,16 @@ namespace fast_task {
         bool counter_quiescent_snapshot(const worker_pool_storage& base, uint64_t& token_out) noexcept {
             if constexpr (C == counter_mode::enabled) {
                 constexpr uint32_t max_slots = counter_max_slots<StorageT, IsGlobal>();
-                exec_snapshot<max_slots> s1;
+                snapshot_holder<exec_snapshot<max_slots>> s1_h;
+                snapshot_holder<exec_snapshot<max_slots>> s2_h;
+                if (!s1_h || !s2_h)
+                    return false;
+                auto& s1 = s1_h.get();
+                auto& s2 = s2_h.get();
                 sample_exec<StorageT, IsGlobal>(base, s1);
                 if (s1.sum > 0)
                     return false;
 
-                exec_snapshot<max_slots> s2;
                 unsigned negative_stable_spins = 0;
                 constexpr unsigned max_negative_stable_spins = 64;
                 for (;;) {
@@ -474,7 +514,12 @@ namespace fast_task {
                     return true;
                 };
 
-                busy_snapshot<max_slots> b1;
+                snapshot_holder<busy_snapshot<max_slots>> b1_h;
+                snapshot_holder<busy_snapshot<max_slots>> b2_h;
+                if (!b1_h || !b2_h)
+                    return false;
+                auto& b1 = b1_h.get();
+                auto& b2 = b2_h.get();
                 if (glob.driver.polling.load(std::memory_order_acquire) ||
                     !glob.timing.wheel.empty_of_live_timers() ||
                     util::native_workers_singleton::has_active_or_pending_io())
@@ -484,7 +529,6 @@ namespace fast_task {
                 if (base.ops.queue.pending(base) != 0 || base.ops.executors.any_work(base))
                     return false;
 
-                busy_snapshot<max_slots> b2;
                 for (;;) {
                     std::atomic_thread_fence(std::memory_order_seq_cst);
 
@@ -526,12 +570,16 @@ namespace fast_task {
                 (void)self_slot;
                 (void)self_has_counter_slot;
                 constexpr uint32_t max_slots = counter_max_slots<StorageT, IsGlobal>();
-                exec_snapshot<max_slots> s1;
+                snapshot_holder<exec_snapshot<max_slots>> s1_h;
+                snapshot_holder<exec_snapshot<max_slots>> s2_h;
+                if (!s1_h || !s2_h)
+                    return false;
+                auto& s1 = s1_h.get();
+                auto& s2 = s2_h.get();
                 sample_exec<StorageT, IsGlobal>(base, s1);
                 if (s1.sum > 1)
                     return false;
 
-                exec_snapshot<max_slots> s2;
                 unsigned negative_stable_spins = 0;
                 constexpr unsigned max_negative_stable_spins = 64;
                 for (;;) {
@@ -599,13 +647,17 @@ namespace fast_task {
                     return true;
                 };
 
-                busy_snapshot<max_slots> b1;
+                snapshot_holder<busy_snapshot<max_slots>> b1_h;
+                snapshot_holder<busy_snapshot<max_slots>> b2_h;
+                if (!b1_h || !b2_h)
+                    return false;
+                auto& b1 = b1_h.get();
+                auto& b2 = b2_h.get();
                 if (!sample_busy_other(b1))
                     return false;
                 if (base.ops.queue.pending(base) != 0 || base.ops.executors.any_work(base))
                     return false;
 
-                busy_snapshot<max_slots> b2;
                 for (;;) {
                     std::atomic_thread_fence(std::memory_order_seq_cst);
 

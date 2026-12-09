@@ -84,6 +84,8 @@ namespace fast_task {
                 storage->pool_index = i;
                 storage->pool_gen = glob.pools.slot_refs[i].gen.load(std::memory_order_relaxed);
                 storage->is_global = false;
+                if (storage->config.name.empty())
+                    storage->config.name = "pool " + std::to_string(i);
                 glob.pools.slots[i].store(storage, std::memory_order_release);
                 if (storage->config.allow_driver_polling)
                     glob.driver.register_driver_pool(i);

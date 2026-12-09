@@ -8,6 +8,7 @@
 #include <limits>
 #include <new>
 
+#include <tasks/core/execution/task_access.hpp>
 #include <tasks/core/runtime/runtime.hpp>
 #include <tasks/util/cpu_relax.hpp>
 #include <tasks/util/macro.hpp>
@@ -128,20 +129,17 @@ namespace fast_task {
             }
 
             bool need_expand = false;
-            while (popped < count) {
-                tagged_node old = global_stack_.load(std::memory_order_acquire);
-                if (!old.ptr) {
-                    if (popped == 0)
-                        need_expand = true;
-                    break;
-                }
-                tagged_node desired{old.ptr->next.load(std::memory_order_relaxed), old.counter + 1};
-                if (global_stack_.compare_exchange_weak(
-                        old,
-                        desired,
-                        std::memory_order_release,
-                        std::memory_order_acquire
-                    )) {
+            {
+                std::lock_guard stack_guard(stack_lock_);
+                while (popped < count) {
+                    tagged_node old = global_stack_.load(std::memory_order_relaxed);
+                    if (!old.ptr) {
+                        if (popped == 0)
+                            need_expand = true;
+                        break;
+                    }
+                    tagged_node desired{old.ptr->next.load(std::memory_order_relaxed), old.counter + 1};
+                    global_stack_.store(desired, std::memory_order_relaxed);
                     old.ptr->next.store(nullptr, std::memory_order_relaxed);
                     if (!head) {
                         head = tail = old.ptr;
@@ -167,18 +165,12 @@ namespace fast_task {
     }
 
     void timing_allocator::push_batch(free_node* head, free_node* tail, size_t count) {
-        tagged_node old = global_stack_.load(std::memory_order_acquire);
-        while (true) {
+        {
+            std::lock_guard stack_guard(stack_lock_);
+            tagged_node old = global_stack_.load(std::memory_order_relaxed);
             tail->next.store(old.ptr, std::memory_order_relaxed);
             tagged_node desired{head, old.counter + 1};
-            if (global_stack_.compare_exchange_weak(
-                    old,
-                    desired,
-                    std::memory_order_release,
-                    std::memory_order_acquire
-                )) {
-                break;
-            }
+            global_stack_.store(desired, std::memory_order_relaxed);
         }
         global_available_.fetch_add(count, std::memory_order_relaxed);
     }
@@ -205,11 +197,11 @@ namespace fast_task {
             }
         } guard(is_cleaning);
 
-        tagged_node old = global_stack_.load(std::memory_order_acquire);
-        while (true) {
-            tagged_node desired{nullptr, old.counter + 1};
-            if (global_stack_.compare_exchange_weak(old, desired, std::memory_order_seq_cst, std::memory_order_acquire))
-                break;
+        tagged_node old;
+        {
+            std::lock_guard stack_guard(stack_lock_);
+            old = global_stack_.load(std::memory_order_relaxed);
+            global_stack_.store(tagged_node{nullptr, old.counter + 1}, std::memory_order_relaxed);
         }
 
         pop_state_.fetch_or(CLEANING_BIT, std::memory_order_seq_cst);

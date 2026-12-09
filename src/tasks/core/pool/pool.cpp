@@ -66,16 +66,13 @@ namespace fast_task::scheduler {
         pool->threads.set_limits(pool->config.min_workers, pool->config.max_workers);
         pool->ops.balancer.arm(*pool);
 
-        uint8_t slot = 0;
+        pool->public_handle = this;
         try {
-            slot = allocate_pool_slot(pool);
+            (void)allocate_pool_slot(pool);
         } catch (...) {
             pool->ops.queue.destroy(*pool);
             throw;
         }
-        pool->public_handle = this;
-        if (pool->config.name.empty())
-            pool->config.name = "pool " + std::to_string(slot);
         if (pool->config.allow_implicit_start)
             refresh_implicit_pool();
         refresh_dormant_sharing();
