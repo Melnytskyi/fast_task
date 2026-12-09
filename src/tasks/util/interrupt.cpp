@@ -7,14 +7,18 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
-#include <fast_task/native.hpp>
 #include <list>
 #include <memory>
 #include <mutex>
-#include <tasks/_internal.hpp>
+#include <unordered_map>
+
+#include <fast_task/native.hpp>
+
+#include <tasks/core/execution/executors_local.hpp>
+#include <tasks/core/execution/task_access.hpp>
+#include <tasks/core/runtime/runtime.hpp>
 #include <tasks/util/interrupt.hpp>
 #include <tasks/util/native_workers_singleton.hpp>
-#include <unordered_map>
 
 #ifdef FT_ENABLE_PREEMPTIVE_SCHEDULER
     #if PLATFORM_WINDOWS
@@ -317,25 +321,23 @@ namespace fast_task::interrupt {
 }
 
     #else
-    #if defined(__linux__) && defined(__x86_64__)
+        #if defined(__linux__) && defined(__x86_64__)
 extern "C" {
-    void ft_linux_preempt_trampoline_sse();
-    void ft_linux_preempt_trampoline_avx();
-    void ft_linux_preempt_trampoline_avx512();
+void ft_linux_preempt_trampoline_sse();
+void ft_linux_preempt_trampoline_avx();
+void ft_linux_preempt_trampoline_avx512();
 
-    __attribute__((used, noinline)) void ft_linux_preempt_entry() {
-        auto& t = fast_task::interrupt::get_timer();
-        auto cb = t.interrupt;
-        const bool should_call = (cb != nullptr &&
-                                  t.enabled_timers.exchange(0, std::memory_order_acq_rel) != 0 &&
-                                  t.guard_zones.load(std::memory_order_acquire) == 0);
-        t.in_trampoline.store(false, std::memory_order_release);
-        if (should_call) {
-            cb();
-        }
+__attribute__((used, noinline)) void ft_linux_preempt_entry() {
+    auto& t = fast_task::interrupt::get_timer();
+    auto cb = t.interrupt;
+    const bool should_call = (cb != nullptr && t.enabled_timers.exchange(0, std::memory_order_acq_rel) != 0 && t.guard_zones.load(std::memory_order_acquire) == 0);
+    t.in_trampoline.store(false, std::memory_order_release);
+    if (should_call) {
+        cb();
     }
 }
-    #endif
+}
+        #endif
 
 namespace fast_task::interrupt {
     void uninstall_timer_handle_local() {
@@ -349,7 +351,7 @@ namespace fast_task::interrupt {
 
     timer_handle::timer_handle() = default;
 
-    #if defined(__linux__) && defined(__x86_64__)
+        #if defined(__linux__) && defined(__x86_64__)
     static void (*select_linux_preempt_trampoline())() {
         if (psnip_cpu_feature_check(PSNIP_CPU_FEATURE_X86_AVX512F))
             return ft_linux_preempt_trampoline_avx512;
@@ -359,7 +361,7 @@ namespace fast_task::interrupt {
     }
 
     static void (*linux_preempt_trampoline_ptr)() = select_linux_preempt_trampoline();
-    #elif defined(__linux__) && defined(__aarch64__)
+        #elif defined(__linux__) && defined(__aarch64__)
     namespace {
         struct aarch64_ctx_header {
             uint32_t magic;
@@ -413,9 +415,7 @@ namespace fast_task::interrupt {
         [[noreturn]] void ft_linux_aarch64_preempt_entry(ucontext_t* saved_uc) {
             auto& t = get_timer();
             auto cb = t.interrupt;
-            const bool should_call = (cb != nullptr &&
-                                      t.enabled_timers.exchange(0, std::memory_order_acq_rel) != 0 &&
-                                      t.guard_zones.load(std::memory_order_acquire) == 0);
+            const bool should_call = (cb != nullptr && t.enabled_timers.exchange(0, std::memory_order_acq_rel) != 0 && t.guard_zones.load(std::memory_order_acquire) == 0);
             t.in_trampoline.store(false, std::memory_order_release);
             if (should_call) {
                 cb();
@@ -427,7 +427,7 @@ namespace fast_task::interrupt {
             std::terminate();
         }
     }
-    #endif
+        #endif
 
     void posix_signal_handler([[maybe_unused]] int signum, [[maybe_unused]] siginfo_t* info, void* uctx_raw) {
         auto& t = get_timer();
@@ -438,7 +438,7 @@ namespace fast_task::interrupt {
         if (t.guard_zones.load(std::memory_order_relaxed) != 0)
             return;
 
-    #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+        #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
         auto* loc = fast_task::get_loc();
         if (!loc || !loc->is_task_thread || loc->context_in_swap || !loc->curr_task)
             return;
@@ -455,7 +455,7 @@ namespace fast_task::interrupt {
 
         const uintptr_t stack_low = reinterpret_cast<uintptr_t>(ex->stack_ptr);
         const uintptr_t stack_high = stack_low + ex->stack_size;
-        #if defined(__x86_64__)
+            #if defined(__x86_64__)
         if (!t.alt_stack_installed)
             return;
         const uintptr_t orig_rsp = static_cast<uintptr_t>(uc->uc_mcontext.gregs[REG_RSP]);
@@ -471,7 +471,7 @@ namespace fast_task::interrupt {
         t.in_trampoline.store(true, std::memory_order_relaxed);
         uc->uc_mcontext.gregs[REG_RSP] = static_cast<greg_t>(new_rsp);
         uc->uc_mcontext.gregs[REG_RIP] = reinterpret_cast<greg_t>(linux_preempt_trampoline_ptr);
-        #elif defined(__aarch64__)
+            #elif defined(__aarch64__)
         const uintptr_t orig_sp = static_cast<uintptr_t>(uc->uc_mcontext.sp);
 
         volatile uintptr_t handler_sp_anchor = 0;
@@ -493,25 +493,25 @@ namespace fast_task::interrupt {
         uc->uc_mcontext.regs[0] = static_cast<uint64_t>(new_sp);
         uc->uc_mcontext.regs[30] = 0;
         uc->uc_mcontext.pc = reinterpret_cast<uint64_t>(&ft_linux_aarch64_preempt_entry);
-        #endif
-    #else
+            #endif
+        #else
         (void)uctx_raw;
-    #endif
+        #endif
     }
 
     void setup_signal_handler() {
         struct sigaction sa;
         std::memset(&sa, 0, sizeof(sa));
         sa.sa_sigaction = posix_signal_handler;
-    #if defined(__linux__) && defined(__x86_64__)
+        #if defined(__linux__) && defined(__x86_64__)
         sa.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
-    #else
+        #else
         sa.sa_flags = SA_SIGINFO | SA_RESTART;
-    #endif
+        #endif
         sigemptyset(&sa.sa_mask);
         sigaction(PREEMPTION_SIGNAL, &sa, NULL);
 
-    #if defined(__linux__) && defined(__aarch64__)
+        #if defined(__linux__) && defined(__aarch64__)
         struct sigaction sa_restore;
         std::memset(&sa_restore, 0, sizeof(sa_restore));
         sa_restore.sa_sigaction = posix_restore_signal_handler;
@@ -519,7 +519,7 @@ namespace fast_task::interrupt {
         sigemptyset(&sa_restore.sa_mask);
         sigaddset(&sa_restore.sa_mask, PREEMPTION_SIGNAL);
         sigaction(PREEMPTION_RESTORE_SIGNAL, &sa_restore, NULL);
-    #endif
+        #endif
     }
 
     auto signal_handler_setup_once = std::once_flag{};
@@ -542,7 +542,7 @@ namespace fast_task::interrupt {
             return true;
         }
         timer.timer_value = *new_value;
-    #if defined(__linux__) && defined(__x86_64__)
+        #if defined(__linux__) && defined(__x86_64__)
         if (!timer.alt_stack_installed) {
             constexpr size_t alt_stack_size = 64 * 1024;
             timer.alt_stack_mem = std::make_unique<char[]>(alt_stack_size);
@@ -556,7 +556,7 @@ namespace fast_task::interrupt {
                 timer.alt_stack_mem.reset();
             }
         }
-    #endif
+        #endif
         if (!timer.timer_created) {
             struct sigevent sev;
             std::memset(&sev, 0, sizeof(sev));

@@ -4,7 +4,8 @@
 // (See accompanying file LICENSE or copy at
 // http://www.boost.org/LICENSE_1_0.txt)
 
-#include <tasks/_internal.hpp>
+#include <tasks/core/pool/threads_manager.hpp>
+#include <tasks/core/runtime/runtime.hpp>
 
 namespace fast_task {
     alignas(64) std::atomic<size_t> threads_manager::total_active_{0};

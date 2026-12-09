@@ -1093,13 +1093,13 @@ namespace fast_task {
         // =========================================================================
         template <class T, bool FastSpin>
         class unbounded_channel_impl {
-            static constexpr size_t BLOCK_SIZE = 64;
+            inline static constexpr size_t block_size = 64;
 
             struct block_t {
                 block_t* next = nullptr;
                 size_t head = 0;
                 size_t tail = 0;
-                alignas(T) std::byte storage[BLOCK_SIZE * sizeof(T)];
+                alignas(T) std::byte storage[block_size * sizeof(T)];
 
                 T* slot(size_t i) noexcept {
                     return std::launder(reinterpret_cast<T*>(storage + i * sizeof(T)));
@@ -1204,7 +1204,7 @@ namespace fast_task {
                     fast_task::lock_guard<lock_t> guard(lock_);
                     if (is_closed())
                         return false;
-                    if (!tail_block_ || tail_block_->tail == BLOCK_SIZE) {
+                    if (!tail_block_ || tail_block_->tail == block_size) {
                         block_t* nb = alloc_block();
                         if (tail_block_)
                             tail_block_->next = nb;

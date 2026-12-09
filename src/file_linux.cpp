@@ -23,7 +23,9 @@
     #include <fast_task/file.hpp>
     #include <fast_task/task.hpp>
     #include <fast_task/task/future.hpp>
-    #include <tasks/_internal.hpp>
+    #include <tasks/core/execution/executors_local.hpp>
+    #include <tasks/core/execution/task_access.hpp>
+    #include <tasks/core/runtime/runtime.hpp>
     #include <tasks/util/native_workers_singleton.hpp>
     #include <variant>
     #include <vector>

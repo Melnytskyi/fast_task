@@ -6,7 +6,11 @@
 
 #include <fast_task/native.hpp>
 #include <fast_task/task.hpp>
-#include <tasks/_internal.hpp>
+#include <fast_task/task/scheduler.hpp>
+#include <tasks/core/execution/context_impl.hpp>
+#include <tasks/core/pool/pool_table.hpp>
+#include <tasks/core/pool/threads_manager.hpp>
+#include <tasks/core/runtime/runtime.hpp>
 #include <tasks/util/interrupt.hpp>
 #include <tasks/util/light_stack.hpp>
 

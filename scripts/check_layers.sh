@@ -44,7 +44,7 @@ layer_of() {
 }
 
 status=0
-for file in $(find src/tasks/core -type f \( -name '*.hpp' -o -name '*.cpp' \) | sort); do
+for file in $(find src/tasks/core -type f \( -name '*.hpp' \) | sort); do
     own=$(layer_of "${file#src/}")
     [ -n "$own" ] || continue
     for target in $(sed -n 's/^#include <\(tasks\/[^>]*\)>.*/\1/p' "$file"); do

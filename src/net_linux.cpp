@@ -10,8 +10,6 @@
     #define INVALID_SOCKET (-1)
     #include "net_shared.hpp"
 
-    #include "tasks/_internal.hpp"
-    #include "tasks/util/native_workers_singleton.hpp"
     #include <ares.h>
     #include <condition_variable>
     #include <fast_task/file.hpp>
@@ -19,9 +17,17 @@
     #include <fcntl.h>
     #include <mutex>
 
+    #include <fast_task/task/scheduler.hpp>
+    #include <tasks/core/execution/context_switch.hpp>
+    #include <tasks/core/execution/executors_local.hpp>
+    #include <tasks/core/execution/worker.hpp>
+    #include <tasks/core/pool/router.hpp>
+    #include <tasks/core/runtime/runtime.hpp>
+    #include <tasks/util/native_workers_singleton.hpp>
+
 namespace fast_task::net {
     std::atomic<bool> inited{false};
-    static std::mutex net_init_mutex;
+    static mutex net_init_mutex;
 
     static_assert(sizeof(universal_address) <= sizeof(address), "address buffer is too small for universal_address!");
 

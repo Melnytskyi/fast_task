@@ -6,7 +6,9 @@
 
 #include <chrono>
 
-#include <tasks/_internal.hpp>
+#include <tasks/core/pool/pool_balancer.hpp>
+#include <tasks/core/pool/pool_lifecycle.hpp>
+#include <tasks/core/pool/pool_storage.hpp>
 
 namespace fast_task {
     namespace {

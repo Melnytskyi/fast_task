@@ -5,8 +5,16 @@
 // http://www.boost.org/LICENSE_1_0.txt)
 
 #include <fast_task/internal/futex.hpp>
+#include <fast_task/internal/task_object.hpp>
 #include <fast_task/task.hpp>
-#include <tasks/_internal.hpp>
+#include <tasks/core/execution/task_access.hpp>
+#include <tasks/core/execution/task_accounting.hpp>
+#include <tasks/core/execution/worker.hpp>
+#include <tasks/core/pool/pool.hpp>
+#include <tasks/core/pool/pool_table.hpp>
+#include <tasks/core/pool/router.hpp>
+#include <tasks/core/runtime/runtime.hpp>
+#include <tasks/core/runtime/thread_identity.hpp>
 
 namespace fast_task {
     namespace {

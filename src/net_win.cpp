@@ -7,11 +7,13 @@
 #ifdef _WIN64
     #include "net_shared.hpp"
 
-    #include "tasks/_internal.hpp"
-    #include "tasks/util/native_workers_singleton.hpp"
     #include <fast_task/file.hpp>
     #include <fast_task/net.hpp>
     #include <span>
+    #include <tasks/core/execution/worker.hpp>
+    #include <tasks/core/pool/router.hpp>
+    #include <tasks/core/runtime/runtime.hpp>
+    #include <tasks/util/native_workers_singleton.hpp>
 
 namespace fast_task::net {
     static_assert(sizeof(universal_address) <= sizeof(address), "address buffer is too small for universal_address!");

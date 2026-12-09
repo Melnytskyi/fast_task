@@ -8,7 +8,11 @@
 #include <stdexcept>
 #include <thread>
 
-#include <tasks/_internal.hpp>
+#include <tasks/core/execution/task_accounting.hpp>
+#include <tasks/core/pool/pool_dormant.hpp>
+#include <tasks/core/pool/pool_table.hpp>
+#include <tasks/core/runtime/runtime.hpp>
+#include <tasks/util/cpu_relax.hpp>
 
 namespace fast_task {
     pool_ref acquire_pool_ref(uint8_t index) noexcept {

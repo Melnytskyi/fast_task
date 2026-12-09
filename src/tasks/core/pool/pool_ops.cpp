@@ -7,8 +7,21 @@
 #include <stdexcept>
 #include <thread>
 
-#include <tasks/_internal.hpp>
 #include <tasks/util/native_workers_singleton.hpp>
+
+#include <tasks/core/execution/context_impl.hpp>
+#include <tasks/core/execution/executor_wake.hpp>
+#include <tasks/core/execution/task_accounting.hpp>
+#include <tasks/core/notify/pool_wake.hpp>
+#include <tasks/core/pool/executor_registry.hpp>
+#include <tasks/core/pool/pool_dormant.hpp>
+#include <tasks/core/pool/pool_lifecycle.hpp>
+#include <tasks/core/pool/pool_ops.hpp>
+#include <tasks/core/pool/pool_storage.hpp>
+#include <tasks/core/pool/pool_table.hpp>
+#include <tasks/core/pool/router.hpp>
+#include <tasks/core/runtime/runtime.hpp>
+#include <tasks/util/cpu_relax.hpp>
 
 namespace fast_task {
     namespace {

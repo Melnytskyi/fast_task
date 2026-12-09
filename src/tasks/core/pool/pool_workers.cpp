@@ -7,7 +7,11 @@
 #include <bit>
 #include <vector>
 
-#include <tasks/_internal.hpp>
+#include <tasks/core/execution/worker.hpp>
+#include <tasks/core/notify/pool_wake.hpp>
+#include <tasks/core/pool/pool_storage.hpp>
+#include <tasks/core/pool/pool_table.hpp>
+#include <tasks/core/runtime/runtime.hpp>
 
 namespace fast_task {
     void launch_pool_workers(worker_pool_storage& storage, uint16_t spawn_count) {

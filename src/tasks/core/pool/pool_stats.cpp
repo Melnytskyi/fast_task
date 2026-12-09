@@ -5,9 +5,12 @@
 // http://www.boost.org/LICENSE_1_0.txt)
 
 #include <chrono>
-#include <thread>
 
-#include <tasks/_internal.hpp>
+#include <fast_task/task/scheduler.hpp>
+#include <tasks/core/pool/pool_impl.hpp>
+#include <tasks/core/pool/pool_storage.hpp>
+#include <tasks/core/pool/pool_table.hpp>
+#include <tasks/core/runtime/runtime.hpp>
 
 namespace fast_task::scheduler {
     namespace {

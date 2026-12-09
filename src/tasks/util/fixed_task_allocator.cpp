@@ -5,10 +5,13 @@
 // http://www.boost.org/LICENSE_1_0.txt)
 
 #include "fixed_task_allocator.hpp"
-#include <tasks/_internal.hpp>
+
+#include <tasks/core/runtime/runtime.hpp>
 #include <tasks/util/cpu.hpp>
 #include <tasks/util/cpu_relax.hpp>
 #include <tasks/util/os_alloc.hpp>
+
+#include <cassert>
 
 namespace fast_task {
     auto global_task_allocator::get_arena(void* any_node) -> arena* {
@@ -26,7 +29,7 @@ namespace fast_task {
 
         size_t prev_arena_size = 0;
         {
-            std::lock_guard guard(arena_lock);
+            lock_guard guard(arena_lock);
             prev_arena_size = last_arena_size_;
         }
         size_t num_blocks = min_arena_blocks;
@@ -53,7 +56,7 @@ namespace fast_task {
         a->cleanup_current_free = 0;
         a->to_release = false;
         {
-            std::lock_guard guard(arena_lock);
+            lock_guard guard(arena_lock);
             a->next = arena_list_;
             arena_list_ = a;
             last_arena_size_ = arena_size;
@@ -112,7 +115,7 @@ namespace fast_task {
     }
 
     global_task_allocator::~global_task_allocator() {
-        std::lock_guard guard(arena_lock);
+        lock_guard guard(arena_lock);
         auto* a = arena_list_;
         while (a) {
             auto* next = a->next;
@@ -197,7 +200,7 @@ namespace fast_task {
     }
 
     void global_task_allocator::iterate_all(void (*callback)(task_object* item, void* data), void* data) {
-        std::lock_guard guard(arena_lock);
+        lock_guard guard(arena_lock);
         auto* a = arena_list_;
         while (a) {
             auto* next = a->next;
@@ -327,7 +330,7 @@ namespace fast_task {
 
         arena* old_head;
         {
-            std::lock_guard arena_guard(arena_lock);
+            lock_guard arena_guard(arena_lock);
             old_head = arena_list_;
         }
         for (auto a = old_head; a; a = a->next) {
@@ -355,7 +358,7 @@ namespace fast_task {
             push_tail->next.store(nullptr, std::memory_order_relaxed);
         arena* to_free = nullptr;
         {
-            std::lock_guard arena_guard(arena_lock);
+            lock_guard arena_guard(arena_lock);
 
             arena** prev_next = &arena_list_;
             arena* cur = arena_list_;

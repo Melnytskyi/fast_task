@@ -17,6 +17,7 @@
 #include <tasks/core/pool/pool.hpp>
 #include <tasks/core/pool/pool_table.hpp>
 #include <tasks/core/runtime/runtime.hpp>
+#include <tasks/util/cpu_relax.hpp>
 
 namespace fast_task {
     inline size_t external_shard_index() noexcept {

@@ -6,8 +6,11 @@
 
 #include <fast_task/internal/futex.hpp>
 #include <fast_task/task.hpp>
-#include <tasks/_internal.hpp>
-#include <thread>
+#include <tasks/core/execution/task_access.hpp>
+#include <tasks/core/runtime/debug_objects.hpp>
+#include <tasks/core/runtime/thread_identity.hpp>
+
+#include <cassert>
 
 namespace fast_task {
     constexpr size_t SEM_COUNT_MASK = ~native_thread_data;

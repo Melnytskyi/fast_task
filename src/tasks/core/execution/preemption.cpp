@@ -6,7 +6,14 @@
 
 #include <fast_task/native.hpp>
 #include <fast_task/task.hpp>
-#include <tasks/_internal.hpp>
+
+#include <tasks/core/execution/context_switch.hpp>
+#include <tasks/core/execution/executors_local.hpp>
+#include <tasks/core/execution/task_access.hpp>
+#include <tasks/core/notify/pool_wake.hpp>
+#include <tasks/core/pool/pool_table.hpp>
+#include <tasks/core/pool/router.hpp>
+#include <tasks/core/runtime/runtime.hpp>
 #include <tasks/util/interrupt.hpp>
 #include <tasks/util/light_stack.hpp>
 

@@ -8,8 +8,12 @@
 #include <list>
 
 #include <fast_task/internal/futex.hpp>
+#include <fast_task/internal/task_object.hpp>
 #include <fast_task/task.hpp>
-#include <tasks/_internal.hpp>
+#include <tasks/core/execution/executors_local.hpp>
+#include <tasks/core/runtime/debug_objects.hpp>
+#include <tasks/core/runtime/runtime.hpp>
+#include <tasks/util/cpu_relax.hpp>
 
 namespace fast_task {
     struct queue_handle {

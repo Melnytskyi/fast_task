@@ -6,7 +6,13 @@
 
 #include <new>
 
-#include <tasks/_internal.hpp>
+#include <tasks/core/execution/context_impl.hpp>
+#include <tasks/core/execution/executor_wake.hpp>
+#include <tasks/core/execution/task_accounting.hpp>
+#include <tasks/core/notify/pool_wake.hpp>
+#include <tasks/core/pool/pool_lifecycle.hpp>
+#include <tasks/core/runtime/debug_objects.hpp>
+#include <tasks/core/runtime/runtime.hpp>
 #include <tasks/util/cpu_topology.hpp>
 #include <tasks/util/native_workers_singleton.hpp>
 

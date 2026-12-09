@@ -4,7 +4,9 @@
 // (See accompanying file LICENSE or copy at
 // http://www.boost.org/LICENSE_1_0.txt)
 
-#include <tasks/_internal.hpp>
+#include <tasks/core/runtime/runtime.hpp>
+#include <tasks/util/cpu_relax.hpp>
+#include <tasks/util/macro.hpp>
 
 #if PLATFORM_WINDOWS
     #ifndef NOMINMAX

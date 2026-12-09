@@ -5,7 +5,10 @@
 // http://www.boost.org/LICENSE_1_0.txt)
 
 #include <fast_task/native/thread.hpp>
-#include <tasks/_internal.hpp>
+#include <tasks/core/execution/executors_local.hpp>
+#include <tasks/core/execution/task_access.hpp>
+#include <tasks/core/pool/router.hpp>
+#include <tasks/core/runtime/runtime.hpp>
 #include <tasks/util/interrupt.hpp>
 #include <tasks/util/light_stack.hpp>
 

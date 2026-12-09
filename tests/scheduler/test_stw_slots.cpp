@@ -11,7 +11,10 @@
 #include <vector>
 
 #include <helpers.hpp>
-#include <tasks/_internal.hpp>
+#include <tasks/core/execution/context_impl.hpp>
+#include <tasks/core/execution/executors_local.hpp>
+#include <tasks/core/runtime/runtime.hpp>
+#include <tasks/core/runtime/stw.hpp>
 
 namespace {
     using namespace std::chrono_literals;

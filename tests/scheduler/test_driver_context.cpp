@@ -16,7 +16,10 @@
 #endif
 
 #include <helpers.hpp>
-#include <tasks/_internal.hpp>
+#include <tasks/core/execution/context_impl.hpp>
+#include <tasks/core/notify/driver.hpp>
+#include <tasks/core/pool/pool_impl.hpp>
+#include <tasks/core/runtime/runtime.hpp>
 
 namespace fast_task::util {
     void driver_notify_io_submission() noexcept;

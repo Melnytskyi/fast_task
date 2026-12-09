@@ -6,7 +6,13 @@
 
 #include <cstdlib>
 
-#include <tasks/_internal.hpp>
+#include <fast_task/task/scheduler.hpp>
+#include <tasks/core/execution/executors_local.hpp>
+#include <tasks/core/execution/task_accounting.hpp>
+#include <tasks/core/pool/pool_table.hpp>
+#include <tasks/core/pool/router.hpp>
+#include <tasks/core/runtime/runtime.hpp>
+#include <tasks/util/cpu_relax.hpp>
 
 namespace fast_task {
     bool can_be_scheduled_task_to_hot() {

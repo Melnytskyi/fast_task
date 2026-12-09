@@ -7,7 +7,8 @@
 #include "hashed_timing_wheel.hpp"
 #include <limits>
 #include <new>
-#include <tasks/_internal.hpp>
+
+#include <tasks/core/runtime/runtime.hpp>
 #include <tasks/util/cpu_relax.hpp>
 #include <tasks/util/macro.hpp>
 

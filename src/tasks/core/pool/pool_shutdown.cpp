@@ -8,7 +8,12 @@
 #include <thread>
 #include <vector>
 
-#include <tasks/_internal.hpp>
+#include <tasks/core/execution/task_accounting.hpp>
+#include <tasks/core/notify/pool_wake.hpp>
+#include <tasks/core/pool/pool_dormant.hpp>
+#include <tasks/core/pool/pool_storage.hpp>
+#include <tasks/core/pool/router.hpp>
+#include <tasks/core/runtime/runtime.hpp>
 
 namespace fast_task {
     void shutdown_pool(worker_pool_storage& storage, bool abort_tasks) {

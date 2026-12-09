@@ -9,7 +9,14 @@
 #include <thread>
 
 #include <fast_task/task.hpp>
-#include <tasks/_internal.hpp>
+#include <tasks/core/execution/executors_local.hpp>
+#include <tasks/core/execution/task_accounting.hpp>
+#include <tasks/core/notify/pool_wake.hpp>
+#include <tasks/core/pool/pool_dormant.hpp>
+#include <tasks/core/pool/pool_lifecycle.hpp>
+#include <tasks/core/pool/pool_table.hpp>
+#include <tasks/core/pool/router.hpp>
+#include <tasks/core/runtime/runtime.hpp>
 #include <tasks/util/native_workers_singleton.hpp>
 
 namespace fast_task::scheduler {

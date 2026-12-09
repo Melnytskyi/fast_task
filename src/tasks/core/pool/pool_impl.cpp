@@ -6,7 +6,8 @@
 
 #include <new>
 
-#include <tasks/_internal.hpp>
+#include <tasks/core/pool/pool_impl.hpp>
+#include <tasks/core/runtime/runtime.hpp>
 
 namespace fast_task::scheduler {
     worker_pool_impl& worker_pool_impl::of(worker_pool& pool) noexcept {

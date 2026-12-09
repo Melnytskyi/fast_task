@@ -6,7 +6,12 @@
 
 #include <fast_task/exceptions.hpp>
 #include <fast_task/task.hpp>
-#include <tasks/_internal.hpp>
+#include <tasks/core/execution/executors_local.hpp>
+#include <tasks/core/execution/task_accounting.hpp>
+#include <tasks/core/pool/pool_impl.hpp>
+#include <tasks/core/runtime/debug_objects.hpp>
+#include <tasks/core/runtime/runtime.hpp>
+#include <tasks/core/runtime/thread_identity.hpp>
 
 namespace fast_task::this_task {
     size_t get_id() noexcept {

@@ -18,6 +18,7 @@
 #include <fast_task/shared.hpp>
 #include <fast_task/task.hpp>
 #include <tasks/core/execution/preemption.hpp>
+#include <tasks/util/macro.hpp>
 
 #if defined(__SANITIZE_THREAD__)
     #define FT_TSAN_ENABLED 1

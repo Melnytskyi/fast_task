@@ -5,8 +5,10 @@
 // http://www.boost.org/LICENSE_1_0.txt)
 
 #include <cstdint>
-
-#include <tasks/_internal.hpp>
+#include <tasks/core/notify/pool_wake.hpp>
+#include <tasks/core/pool/pool_lifecycle.hpp>
+#include <tasks/core/pool/pool_table.hpp>
+#include <tasks/core/runtime/runtime.hpp>
 
 namespace fast_task {
     void refresh_dormant_sharing() noexcept {

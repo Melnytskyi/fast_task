@@ -5,7 +5,15 @@
 // http://www.boost.org/LICENSE_1_0.txt)
 
 #include <cstddef>
-#include <tasks/_internal.hpp>
+#include <fast_task/internal/futex.hpp>
+#include <fast_task/internal/task_object.hpp>
+#include <tasks/core/execution/task_access.hpp>
+#include <tasks/core/execution/task_accounting.hpp>
+#include <tasks/core/pool/pool.hpp>
+#include <tasks/core/runtime/debug_objects.hpp>
+#include <tasks/core/runtime/runtime.hpp>
+#include <tasks/core/runtime/thread_identity.hpp>
+#include <tasks/util/cpu_relax.hpp>
 
 #if defined(__x86_64__) || defined(__i386__) || defined(_M_IX86) || defined(_M_X64)
     #define __IS_X86_OR_X64

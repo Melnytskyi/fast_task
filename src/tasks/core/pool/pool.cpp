@@ -7,7 +7,16 @@
 #include <stdexcept>
 #include <thread>
 
-#include <tasks/_internal.hpp>
+#include <tasks/core/execution/context_impl.hpp>
+#include <tasks/core/notify/pool_wake.hpp>
+#include <tasks/core/pool/pool.hpp>
+#include <tasks/core/pool/pool_dormant.hpp>
+#include <tasks/core/pool/pool_impl.hpp>
+#include <tasks/core/pool/pool_lifecycle.hpp>
+#include <tasks/core/pool/pool_storage.hpp>
+#include <tasks/core/pool/pool_table.hpp>
+#include <tasks/core/pool/router.hpp>
+#include <tasks/core/runtime/runtime.hpp>
 
 namespace fast_task::scheduler {
     static_assert(worker_pool_storage_size == 12288, "worker_pool::storage_size must match worker_pool_storage_size");
@@ -209,8 +218,7 @@ namespace fast_task::scheduler {
                 if (pool->threads.live() != 0) {
                     if (!pool->is_global) {
                         skip_spawn = true;
-                    } else if (!pool->explicitly_configured ||
-                               (pool->config.initial_workers == 0 && pool->threads.min_limit() == 0)) {
+                    } else if (!pool->explicitly_configured || (pool->config.initial_workers == 0 && pool->threads.min_limit() == 0)) {
                         if (auto* loc = get_loc(); loc && loc->owner_pool == pool && !loc->is_task_thread)
                             skip_spawn = true;
                     }

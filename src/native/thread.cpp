@@ -367,7 +367,6 @@ namespace fast_task::native {
 #else
     #include <pthread.h>
     #include <signal.h>
-    #include <tasks/_internal.hpp>
     #include <ucontext.h>
 
 namespace fast_task::native {

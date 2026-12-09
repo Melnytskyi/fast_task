@@ -6,7 +6,9 @@
 
 #include <new>
 
-#include <tasks/_internal.hpp>
+#include <fast_task/shared.hpp>
+#include <tasks/core/execution/executors_local.hpp>
+#include <tasks/core/runtime/runtime.hpp>
 
 namespace fast_task {
     namespace {

@@ -4,10 +4,12 @@
 // (See accompanying file LICENSE or copy at
 // http://www.boost.org/LICENSE_1_0.txt)
 
+#include <cassert>
 #include <fast_task/internal/futex.hpp>
 #include <fast_task/task.hpp>
-#include <tasks/_internal.hpp>
-#include <thread>
+#include <tasks/core/execution/task_access.hpp>
+#include <tasks/core/runtime/debug_objects.hpp>
+#include <tasks/core/runtime/thread_identity.hpp>
 
 namespace fast_task {
     constexpr size_t LIM_COUNT_MASK = ~native_thread_data;

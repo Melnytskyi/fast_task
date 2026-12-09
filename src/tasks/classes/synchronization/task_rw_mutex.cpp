@@ -4,10 +4,11 @@
 // (See accompanying file LICENSE or copy at
 // http://www.boost.org/LICENSE_1_0.txt)
 
+#include <cassert>
 #include <fast_task/internal/futex.hpp>
+#include <fast_task/internal/task_object.hpp>
 #include <fast_task/task.hpp>
-#include <tasks/_internal.hpp>
-#include <thread>
+#include <tasks/core/runtime/debug_objects.hpp>
 
 namespace fast_task {
     bool rw_mutex::read_probe(void* state_address) noexcept {

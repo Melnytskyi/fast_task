@@ -11,8 +11,8 @@
 #include <string.h>
 #include <vector>
 
-#include <tasks/_internal.hpp>
 #include <tasks/util/light_stack.hpp>
+#include <tasks/util/macro.hpp>
 
 namespace fast_task {
     typedef boost::context::stack_context stack_context;

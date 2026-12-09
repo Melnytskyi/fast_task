@@ -6,7 +6,14 @@
 
 #include <atomic>
 #include <fast_task/internal/futex.hpp>
-#include <tasks/_internal.hpp>
+#include <fast_task/internal/task_object.hpp>
+#include <tasks/core/execution/context_switch.hpp>
+#include <tasks/core/execution/executors_local.hpp>
+#include <tasks/core/execution/task_access.hpp>
+#include <tasks/core/pool/router.hpp>
+#include <tasks/core/runtime/futex_global.hpp>
+#include <tasks/core/runtime/runtime.hpp>
+#include <tasks/util/macro.hpp>
 #include <thread>
 
 #ifdef PLATFORM_LINUX

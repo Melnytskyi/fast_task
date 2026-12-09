@@ -5,8 +5,14 @@
 // http://www.boost.org/LICENSE_1_0.txt)
 
 #include <fast_task/internal/futex.hpp>
+#include <fast_task/internal/task_object.hpp>
 #include <fast_task/task.hpp>
-#include <tasks/_internal.hpp>
+#include <tasks/core/execution/executors_local.hpp>
+#include <tasks/core/execution/task_accounting.hpp>
+#include <tasks/core/runtime/debug_objects.hpp>
+#include <tasks/core/runtime/runtime.hpp>
+
+#include <cassert>
 
 namespace fast_task {
     constexpr uint8_t HAS_WAITERS = 0xFF;
