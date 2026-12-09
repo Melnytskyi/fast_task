@@ -463,7 +463,7 @@ namespace fast_task {
 
                 busy_snapshot<max_slots> b1;
                 if (glob.driver.polling.load(std::memory_order_acquire) ||
-                    !glob.timing.wheel.prune_stale_and_empty() ||
+                    !glob.timing.wheel.empty_of_live_timers() ||
                     util::native_workers_singleton::has_active_or_pending_io())
                     return false;
                 if (!sample_busy(b1))
@@ -476,7 +476,7 @@ namespace fast_task {
                     std::atomic_thread_fence(std::memory_order_seq_cst);
 
                     if (glob.driver.polling.load(std::memory_order_acquire) ||
-                        !glob.timing.wheel.prune_stale_and_empty() ||
+                        !glob.timing.wheel.empty_of_live_timers() ||
                         util::native_workers_singleton::has_active_or_pending_io())
                         return false;
                     if (base.ops.queue.pending(base) != 0 || base.ops.executors.any_work(base))
@@ -670,6 +670,12 @@ namespace fast_task {
                 pool_wake_dormant(pool);
         }
 
+        inline void mark_global_queue_nonempty(worker_pool_storage& pool) noexcept {
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (!pool.global_queue_nonempty.load(std::memory_order_relaxed))
+                pool.global_queue_nonempty.store(true, std::memory_order_relaxed);
+        }
+
         template <class StorageT, scheduler::idle_policy I, bool IsGlobal, worker_scale S, counter_mode C, driver_mode D>
         bool ws_enqueue(worker_pool_storage& base, executors_local* loc, task_object* raw) noexcept {
             auto& pool = storage_as<StorageT>(base);
@@ -688,17 +694,18 @@ namespace fast_task {
                     (loc->is_task_thread || loc->registry_slot != UINT32_MAX) &&
                     loc->local_tasks.emplace(raw)) {
                     mark_local_nonempty(loc, base);
-                    if (pool_accepts_wake(pool))
+                    if ((loc->local_tasks.size() > 1 || loc->curr_task != nullptr || !loc->is_busy) &&
+                        pool_accepts_wake(pool))
                         pool_wake_work_for<I, S, D>(pool);
                     return true;
                 }
             } else {
                 if (!self_publish && loc && loc->owner_pool == &base &&
-                    loc->is_task_thread &&
+                    (loc->is_task_thread || (loc->is_busy && loc->is_spawned)) &&
                     loc->counter_slot != nullptr &&
                     loc->local_tasks.emplace(raw)) {
                     mark_local_nonempty(loc, base);
-                    if (loc->local_tasks.size() > 1 && pool_accepts_wake(pool))
+                    if ((loc->local_tasks.size() > 1 || loc->curr_task != nullptr) && pool_accepts_wake(pool))
                         pool_wake_work_for<I, S, D>(pool);
                     return true;
                 }
@@ -712,6 +719,7 @@ namespace fast_task {
             } else {
                 pool.queue_data.tasks.enqueue(raw);
             }
+            mark_global_queue_nonempty(pool);
             if (pool_accepts_wake(pool))
                 pool_wake_work_for<I, S, D>(pool);
             return false;
@@ -719,13 +727,19 @@ namespace fast_task {
 
         template <class StorageT>
         bool ws_requeue(worker_pool_storage& base, task_object* raw) noexcept {
-            storage_as<StorageT>(base).queue_data.tasks.enqueue(raw);
+            auto& pool = storage_as<StorageT>(base);
+            pool.queue_data.tasks.enqueue(raw);
+            if (raw)
+                mark_global_queue_nonempty(pool);
             return true;
         }
 
         template <class StorageT>
         bool ws_enqueue_cold(worker_pool_storage& base, task_object* raw) noexcept {
-            storage_as<StorageT>(base).queue_data.cold_tasks.enqueue(raw);
+            auto& pool = storage_as<StorageT>(base);
+            pool.queue_data.cold_tasks.enqueue(raw);
+            if (raw)
+                mark_global_queue_nonempty(pool);
             return true;
         }
 
@@ -736,6 +750,16 @@ namespace fast_task {
             if constexpr (IsGlobal && C == counter_mode::enabled) {
                 if (count == 0 && can_be_scheduled_task_to_hot())
                     count = pool.queue_data.cold_tasks.try_dequeue_bulk(out, max);
+            }
+            if (count == 0 && pool.global_queue_nonempty.load(std::memory_order_relaxed)) {
+                pool.global_queue_nonempty.store(false, std::memory_order_seq_cst);
+                bool still_nonempty = pool.queue_data.tasks.size_approx() != 0;
+                if constexpr (IsGlobal && C == counter_mode::enabled) {
+                    if (!still_nonempty && can_be_scheduled_task_to_hot())
+                        still_nonempty = pool.queue_data.cold_tasks.size_approx() != 0;
+                }
+                if (still_nonempty)
+                    mark_global_queue_nonempty(pool);
             }
             (void)loc;
             return count;
@@ -790,6 +814,7 @@ namespace fast_task {
             } else {
                 pool.queue_data.tasks[priority_index(raw)].enqueue(raw);
             }
+            mark_global_queue_nonempty(pool);
             if (pool_accepts_wake(pool))
                 pool_wake_work_for<I, S, D>(pool);
             return false;
@@ -798,16 +823,21 @@ namespace fast_task {
         template <class StorageT>
         bool pf_requeue(worker_pool_storage& base, task_object* raw) noexcept {
             auto& pool = storage_as<StorageT>(base);
-            if (!raw)
+            if (!raw) {
                 pool.queue_data.tasks[priority_level_count - 1].enqueue(nullptr);
-            else
+            } else {
                 pool.queue_data.tasks[priority_index(raw)].enqueue(raw);
+                mark_global_queue_nonempty(pool);
+            }
             return true;
         }
 
         template <class StorageT>
         bool pf_enqueue_cold(worker_pool_storage& base, task_object* raw) noexcept {
-            storage_as<StorageT>(base).queue_data.cold_tasks.enqueue(raw);
+            auto& pool = storage_as<StorageT>(base);
+            pool.queue_data.cold_tasks.enqueue(raw);
+            if (raw)
+                mark_global_queue_nonempty(pool);
             return true;
         }
 
@@ -832,6 +862,22 @@ namespace fast_task {
                         return 1;
                     }
                 }
+            }
+            if (pool.global_queue_nonempty.load(std::memory_order_relaxed)) {
+                pool.global_queue_nonempty.store(false, std::memory_order_seq_cst);
+                bool still_nonempty = false;
+                for (size_t level = 0; level < priority_level_count; ++level) {
+                    if (pool.queue_data.tasks[level].size_approx() != 0) {
+                        still_nonempty = true;
+                        break;
+                    }
+                }
+                if constexpr (IsGlobal && C == counter_mode::enabled) {
+                    if (!still_nonempty && can_be_scheduled_task_to_hot())
+                        still_nonempty = pool.queue_data.cold_tasks.size_approx() != 0;
+                }
+                if (still_nonempty)
+                    mark_global_queue_nonempty(pool);
             }
             return 0;
         }
@@ -1011,6 +1057,7 @@ namespace fast_task {
                 if (raw)
                     out.push_back(raw);
             }
+            pool.global_queue_nonempty.store(false, std::memory_order_relaxed);
         }
 
         template <class StorageT>
@@ -1027,6 +1074,7 @@ namespace fast_task {
                 if (raw)
                     out.push_back(raw);
             }
+            pool.global_queue_nonempty.store(false, std::memory_order_relaxed);
         }
 
         template <class StorageT>
@@ -1203,6 +1251,11 @@ namespace fast_task {
             size_t done = 0;
             while (done < count) {
                 glob.stw.safepoint(loc->stw);
+                if (pool.config.abort_tasks_on_shutdown && pool.runtime.stop_requested.load(std::memory_order_acquire)) {
+                    if (retire_requested)
+                        *retire_requested = true;
+                    break;
+                }
                 if (!fetch_one_for<StorageT, Q, I, IsGlobal, S, C, D>(pool, loc))
                     break;
                 if (!loc->curr_task) {
@@ -1307,9 +1360,11 @@ namespace fast_task {
                             guard.release();
                             glob.driver.park_until(nullptr, fast_task::clock::now() + std::chrono::milliseconds(10), token, 0);
                             driver_guard.unlock();
+                            std::atomic_thread_fence(std::memory_order_seq_cst);
                             guard.reacquire();
                         } else {
                             driver_guard.unlock();
+                            std::atomic_thread_fence(std::memory_order_seq_cst);
                         }
                         check_stw();
                         continue;
@@ -1420,20 +1475,19 @@ namespace fast_task {
                 );
                 home.dormant_event.clear_pending();
             }
-            if (!exit_thread) {
-                try {
-                    impl.join(home, true, false);
-                } catch (...) {
-                    exit_thread = true;
-                }
-                if (!exit_thread)
-                    guard.reacquire();
+            if (exit_thread) {
+                home.threads.unpark_and_detach_live();
+                return true;
             }
-            if (exit_thread)
-                home.threads.detach_live();
-
             home.threads.unpark();
-            return exit_thread;
+            try {
+                impl.join(home, true, false);
+            } catch (...) {
+                home.threads.detach_live();
+                return true;
+            }
+            guard.reacquire();
+            return false;
         }
 
         template <scheduler::queue_policy Q,
@@ -1453,6 +1507,13 @@ namespace fast_task {
             size_t total = 0;
             bool woke_for_driver = false;
             while (!glob.shutdown.executors_down.load(std::memory_order_acquire)) {
+                if (pool.runtime.stop_requested.load(std::memory_order_acquire)) {
+                    if constexpr (D == driver_mode::enabled) {
+                        if (loc.driver_polling_enabled && glob.driver.driver_needed())
+                            glob.driver.handoff();
+                    }
+                    break;
+                }
                 if (pool.runtime.paused.load(std::memory_order_acquire)) {
                     woke_for_driver = false;
                     pause_service_for<D>(pool, &loc, guard);
@@ -1522,6 +1583,7 @@ namespace fast_task {
                             if (timer_due || util::native_workers_singleton::has_ready_work())
                                 glob.driver.poll(&loc);
                             driver_guard.unlock();
+                            std::atomic_thread_fence(std::memory_order_seq_cst);
                             if (!pool.runtime.paused.load(std::memory_order_acquire) && glob.driver.driver_needed())
                                 glob.driver.handoff();
                             continue;
@@ -1532,6 +1594,7 @@ namespace fast_task {
 
                         if (has_runnable() || pool.work_event.current_epoch() != work_epoch) {
                             driver_guard.unlock();
+                            std::atomic_thread_fence(std::memory_order_seq_cst);
                             if (!pool.runtime.paused.load(std::memory_order_acquire) && glob.driver.driver_needed())
                                 glob.driver.handoff();
                             continue;
@@ -1539,12 +1602,14 @@ namespace fast_task {
 
                         if (drain) {
                             driver_guard.unlock();
+                            std::atomic_thread_fence(std::memory_order_seq_cst);
                             continue;
                         }
 
                         guard.release();
                         glob.driver.park_until(&loc, fast_task::time_point::max(), token, work_epoch);
                         driver_guard.unlock();
+                        std::atomic_thread_fence(std::memory_order_seq_cst);
                         guard.reacquire();
                         if (!pool.runtime.paused.load(std::memory_order_acquire) && glob.driver.driver_needed())
                             glob.driver.handoff();

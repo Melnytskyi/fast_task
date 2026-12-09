@@ -479,9 +479,9 @@ namespace fast_task {
                     iter_invalid = true;
                 }
 
-                const auto target_status = (iter_yield || iter_invalid)
-                                               ? task_object::status_e::running
-                                               : task_object::status_e::suspended;
+                const auto target_status = iter_yield
+                                               ? task_object::status_e::scheduled
+                                               : (iter_invalid ? task_object::status_e::running : task_object::status_e::suspended);
                 next = task_object::with_status(next, target_status);
                 if (finished.control.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
                     end_of_life = false;

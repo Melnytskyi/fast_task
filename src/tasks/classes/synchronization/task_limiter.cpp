@@ -136,11 +136,7 @@ namespace fast_task {
     void limiter::lock() {
         interrupt_unsafe_region region;
         const size_t self_id = this_task::get_id();
-        {
-            fast_task::lock_guard guard(values.lock_check_lock);
-            if (values.lock_check.find(self_id) != holder_set::npos)
-                throw std::logic_error("Dead lock. task try lock already locked task limiter");
-        }
+        bool deadlock_checked = false;
         size_t expected = values.state.load(std::memory_order_relaxed);
         while (true) {
             while ((expected & LIM_COUNT_MASK) > 0) {
@@ -148,6 +144,12 @@ namespace fast_task {
                     check_deadlock(self_id);
                     return;
                 }
+            }
+            if (!deadlock_checked) {
+                deadlock_checked = true;
+                fast_task::lock_guard guard(values.lock_check_lock);
+                if (values.lock_check.find(self_id) != holder_set::npos)
+                    throw std::logic_error("Dead lock. task try lock already locked task limiter");
             }
             futex::wait_on_address(&values.state, [](void* addr) {
                 auto& state = *reinterpret_cast<std::atomic_size_t*>(addr);
@@ -166,15 +168,31 @@ namespace fast_task {
     bool limiter::try_lock() {
         interrupt_unsafe_region region;
         const size_t self_id = this_task::get_id();
-        {
-            fast_task::lock_guard guard(values.lock_check_lock);
-            if (values.lock_check.find(self_id) != holder_set::npos)
-                return false;
-        }
         size_t expected = values.state.load(std::memory_order_relaxed);
         while ((expected & LIM_COUNT_MASK) > 0) {
             if (values.state.compare_exchange_weak(expected, expected - 1, std::memory_order_acquire, std::memory_order_relaxed)) {
-                check_deadlock(self_id);
+                bool is_reentrant = false;
+                std::exception_ptr push_ex;
+                {
+                    fast_task::lock_guard guard(values.lock_check_lock);
+                    if (values.lock_check.find(self_id) != holder_set::npos) {
+                        is_reentrant = true;
+                    } else {
+                        try {
+                            values.lock_check.push(self_id);
+                        } catch (...) {
+                            push_ex = std::current_exception();
+                        }
+                    }
+                }
+                if (is_reentrant) {
+                    unchecked_unlock();
+                    return false;
+                }
+                if (push_ex) {
+                    unchecked_unlock();
+                    std::rethrow_exception(push_ex);
+                }
                 return true;
             }
         }
@@ -184,18 +202,41 @@ namespace fast_task {
     bool limiter::try_lock_until(fast_task::time_point time_point) {
         interrupt_unsafe_region region;
         const size_t self_id = this_task::get_id();
-        {
-            fast_task::lock_guard guard(values.lock_check_lock);
-            if (values.lock_check.find(self_id) != holder_set::npos)
-                return false;
-        }
+        bool deadlock_checked = false;
         size_t expected = values.state.load(std::memory_order_relaxed);
         while (true) {
             while ((expected & LIM_COUNT_MASK) > 0) {
                 if (values.state.compare_exchange_weak(expected, expected - 1, std::memory_order_acquire, std::memory_order_relaxed)) {
-                    check_deadlock(self_id);
+                    bool is_reentrant = false;
+                    std::exception_ptr push_ex;
+                    {
+                        fast_task::lock_guard guard(values.lock_check_lock);
+                        if (values.lock_check.find(self_id) != holder_set::npos) {
+                            is_reentrant = true;
+                        } else {
+                            try {
+                                values.lock_check.push(self_id);
+                            } catch (...) {
+                                push_ex = std::current_exception();
+                            }
+                        }
+                    }
+                    if (is_reentrant) {
+                        unchecked_unlock();
+                        return false;
+                    }
+                    if (push_ex) {
+                        unchecked_unlock();
+                        std::rethrow_exception(push_ex);
+                    }
                     return true;
                 }
+            }
+            if (!deadlock_checked) {
+                deadlock_checked = true;
+                fast_task::lock_guard guard(values.lock_check_lock);
+                if (values.lock_check.find(self_id) != holder_set::npos)
+                    return false;
             }
             if (!futex::wait_on_address_until(&values.state, [](void* addr) {
                     auto& state = *reinterpret_cast<std::atomic_size_t*>(addr);

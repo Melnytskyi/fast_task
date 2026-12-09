@@ -231,11 +231,9 @@ namespace fast_task::scheduler {
         auto* pool = &storage_of(*this);
         if (pool->config.fixed_workers)
             throw std::logic_error("worker_pool: worker count is fixed");
-        {
-            fast_task::lock_guard guard(pool->no_race);
-            if (pool->closing)
-                throw std::logic_error("worker_pool: cannot add workers to a stopping pool");
-        }
+        fast_task::shared_lock guard(pool->no_race);
+        if (pool->closing.load(std::memory_order_acquire))
+            throw std::logic_error("worker_pool: cannot add workers to a stopping pool");
         spawn_pool_worker(*pool, count);
     }
 
@@ -243,6 +241,7 @@ namespace fast_task::scheduler {
         auto* pool = &storage_of(*this);
         if (pool->config.fixed_workers)
             throw std::logic_error("worker_pool: worker count is fixed");
+        fast_task::shared_lock guard(pool->no_race);
         shrink_pool_workers(*pool, count);
     }
 
@@ -250,17 +249,25 @@ namespace fast_task::scheduler {
         auto* pool = &storage_of(*this);
         if (pool->config.fixed_workers)
             throw std::logic_error("worker_pool: worker count is fixed");
-        const uint16_t min = pool->threads.min_limit();
-        const uint16_t max = pool->threads.max_limit();
-        if (target < min)
-            target = min;
-        if (target > max)
-            target = max;
-        const uint16_t current = pool->threads.target();
-        if (target > current)
-            add_workers(static_cast<uint16_t>(target - current));
-        else if (target < current)
-            remove_workers(static_cast<uint16_t>(current - target));
+        uint16_t sleepers = 0;
+        uint16_t spawn_count = 0;
+        threads_manager::request_target_result res{};
+        {
+            fast_task::shared_lock guard(pool->no_race);
+            const bool is_closing = pool->closing.load(std::memory_order_acquire);
+            res = pool->threads.request_target(target, is_closing, sleepers, spawn_count);
+            if (res == threads_manager::request_target_result::grow) {
+                if (sleepers != 0)
+                    pool->dormant_event.notify_all();
+                if (spawn_count != 0)
+                    launch_pool_workers(*pool, spawn_count);
+                return;
+            }
+        }
+        if (res == threads_manager::request_target_result::closing_rejected)
+            throw std::logic_error("worker_pool: cannot add workers to a stopping pool");
+        if (res == threads_manager::request_target_result::shrink)
+            wake_control(*pool);
     }
 
     void worker_pool::pause() {

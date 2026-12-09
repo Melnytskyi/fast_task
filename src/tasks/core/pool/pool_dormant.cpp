@@ -57,7 +57,7 @@ namespace fast_task {
         const uint16_t active = borrower.threads.active();
         if (active == 0)
             return false;
-        if (static_cast<uint32_t>(active) >= borrower.threads.max_limit())
+        if (static_cast<uint32_t>(active) + borrower.threads.dormant() + borrower.threads.pending() >= borrower.threads.max_limit())
             return false;
         const uint32_t busy = pool_counters_enabled(borrower)
                                   ? borrower.ops.counters.in_run(borrower)

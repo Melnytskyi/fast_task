@@ -925,3 +925,41 @@ TEST(DriverContext, T5_4_RetireGlobalWorkerWithDormantWorkerAndActiveTimer) {
     EXPECT_TRUE(eventually([&] { return timer_fired.load(std::memory_order_acquire); }, 1000ms));
     fast_task::scheduler::shut_down();
 }
+
+TEST(DriverContext, T5_1_ConcurrentRequestWorkersRespectsMaxWorkers) {
+    fast_task::scheduler::shut_down();
+    fast_task::scheduler::worker_pool_options opts;
+    opts.min_workers = 1;
+    opts.max_workers = 6;
+    opts.initial_workers = 1;
+    opts.allow_dormant_sharing = true;
+    auto pool = fast_task::scheduler::worker_pool::create(opts);
+
+    std::atomic<bool> start{false};
+    std::vector<std::thread> callers;
+    callers.reserve(4);
+    for (int i = 0; i < 4; ++i) {
+        callers.emplace_back([&] {
+            while (!start.load(std::memory_order_acquire))
+                std::this_thread::yield();
+            for (int r = 0; r < 50; ++r) {
+                pool.request_workers(4);
+                const auto mid = pool.stats();
+                EXPECT_LE(mid.live_threads, 6u);
+                EXPECT_LE(mid.active_workers, 6u);
+                EXPECT_LE(static_cast<uint32_t>(mid.active_workers) + mid.dormant_workers, 6u);
+                std::this_thread::sleep_for(200us);
+                pool.request_workers(1);
+            }
+        });
+    }
+    start.store(true, std::memory_order_release);
+    for (auto& c : callers)
+        c.join();
+
+    const auto st = pool.stats();
+    EXPECT_LE(st.live_threads, 6u);
+    EXPECT_LE(st.active_workers, 6u);
+    EXPECT_LE(static_cast<uint32_t>(st.active_workers) + st.dormant_workers, 6u);
+    fast_task::scheduler::shut_down();
+}

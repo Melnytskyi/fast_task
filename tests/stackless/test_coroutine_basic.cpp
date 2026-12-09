@@ -114,3 +114,38 @@ TEST_F(CoroutineBasicTest, UnstartedDestructionDoesNotLeak) {
     }
     EXPECT_TRUE(weak.expired());
 }
+
+TEST_F(CoroutineBasicTest, AwaitTaskClearsCountersImmediately) {
+    fast_task::scheduler::worker_pool_options opts;
+    opts.min_workers = 4;
+    opts.max_workers = 4;
+    opts.initial_workers = 4;
+    opts.fixed_workers = true;
+    opts.enable_counters = true;
+    auto pool = fast_task::scheduler::worker_pool::create(opts);
+
+    for (int iter = 0; iter < 1500; ++iter) {
+        auto make_c = []() -> fast_task::task_coro<int> {
+            co_await fast_task::this_task::async_yield();
+            co_return 1;
+        };
+        auto c = make_c();
+        pool.post(c.get_task());
+        c.get_task().await_task();
+        const auto st = pool.stats();
+        ASSERT_EQ(st.executing_tasks, 0u) << "iter=" << iter;
+        ASSERT_EQ(st.in_run_tasks, 0u) << "iter=" << iter;
+    }
+
+    for (int iter = 0; iter < 500; ++iter) {
+        auto make_immediate = []() -> fast_task::task_coro<int> {
+            co_return 7;
+        };
+        auto c = make_immediate();
+        pool.post(c.get_task());
+        c.get_task().await_task();
+        const auto st = pool.stats();
+        ASSERT_EQ(st.executing_tasks, 0u) << "immediate iter=" << iter;
+        ASSERT_EQ(st.in_run_tasks, 0u) << "immediate iter=" << iter;
+    }
+}

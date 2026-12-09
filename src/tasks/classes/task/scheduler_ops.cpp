@@ -325,6 +325,7 @@ namespace fast_task::scheduler {
                             std::unique_lock<fast_task::native::spin_lock> driver_guard(glob.driver.driver_lock, std::adopt_lock);
                             glob.driver.poll(nullptr);
                         }
+                        std::atomic_thread_fence(std::memory_order_seq_cst);
                         if (glob.driver.driver_needed())
                             glob.driver.handoff();
                     }

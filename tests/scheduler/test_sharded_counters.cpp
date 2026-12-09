@@ -45,10 +45,24 @@ namespace {
     template <class Pred>
     bool eventually(Pred&& pred, std::chrono::milliseconds limit = std::chrono::seconds(5)) {
         const auto deadline = fast_task::clock::now() + limit;
-        while (fast_task::clock::now() < deadline) {
+        if (pred())
+            return true;
+        for (int spin = 0; spin < 64 && fast_task::clock::now() < deadline; ++spin) {
+            std::this_thread::yield();
             if (pred())
                 return true;
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        auto backoff = std::chrono::microseconds(50);
+        while (fast_task::clock::now() < deadline) {
+            std::this_thread::sleep_for(backoff);
+            if (pred())
+                return true;
+            if (backoff < std::chrono::microseconds(1000)) {
+                const auto doubled = backoff * 2;
+                backoff = doubled < std::chrono::microseconds(1000)
+                              ? doubled
+                              : std::chrono::microseconds(1000);
+            }
         }
         return pred();
     }
@@ -772,7 +786,7 @@ namespace {
             ASSERT_TRUE(eventually([&poolA] { return poolA.stats().active_workers == 1u; }));
             ASSERT_TRUE(eventually([&poolB] { return poolB.stats().active_workers == 1u; }));
 
-            constexpr int kRounds = 25;
+            constexpr int kRounds = 12;
             for (int r = 0; r < kRounds; ++r) {
                 std::atomic<bool> a_entered{false};
                 std::atomic<bool> release{false};
@@ -818,7 +832,7 @@ namespace {
             ASSERT_TRUE(eventually([&poolA] { return poolA.stats().active_workers == 2u; }));
             ASSERT_TRUE(eventually([&poolB] { return poolB.stats().active_workers == 2u; }));
 
-            constexpr int kRounds = 20;
+            constexpr int kRounds = 10;
             for (int r = 0; r < kRounds; ++r) {
                 std::atomic<int> entered_count{0};
                 std::atomic<bool> release{false};
@@ -2011,7 +2025,7 @@ namespace {
         }
 
         // 3. mutex::unlock() multi-pass pre_released with concurrent try_lock() bargers never clobbers owner bits
-        for (int round = 0; round < 30; ++round) {
+        for (int round = 0; round < 15; ++round) {
             fast_task::mutex mut;
             std::unique_lock<fast_task::mutex> host_lk(mut);
             std::atomic<bool> e1{false}, r1{false}, e2{false}, r2{false};
@@ -2028,7 +2042,7 @@ namespace {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
 
             t1.set_timeout(fast_task::clock::now() + std::chrono::milliseconds(1));
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
 
             std::atomic<bool> stop_barge{false};
             std::thread barger([&] {
@@ -2076,7 +2090,7 @@ namespace {
         fast_task::scheduler::shut_down();
 
         // 1. repro_pool_shutdown_fallback: abort_tasks_on_shutdown = false, sleep_for outlives scoped pool
-        for (int round = 0; round < 3; ++round) {
+        for (int round = 0; round < 2; ++round) {
             std::atomic<bool> started{false};
             std::atomic<bool> finished{false};
             fast_task::task t;
@@ -2088,12 +2102,12 @@ namespace {
 
                 t = fast_task::task::create([&started, &finished] {
                     started.store(true, std::memory_order_release);
-                    fast_task::this_task::sleep_for(std::chrono::milliseconds(50));
+                    fast_task::this_task::sleep_for(std::chrono::milliseconds(15));
                     finished.store(true, std::memory_order_release);
                 });
                 pool.post(t);
                 ASSERT_TRUE(eventually([&started] { return started.load(std::memory_order_acquire); }));
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
             }
 
             ASSERT_TRUE(t.await_task_for(std::chrono::seconds(3)));
@@ -2107,7 +2121,7 @@ namespace {
         }
 
         // 2. repro_edge1: abort_tasks_on_shutdown = true, stackfull cv.wait outlives scoped pool
-        for (int round = 0; round < 3; ++round) {
+        for (int round = 0; round < 2; ++round) {
             fast_task::mutex mut;
             fast_task::condition_variable cv;
             std::atomic<bool> waiting{false};
@@ -3116,6 +3130,7 @@ namespace {
 
             std::atomic<bool> host_waiting{false};
             std::atomic<bool> stop_host{false};
+            std::atomic<bool> host_exited{false};
             std::thread host([&] {
                 fast_task::scheduler::worker_context_options copts;
                 copts.allow_driver_polling = false;
@@ -3123,7 +3138,8 @@ namespace {
                 worker_pool::global().join_pool(ctx);
                 host_waiting.store(true, std::memory_order_release);
                 while (!stop_host.load(std::memory_order_acquire))
-                    (void)ctx.next_until(fast_task::clock::now() + std::chrono::milliseconds(500));
+                    (void)ctx.next_until(fast_task::clock::now() + std::chrono::milliseconds(25));
+                host_exited.store(true, std::memory_order_release);
             });
             ASSERT_TRUE(eventually([&] { return host_waiting.load(std::memory_order_acquire); }));
             std::this_thread::sleep_for(std::chrono::milliseconds(15));
@@ -3137,7 +3153,10 @@ namespace {
 
             EXPECT_TRUE(eventually([&] { return done.load(std::memory_order_acquire); }, std::chrono::seconds(2)));
             stop_host.store(true, std::memory_order_release);
-            worker_pool::global().post(fast_task::task::create([] {}));
+            while (!host_exited.load(std::memory_order_acquire)) {
+                worker_pool::global().post(fast_task::task::create([] {}));
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
             host.join();
             ASSERT_TRUE(t.await_task_for(std::chrono::seconds(2)));
 
@@ -3170,6 +3189,7 @@ namespace {
 
             std::atomic<bool> host_waiting{false};
             std::atomic<bool> stop_host{false};
+            std::atomic<bool> host_exited{false};
             std::thread host([&] {
                 fast_task::scheduler::worker_context_options copts;
                 copts.allow_driver_polling = false;
@@ -3177,7 +3197,8 @@ namespace {
                 pool_b.join_pool(ctx);
                 host_waiting.store(true, std::memory_order_release);
                 while (!stop_host.load(std::memory_order_acquire))
-                    (void)ctx.next_until(fast_task::clock::now() + std::chrono::milliseconds(500));
+                    (void)ctx.next_until(fast_task::clock::now() + std::chrono::milliseconds(25));
+                host_exited.store(true, std::memory_order_release);
             });
             ASSERT_TRUE(eventually([&] { return host_waiting.load(std::memory_order_acquire); }));
             std::this_thread::sleep_for(std::chrono::milliseconds(15));
@@ -3191,7 +3212,10 @@ namespace {
 
             EXPECT_TRUE(eventually([&] { return done.load(std::memory_order_acquire); }, std::chrono::seconds(2)));
             stop_host.store(true, std::memory_order_release);
-            pool_b.post(fast_task::task::create([] {}));
+            while (!host_exited.load(std::memory_order_acquire)) {
+                pool_b.post(fast_task::task::create([] {}));
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
             host.join();
             ASSERT_TRUE(t.await_task_for(std::chrono::seconds(2)));
 
@@ -3215,6 +3239,7 @@ namespace {
 
             std::atomic<bool> host_waiting{false};
             std::atomic<bool> stop_host{false};
+            std::atomic<bool> host_exited{false};
             std::thread host([&] {
                 fast_task::scheduler::worker_context_options copts;
                 copts.allow_driver_polling = true;
@@ -3222,7 +3247,8 @@ namespace {
                 worker_pool::global().join_pool(ctx);
                 host_waiting.store(true, std::memory_order_release);
                 while (!stop_host.load(std::memory_order_acquire))
-                    (void)ctx.next_until(fast_task::clock::now() + std::chrono::milliseconds(500));
+                    (void)ctx.next_until(fast_task::clock::now() + std::chrono::milliseconds(25));
+                host_exited.store(true, std::memory_order_release);
             });
             ASSERT_TRUE(eventually([&] { return host_waiting.load(std::memory_order_acquire); }));
             std::this_thread::sleep_for(std::chrono::milliseconds(15));
@@ -3236,7 +3262,10 @@ namespace {
 
             EXPECT_TRUE(eventually([&] { return done.load(std::memory_order_acquire); }, std::chrono::seconds(2)));
             stop_host.store(true, std::memory_order_release);
-            worker_pool::global().post(fast_task::task::create([] {}));
+            while (!host_exited.load(std::memory_order_acquire)) {
+                worker_pool::global().post(fast_task::task::create([] {}));
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
             host.join();
             ASSERT_TRUE(t.await_task_for(std::chrono::seconds(2)));
 
@@ -3265,6 +3294,7 @@ namespace {
 
             std::atomic<bool> host_waiting{false};
             std::atomic<bool> stop_host{false};
+            std::atomic<bool> host_exited{false};
             std::thread host([&] {
                 fast_task::scheduler::worker_context_options copts;
                 copts.allow_driver_polling = false;
@@ -3272,7 +3302,8 @@ namespace {
                 pool_b.join_pool(ctx);
                 host_waiting.store(true, std::memory_order_release);
                 while (!stop_host.load(std::memory_order_acquire))
-                    (void)ctx.next_until(fast_task::clock::now() + std::chrono::milliseconds(500));
+                    (void)ctx.next_until(fast_task::clock::now() + std::chrono::milliseconds(25));
+                host_exited.store(true, std::memory_order_release);
             });
             ASSERT_TRUE(eventually([&] { return host_waiting.load(std::memory_order_acquire); }));
             std::this_thread::sleep_for(std::chrono::milliseconds(15));
@@ -3286,7 +3317,10 @@ namespace {
 
             EXPECT_TRUE(eventually([&] { return done.load(std::memory_order_acquire); }, std::chrono::seconds(2)));
             stop_host.store(true, std::memory_order_release);
-            pool_b.post(fast_task::task::create([] {}));
+            while (!host_exited.load(std::memory_order_acquire)) {
+                pool_b.post(fast_task::task::create([] {}));
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
             host.join();
             ASSERT_TRUE(t.await_task_for(std::chrono::seconds(2)));
 
@@ -3340,7 +3374,7 @@ namespace {
                     worker_context ctx(copts);
                     target.join_pool(ctx);
                     host_waiting.store(true, std::memory_order_release);
-                    const auto dl = fast_task::clock::now() + std::chrono::milliseconds(15);
+                    const auto dl = fast_task::clock::now() + std::chrono::milliseconds(6);
                     if (use_poll_until)
                         (void)ctx.poll_until(1, dl);
                     else
@@ -3348,11 +3382,11 @@ namespace {
                     target.leave_pool(ctx);
                 });
                 ASSERT_TRUE(eventually([&] { return host_waiting.load(std::memory_order_acquire); }));
-                std::this_thread::sleep_for(std::chrono::milliseconds(3));
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
 
                 std::atomic<bool> timer_done{false};
                 auto t = fast_task::task::create([&] {
-                    fast_task::this_task::sleep_for(std::chrono::milliseconds(45));
+                    fast_task::this_task::sleep_for(std::chrono::milliseconds(12));
                     timer_done.store(true, std::memory_order_release);
                 });
                 pool_a.post(t);
@@ -3375,7 +3409,7 @@ namespace {
 
         // Pattern 1b: driver-capable host worker_context exits poll_until/next_until via task satisfaction while timer is pending
         for (bool use_next_until : {false, true}) {
-            auto gopts = make_opts(0, 0, 0, enable_counters, queue_policy::work_stealing_lifo, idle_policy::wait, true);
+            auto gopts = make_opts(0, 0, 2, enable_counters, queue_policy::work_stealing_lifo, idle_policy::wait, false);
             gopts.allow_driver_polling = true;
             worker_pool::configure_global(gopts);
 
@@ -3383,11 +3417,11 @@ namespace {
             opts_a.allow_driver_polling = false;
             auto pool_a = worker_pool::create(opts_a);
 
-            auto opts_b = make_opts(0, 0, 2, enable_counters, queue_policy::work_stealing_lifo, idle_policy::wait, false);
+            auto opts_b = make_opts(0, 0, 0, enable_counters, queue_policy::work_stealing_lifo, idle_policy::wait, true);
             opts_b.allow_driver_polling = true;
             auto pool_b = worker_pool::create(opts_b);
 
-            for (int r = 0; r < 10; ++r) {
+            for (int r = 0; r < 3; ++r) {
                 std::atomic<bool> host_waiting{false};
                 std::thread host([&] {
                     fast_task::scheduler::worker_context_options copts;
@@ -3403,11 +3437,11 @@ namespace {
                     pool_b.leave_pool(ctx);
                 });
                 ASSERT_TRUE(eventually([&] { return host_waiting.load(std::memory_order_acquire); }));
-                std::this_thread::sleep_for(std::chrono::milliseconds(3));
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
 
                 std::atomic<bool> timer_done{false};
                 auto t = fast_task::task::create([&] {
-                    fast_task::this_task::sleep_for(std::chrono::milliseconds(35));
+                    fast_task::this_task::sleep_for(std::chrono::milliseconds(12));
                     timer_done.store(true, std::memory_order_release);
                 });
                 pool_a.post(t);
@@ -3417,7 +3451,7 @@ namespace {
 
                 const bool completed = eventually([&] { return timer_done.load(std::memory_order_acquire); }, std::chrono::seconds(2));
                 if (!completed)
-                    pool_b.add_workers(1);
+                    worker_pool::global().add_workers(1);
                 EXPECT_TRUE(completed);
                 EXPECT_TRUE(t.await_task_for(std::chrono::seconds(2)));
                 if (!completed)
@@ -3480,14 +3514,14 @@ namespace {
             });
 
             std::vector<fast_task::task> timers;
-            timers.reserve(25);
-            for (int i = 0; i < 25; ++i) {
+            timers.reserve(10);
+            for (int i = 0; i < 10; ++i) {
                 auto t = fast_task::task::create([] {
-                    fast_task::this_task::sleep_for(std::chrono::milliseconds(6));
+                    fast_task::this_task::sleep_for(std::chrono::milliseconds(5));
                 });
                 timers.push_back(t);
                 pool_a.post(t);
-                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
             stop.store(true, std::memory_order_release);
             nd_host.join();

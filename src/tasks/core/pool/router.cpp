@@ -10,20 +10,19 @@
 
 namespace fast_task {
     bool can_be_scheduled_task_to_hot() {
-        if (!pool_counters_enabled(global_storage()))
+        if (!task::max_running_tasks)
             return true;
-        if (task::max_running_tasks) {
-            size_t running = 0;
-            for (uint16_t i = 0; i < pool_table_size; ++i) {
-                if (auto pool = acquire_pool_ref(static_cast<uint8_t>(i))) {
-                    if (pool_counters_enabled(*pool))
-                        running += pool_in_run_tasks(*pool);
-                }
+        auto* global = glob.pools.slots[global_pool_index].load(std::memory_order_acquire);
+        if (!global || !pool_counters_enabled(*global))
+            return true;
+        size_t running = 0;
+        for (uint16_t i = 0; i < pool_table_size; ++i) {
+            if (auto pool = acquire_pool_ref(static_cast<uint8_t>(i))) {
+                if (pool_counters_enabled(*pool))
+                    running += pool_in_run_tasks(*pool);
             }
-            if (task::max_running_tasks <= running)
-                return false;
         }
-        return true;
+        return task::max_running_tasks > running;
     }
 
     namespace {
@@ -180,21 +179,6 @@ namespace fast_task {
 
         task_object& td = get_data(task);
         (void)stat;
-        if (!pre_scheduled) {
-            uint64_t cur = td.control.load(std::memory_order_acquire);
-            for (;;) {
-                const auto st = task_object::extract_status(cur);
-                if (st == task_object::status_e::ended)
-                    return;
-                if (st == task_object::status_e::suspending) {
-                    const uint64_t next = cur | static_cast<uint64_t>(task_object::state_f::resume_requested);
-                    if (next == cur || td.control.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire))
-                        return;
-                    continue;
-                }
-                break;
-            }
-        }
 
         bool created = pre_scheduled;
         if (!pre_scheduled) {
@@ -299,7 +283,7 @@ namespace fast_task {
 
         executors_local* enqueue_loc = loc;
         if (is_yield && loc && loc->owner_pool == pool.get()) {
-            if (!loc->local_tasks.empty() || !pool->queue_empty())
+            if (!loc->local_tasks.empty() || pool->global_queue_nonempty.load(std::memory_order_relaxed))
                 enqueue_loc = nullptr;
         }
         pool->ops.queue.enqueue(*pool, enqueue_loc, raw_task);
@@ -404,7 +388,7 @@ namespace fast_task {
 
         executors_local* enqueue_loc = loc;
         if (is_yield && loc && loc->owner_pool == &pool) {
-            if (!loc->local_tasks.empty() || !pool.queue_empty())
+            if (!loc->local_tasks.empty() || pool.global_queue_nonempty.load(std::memory_order_relaxed))
                 enqueue_loc = nullptr;
         }
         pool.ops.queue.enqueue(pool, enqueue_loc, raw_task);
@@ -415,6 +399,27 @@ namespace fast_task {
     }
 
     void yield_task(task&& task) {
+        if (task) {
+            task_object& td = get_data(task);
+            auto* loc = get_loc();
+            const uint64_t cur = td.control.load(std::memory_order_acquire);
+            if (task_object::extract_status(cur) == task_object::status_e::scheduled &&
+                (cur & task_object::ctrl_pool_migrating_bit) == 0 &&
+                loc && loc->owner_pool &&
+                task_object::extract_pool_slot(cur) == loc->owner_pool->slot_token() &&
+                (loc->owner_pool->is_global || !loc->owner_pool->closing.load(std::memory_order_acquire)) &&
+                (!pool_counters_enabled(*loc->owner_pool) ||
+                 (cur & static_cast<uint64_t>(task_object::state_f::exec_accounted)) != 0)) {
+                worker_pool_storage* pool = loc->owner_pool;
+                executors_local* enqueue_loc = loc;
+                if (!loc->local_tasks.empty() || pool->global_queue_nonempty.load(std::memory_order_relaxed))
+                    enqueue_loc = nullptr;
+                pool->ops.queue.enqueue(*pool, enqueue_loc, task.release());
+                if (!pool->is_global)
+                    pool->ops.post_hook(*pool);
+                return;
+            }
+        }
         route_task(std::move(task), nullptr, false, true);
     }
 }

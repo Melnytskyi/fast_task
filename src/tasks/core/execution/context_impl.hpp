@@ -28,7 +28,7 @@ namespace fast_task::scheduler {
             return local.owner_pool;
         }
 
-        void join(worker_pool_storage& target, bool is_spawned, bool count_live);
+        void join(worker_pool_storage& target, bool is_spawned, bool count_live, bool consume_pending_spawn = false);
         void leave(bool count_live, bool count_active) noexcept;
         bool shutting_down() const noexcept;
         size_t poll(size_t count);

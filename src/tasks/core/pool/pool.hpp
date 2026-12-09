@@ -96,6 +96,7 @@ namespace fast_task {
         uint32_t pool_gen = 0;
         std::atomic<bool> closing{false};
         std::atomic<bool> slot_released{false};
+        std::atomic<bool> global_queue_nonempty{false};
         alignas(64) std::atomic<uint32_t> host_waiters{0};
         std::atomic<uint32_t> driver_host_waiters{0};
         std::atomic<uint32_t> non_driver_host_waiters{0};

@@ -51,6 +51,7 @@ namespace fast_task::scheduler {
                 std::unique_lock<fast_task::native::spin_lock> driver_guard(glob.driver.driver_lock, std::adopt_lock);
                 glob.driver.poll(loc);
             }
+            std::atomic_thread_fence(std::memory_order_seq_cst);
             out_handoff_seq = glob.driver.handoff_with_epoch();
             return true;
         }
@@ -89,7 +90,7 @@ namespace fast_task::scheduler {
         };
     }
 
-    void worker_context_impl::join(worker_pool_storage& target, bool is_spawned, bool count_live) {
+    void worker_context_impl::join(worker_pool_storage& target, bool is_spawned, bool count_live, bool consume_pending_spawn) {
         if (joined)
             throw std::logic_error("worker_context is already joined to a pool");
         if (get_loc() != nullptr)
@@ -124,7 +125,10 @@ namespace fast_task::scheduler {
         if (name)
             name_joined_worker(saved_thread_name, target);
 
-        target.threads.attach(is_spawned, count_live);
+        if (consume_pending_spawn)
+            target.threads.attach_spawned();
+        else
+            target.threads.attach(is_spawned, count_live);
         glob.stw.register_slot(local.stw);
         set_loc(&local);
         set_interruptTask();
@@ -275,6 +279,7 @@ namespace fast_task::scheduler {
                     std::unique_lock<fast_task::native::spin_lock> driver_guard(glob.driver.driver_lock, std::adopt_lock);
                     glob.driver.poll(&local);
                 }
+                std::atomic_thread_fence(std::memory_order_seq_cst);
                 if (glob.driver.driver_needed())
                     glob.driver.handoff();
             }
@@ -298,6 +303,7 @@ namespace fast_task::scheduler {
                 std::unique_lock<fast_task::native::spin_lock> driver_guard(glob.driver.driver_lock, std::adopt_lock);
                 glob.driver.poll(&local);
             }
+            std::atomic_thread_fence(std::memory_order_seq_cst);
             if (glob.driver.driver_needed())
                 glob.driver.handoff();
             total += run_batch(&local, SIZE_MAX);

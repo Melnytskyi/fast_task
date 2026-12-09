@@ -43,6 +43,11 @@ namespace fast_task::this_task {
         if (task) {
             auto* loc = get_loc();
             auto& data = get_data(task);
+            if (loc && loc->is_task_thread && loc->curr_task && &get_data(loc->curr_task) == &data &&
+                data.get_execution_mode() == task_object::execution_mode::as_coroutine) {
+                data.set_is_restartable(false);
+                return;
+            }
             uint32_t acc_pool_slot = task_object::unassigned_pool_slot;
             const bool claimed = data.claim_completion_for_end(&acc_pool_slot);
             if (claimed && acc_pool_slot != task_object::unassigned_pool_slot)

@@ -42,8 +42,9 @@ namespace fast_task {
         {
             scheduler::worker_context ctx;
             try {
-                scheduler::worker_context_impl::of(ctx).join(*ref, true, true);
+                scheduler::worker_context_impl::of(ctx).join(*ref, true, true, true);
             } catch (...) {
+                ref->threads.finish_pending_spawn();
                 threads_manager::count_thread_exit();
                 return;
             }

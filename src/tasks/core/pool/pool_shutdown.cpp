@@ -53,7 +53,8 @@ namespace fast_task {
         auto all_retired = [&storage] {
             return storage.threads.active() == 0 &&
                    storage.threads.live() == 0 &&
-                   storage.threads.foreign() == 0;
+                   storage.threads.foreign() == 0 &&
+                   storage.threads.pending() == 0;
         };
         auto retire_or_wake = [&storage, &retire_workers] {
             if (storage.ops.queue.pending(storage) == 0 && storage.threads.active() != 0)

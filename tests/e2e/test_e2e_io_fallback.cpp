@@ -534,8 +534,7 @@ TEST(IOFallbackT1, TcpLoopbackAsyncConnectAcceptVectoredAndShutdown) {
     EXPECT_TRUE(server_coro.sync_get());
     EXPECT_TRUE(client_coro.sync_get());
 
-    // KB-16: close on a pool task thread so tcp_listener::close() avoids ensure_global_worker().
-    run_on_pool(pool, [&] { listener->close(); });
+    listener->close();
     EXPECT_TRUE(wait_idle_for(pool));
     EXPECT_EQ(worker_pool::global().stats().active_workers, 0u);
 }
@@ -647,8 +646,7 @@ TEST(IOFallbackT1, TcpSendFileSmallPayload) {
         EXPECT_EQ(server_coro.sync_get(), expected_slice);
     }
 
-    // KB-16: close on a pool task thread so tcp_listener::close() avoids ensure_global_worker().
-    run_on_pool(pool, [&] { listener->close(); });
+    listener->close();
     EXPECT_TRUE(wait_idle_for(pool));
     EXPECT_EQ(worker_pool::global().stats().active_workers, 0u);
 }
@@ -940,14 +938,13 @@ TEST(IOFallbackT2, TcpConnectRefusedPeerCloseAndReset) {
     // 1) Connect to a closed port -> std::nullopt
     {
         uint16_t closed_port = 0;
-        // KB-16: bind & close on a pool task thread so tcp_listener::close() avoids ensure_global_worker().
-        run_on_pool(pool, [&] {
+        {
             auto tmp_listener = fn::tcp_listener::bind(fn::address("127.0.0.1", 0));
             ASSERT_TRUE(tmp_listener.has_value());
             closed_port = tmp_listener->local_address().port();
             tmp_listener->close();
             EXPECT_FALSE(tmp_listener->is_open());
-        });
+        }
 
         auto make_refused = [&]() -> fast_task::task_coro<bool> {
             fn::tcp_configuration cfg{};
@@ -1004,8 +1001,7 @@ TEST(IOFallbackT2, TcpConnectRefusedPeerCloseAndReset) {
         srv.sync_get();
         EXPECT_TRUE(cli.sync_get());
 
-        // KB-16: close on a pool task thread so tcp_listener::close() avoids ensure_global_worker().
-        run_on_pool(pool, [&] { listener->close(); });
+        listener->close();
     }
 
     EXPECT_TRUE(wait_idle_for(pool));
@@ -1076,7 +1072,6 @@ TEST(IOFallbackT2, SocketDestructorFdReuseAndListenerClose) {
         c2_task.await_task();
         c1_task.await_task();
 
-        // KB-16: close on a pool task thread so tcp_listener::close() avoids ensure_global_worker().
         listener->close();
         EXPECT_FALSE(listener->is_open());
     });
@@ -1122,8 +1117,7 @@ TEST(IOFallbackT2, FullDuplexTcpAndConcurrentUdpSameSocket) {
         con.sync_get();
         ASSERT_TRUE(srv_sock.has_value());
         ASSERT_TRUE(cli_sock.has_value());
-        // KB-16: close on a pool task thread so tcp_listener::close() avoids ensure_global_worker().
-        run_on_pool(pool, [&] { listener->close(); });
+        listener->close();
 
         auto make_reader = [&](fn::tcp_socket& s) -> fast_task::task_coro<std::vector<uint8_t>> {
             std::vector<uint8_t> out;
@@ -1165,11 +1159,8 @@ TEST(IOFallbackT2, FullDuplexTcpAndConcurrentUdpSameSocket) {
         EXPECT_EQ(sr.sync_get(), c2s);
         EXPECT_EQ(cr.sync_get(), s2c);
 
-        // KB-16: close on a pool task thread so tcp_socket::close() avoids ensure_global_worker().
-        run_on_pool(pool, [&] {
-            srv_sock->close();
-            cli_sock->close();
-        });
+        srv_sock->close();
+        cli_sock->close();
     }
 
     // Part B: Simultaneous UDP recv + send on the same udp_socket
@@ -1222,11 +1213,8 @@ TEST(IOFallbackT2, FullDuplexTcpAndConcurrentUdpSameSocket) {
         a_send.sync_get();
         b_echo.sync_get();
         EXPECT_EQ(a_recv.sync_get(), (kDatagrams * (kDatagrams + 1)) / 2);
-        // KB-16: close on a pool task thread so udp_socket::close() avoids ensure_global_worker().
-        run_on_pool(pool, [&] {
-            sock_a->close();
-            sock_b->close();
-        });
+        sock_a->close();
+        sock_b->close();
     }
 
     EXPECT_TRUE(wait_idle_for(pool));
@@ -1302,8 +1290,7 @@ TEST(IOFallbackT3, IoAcrossPoolStrategiesFixedAndCountersMatrix) {
                 for (auto& cc : cli_coros)
                     EXPECT_TRUE(cc.sync_get());
                 EXPECT_TRUE(srv.sync_get());
-                // KB-16: close on a pool task thread so tcp_listener::close() avoids ensure_global_worker().
-                run_on_pool(pool, [&] { listener->close(); });
+                listener->close();
 
                 EXPECT_EQ(file_ok.load(), kSlices);
                 EXPECT_TRUE(wait_idle_for(pool));
@@ -1417,8 +1404,7 @@ TEST(IOFallbackT3, DriverDisabledComputePoolCoexistsWithDriverEnabledIoPool) {
     EXPECT_TRUE(direct_task.sync_get());
     EXPECT_EQ(timers_ok.load(), 4);
 
-    // KB-16: close on a pool task thread so tcp_listener::close() avoids ensure_global_worker().
-    run_on_pool(io_pool, [&] { listener->close(); });
+    listener->close();
     EXPECT_TRUE(wait_idle_for(compute_pool));
     EXPECT_TRUE(wait_idle_for(io_pool));
     EXPECT_EQ(worker_pool::global().stats().active_workers, 0u);
@@ -1497,14 +1483,7 @@ TEST(IOFallbackT3, HostWorkerContextWithAllowDriverPollingDrivesTcpAndFileIo) {
         if (srv->is_ended() && cli->is_ended()) {
             io_ok.store(srv.sync_get() && cli.sync_get(), std::memory_order_release);
         }
-        std::atomic<bool> listener_closed{false};
-        // KB-16: close on a pool task thread so tcp_listener::close() avoids ensure_global_worker().
-        pool.post(fast_task::task::create([&] {
-            listener->close();
-            listener_closed.store(true, std::memory_order_release);
-        }));
-        while (!listener_closed.load(std::memory_order_acquire) && fast_task::clock::now() < deadline)
-            ctx.poll_for(1ms);
+        listener->close();
         finished.store(true, std::memory_order_release);
         pool.leave_pool(ctx);
     });
@@ -1589,8 +1568,7 @@ TEST(IOFallbackT3, ConcurrentIoWithPauseResumeAndRequestStw) {
         EXPECT_TRUE(cc.sync_get());
     EXPECT_TRUE(srv.sync_get());
 
-    // KB-16: close on a pool task thread so tcp_listener::close() avoids ensure_global_worker().
-    run_on_pool(pool, [&] { listener->close(); });
+    listener->close();
     EXPECT_EQ(stw_runs.load(), 4);
     EXPECT_EQ(file_done.load(), kFiles);
     EXPECT_TRUE(wait_idle_for(pool));
@@ -1711,11 +1689,8 @@ TEST(IOFallbackT4, Scenario7_MultiPoolAsyncTcpFileIngestionPipelineWithUdpTeleme
     watchdog_cancel.cancel();
     watchdog_task.await_task();
 
-    // KB-16: close on a pool task thread so listener/udp_socket::close() avoids ensure_global_worker().
-    run_on_pool(net_pool, [&] {
-        listener->close();
-        telemetry_rx->close();
-    });
+    listener->close();
+    telemetry_rx->close();
 
     EXPECT_EQ(stw_runs.load(), 2);
     EXPECT_EQ(udp_received.load(), kClients);

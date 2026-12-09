@@ -315,7 +315,32 @@ namespace fast_task::util {
 
         std::atomic<uint32_t> pending_submissions{0};
         static inline std::atomic<bool> backend_live{false};
+        static inline std::atomic<bool> backend_destroyed{false};
+        static inline std::atomic<uint32_t> active_users{0};
         static inline std::atomic<uint64_t> active_io_ops{0};
+
+        struct user_scope_guard {
+            bool active = false;
+
+            user_scope_guard() noexcept {
+                if (backend_destroyed.load(std::memory_order_acquire))
+                    return;
+                active_users.fetch_add(1, std::memory_order_seq_cst);
+                if (backend_destroyed.load(std::memory_order_seq_cst)) {
+                    active_users.fetch_sub(1, std::memory_order_release);
+                    return;
+                }
+                active = true;
+            }
+
+            ~user_scope_guard() noexcept {
+                if (active)
+                    active_users.fetch_sub(1, std::memory_order_release);
+            }
+
+            user_scope_guard(const user_scope_guard&) = delete;
+            user_scope_guard& operator=(const user_scope_guard&) = delete;
+        };
 
         static void* linked_prereq_data(native_worker_handle* h) noexcept {
             return reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(h) | LINKED_PREREQ_TAG);
@@ -1870,6 +1895,14 @@ namespace fast_task::util {
         }
 
         static void sumbmit(native_worker_handle* handle, int /*hFile*/, bool allow_spawn = true, bool is_resubmit = false) {
+            user_scope_guard uguard;
+            if (!uguard.active) {
+                throw std::system_error(
+                    ECANCELED,
+                    std::generic_category(),
+                    "native IO backend is shut down"
+                );
+            }
             auto& self = get_instance();
             if (self.backend == backend_kind::none) {
                 int err = self.epoll_init_error ? self.epoll_init_error : ENOSYS;
@@ -1957,7 +1990,24 @@ namespace fast_task::util {
 
     public:
         ~native_workers_singleton() {
+            backend_destroyed.store(true, std::memory_order_seq_cst);
             backend_live.store(false, std::memory_order_release);
+            if (wakeup_eventfd >= 0) {
+                uint64_t val = 1;
+                ssize_t r = ::write(wakeup_eventfd, &val, sizeof(val));
+                (void)r;
+            }
+            for (unsigned spins = 0; active_users.load(std::memory_order_acquire) != 0; ++spins) {
+                if (wakeup_eventfd >= 0 && (spins & 0xFFu) == 0) {
+                    uint64_t val = 1;
+                    ssize_t r = ::write(wakeup_eventfd, &val, sizeof(val));
+                    (void)r;
+                }
+                if (spins < 1024)
+                    std::this_thread::yield();
+                else
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
             if (backend == backend_kind::epoll) {
                 {
                     std::lock_guard<std::mutex> lk(file_pool_mtx);
@@ -2000,6 +2050,9 @@ namespace fast_task::util {
         static bool has_ready_work() {
             if (!backend_live.load(std::memory_order_acquire))
                 return false;
+            user_scope_guard uguard;
+            if (!uguard.active)
+                return false;
             auto& self = get_instance();
             if (self.backend == backend_kind::none)
                 return false;
@@ -2015,6 +2068,9 @@ namespace fast_task::util {
         }
 
         static bool poll_all(int timeout_ms) {
+            user_scope_guard uguard;
+            if (!uguard.active)
+                return false;
             auto& self = get_instance();
             if (self.backend == backend_kind::epoll)
                 return self.poll_epoll(timeout_ms);
@@ -2079,6 +2135,9 @@ namespace fast_task::util {
 
         static void wake_all() {
             if (!backend_live.load(std::memory_order_acquire))
+                return;
+            user_scope_guard uguard;
+            if (!uguard.active)
                 return;
             auto& self = get_instance();
             if (self.backend == backend_kind::none || self.wakeup_eventfd < 0)
@@ -2299,6 +2358,9 @@ namespace fast_task::util {
 
         static void cleanup_fd(int fd) {
             if (fd < 0 || !backend_live.load(std::memory_order_acquire))
+                return;
+            user_scope_guard uguard;
+            if (!uguard.active)
                 return;
             auto& self = get_instance();
             if (self.backend != backend_kind::epoll)

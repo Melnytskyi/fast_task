@@ -10,15 +10,7 @@
 #include <tasks/_internal.hpp>
 
 namespace fast_task {
-    void spawn_pool_worker(worker_pool_storage& storage, uint16_t count) {
-        if (count == 0)
-            return;
-
-        uint16_t sleepers = 0;
-        uint16_t spawn_count = 0;
-        storage.threads.claim_spawn_plan(count, sleepers, spawn_count);
-        if (sleepers != 0)
-            storage.dormant_event.notify_all();
+    void launch_pool_workers(worker_pool_storage& storage, uint16_t spawn_count) {
         if (spawn_count == 0)
             return;
 
@@ -32,7 +24,7 @@ namespace fast_task {
             if (!affinity.cpus.empty())
                 cpus = affinity.cpus;
         } catch (...) {
-            storage.threads.release_target(spawn_count);
+            storage.threads.abort_pending_spawns(spawn_count);
             throw;
         }
 
@@ -52,10 +44,22 @@ namespace fast_task {
             } catch (...) {
                 if (launched_counted)
                     threads_manager::count_thread_exit();
-                storage.threads.release_target(static_cast<uint16_t>(spawn_count - i));
+                storage.threads.abort_pending_spawns(static_cast<uint16_t>(spawn_count - i));
                 throw;
             }
         }
+    }
+
+    void spawn_pool_worker(worker_pool_storage& storage, uint16_t count) {
+        if (count == 0)
+            return;
+
+        uint16_t sleepers = 0;
+        uint16_t spawn_count = 0;
+        storage.threads.claim_spawn_plan(count, sleepers, spawn_count);
+        if (sleepers != 0)
+            storage.dormant_event.notify_all();
+        launch_pool_workers(storage, spawn_count);
     }
 
     void ensure_pool_worker(worker_pool_storage& storage) noexcept {

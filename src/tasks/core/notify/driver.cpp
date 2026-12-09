@@ -144,7 +144,6 @@ namespace fast_task {
                 enqueue_wake(std::move(tmng.awake_task));
         };
 
-        armed_deadline_ticks.store(UINT64_MAX, std::memory_order_seq_cst);
         auto current_now = fast_task::clock::now();
         if (glob.shutdown.requested.load(std::memory_order_acquire)) {
             glob.timing.wheel.clear([&](timing& tmng) {
@@ -162,6 +161,7 @@ namespace fast_task {
         if (had_io)
             util::native_workers_singleton::poll_all(0);
 
+        armed_deadline_ticks.store(UINT64_MAX, std::memory_order_seq_cst);
         polling.store(false, std::memory_order_release);
         std::atomic_thread_fence(std::memory_order_seq_cst);
         const bool wheel_empty = !glob.timing.enabled.load(std::memory_order_acquire) || glob.timing.wheel.prune_stale_and_empty();
@@ -362,6 +362,7 @@ namespace fast_task {
 
     void driver_context::ensure_driver() {
         wake();
+        std::atomic_thread_fence(std::memory_order_seq_cst);
         if (!driver_lock.is_locked())
             wake_driver_candidate();
     }

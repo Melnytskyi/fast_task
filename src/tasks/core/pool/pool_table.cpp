@@ -141,7 +141,7 @@ namespace fast_task {
             return false;
         if (!pool.ops.counters.quiescent(pool))
             return false;
-        if (pool.threads.live() != 0 || pool.threads.foreign() != 0 || pool.threads.dormant() != 0)
+        if (pool.threads.live() != 0 || pool.threads.foreign() != 0 || pool.threads.dormant() != 0 || pool.threads.pending() != 0)
             return false;
         if (pool.threads.borrowed_in() != 0 || pool.threads.borrowed_out() != 0 || pool.threads.pending_leases() != 0)
             return false;

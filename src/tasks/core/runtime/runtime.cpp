@@ -121,6 +121,8 @@ namespace fast_task {
     }
 
     scheduler_runtime::~scheduler_runtime() {
+        if (threads_manager::thread_count() != 0)
+            scheduler::shut_down();
         allocators_local_t::drain_all();
         alloc_globals_state.fetch_or(ALLOC_GLOBALS_DEAD_BIT, std::memory_order_acq_rel);
         while ((alloc_globals_state.load(std::memory_order_acquire) & ~ALLOC_GLOBALS_DEAD_BIT) != 0)
