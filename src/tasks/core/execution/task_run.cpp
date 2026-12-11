@@ -26,10 +26,10 @@ namespace fast_task {
 
     namespace {
         template <counter_mode C>
-        struct run_scope_guard;
+        struct FT_API_LOCAL run_scope_guard;
 
         template <>
-        struct run_scope_guard<counter_mode::enabled> {
+        struct FT_API_LOCAL run_scope_guard<counter_mode::enabled> {
             executors_local& loc;
             bool exited = false;
 
@@ -53,7 +53,7 @@ namespace fast_task {
         };
 
         template <>
-        struct run_scope_guard<counter_mode::disabled> {
+        struct FT_API_LOCAL run_scope_guard<counter_mode::disabled> {
             explicit run_scope_guard(executors_local&) noexcept {}
             void exit_now() noexcept {}
             run_scope_guard(const run_scope_guard&) = delete;

@@ -17,7 +17,7 @@
 #include <tasks/util/cpu_relax.hpp>
 
 namespace fast_task {
-    struct queue_handle {
+    struct FT_API_LOCAL queue_handle {
         std::list<task> tasks;
         condition_variable end_of_queue;
         fast_task::mutex no_race;
@@ -92,7 +92,8 @@ namespace fast_task {
         } else {
             tqh->no_race.lock();
         }
-        struct unlock_guard {
+
+        struct FT_API_LOCAL unlock_guard {
             fast_task::mutex& m;
 
             ~unlock_guard() {
@@ -136,7 +137,7 @@ namespace fast_task {
         auto& td = get_data(queueing_task);
         redefine_start_queue* ov = nullptr;
         {
-            struct migrating_guard {
+            struct FT_API_LOCAL migrating_guard {
                 task_object& td;
                 bool active = false;
 
@@ -193,7 +194,7 @@ namespace fast_task {
         auto& td = get_data(queueing_task);
         redefine_start_queue* ov = nullptr;
         {
-            struct migrating_guard {
+            struct FT_API_LOCAL migrating_guard {
                 task_object& td;
                 bool active = false;
 

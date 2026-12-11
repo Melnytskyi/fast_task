@@ -222,7 +222,7 @@ namespace fast_task::net {
 
     #pragma region TCP
 
-    struct native_waiter {
+    struct FT_API_LOCAL native_waiter {
         std::mutex mtx;
         std::condition_variable cv;
         bool done = false;
@@ -260,7 +260,7 @@ namespace fast_task::net {
         }
     }
 
-    struct native_state : public util::native_worker_handle {
+    struct FT_API_LOCAL native_state : public util::native_worker_handle {
         task awaiting_task;
         int32_t* out_processed_bytes = nullptr;
         native_waiter* waiter = nullptr;
@@ -322,7 +322,7 @@ namespace fast_task::net {
         return std::error_code(state.error, std::system_category());
     }
 
-    class tcp_socket::manager : public util::native_worker_manager {
+    class FT_API_LOCAL tcp_socket::manager : public util::native_worker_manager {
         SOCKET sock = INVALID_SOCKET;
         bool ops_inited = false;
 
@@ -798,14 +798,16 @@ namespace fast_task::net {
         }
     }
 
-    static bool enter_close_impl(const std::shared_ptr<tcp_socket::manager>& handle, const task& t, native_waiter* waiter, opaque_network_state& state) {
+    template <class HandlePtr>
+    static bool enter_close_impl(const HandlePtr& handle, const task& t, native_waiter* waiter, opaque_network_state& state) {
+        using manager_t = typename HandlePtr::element_type;
         if (!handle || handle->get_socket() == INVALID_SOCKET)
             return true;
 
-        struct close_state : public native_state {
-            tcp_socket::manager* mgr;
+        struct FT_API_LOCAL close_state : public native_state {
+            manager_t* mgr;
 
-            close_state(tcp_socket::manager* m) : native_state(m), mgr(m) {
+            close_state(manager_t* m) : native_state(m), mgr(m) {
                 on_complete = [](void* base) {
                     auto* s = static_cast<close_state*>(base);
                     if (s->mgr)
@@ -898,7 +900,7 @@ namespace fast_task::net {
         return to_address(&addr);
     }
 
-    struct connect_state : public native_state {
+    struct FT_API_LOCAL connect_state : public native_state {
         std::optional<tcp_socket>* out_socket = nullptr;
         SOCKET sock = INVALID_SOCKET;
 
@@ -1012,7 +1014,7 @@ namespace fast_task::net {
     }
 
     bool tcp_socket::enter_recv(const task& t, opaque_network_state& state, int32_t& bytes_read, std::span<uint8_t> data) {
-        struct recv_state : public native_state {
+        struct FT_API_LOCAL recv_state : public native_state {
             WSABUF buf{};
             DWORD flags = 0;
 
@@ -1052,7 +1054,7 @@ namespace fast_task::net {
     bool tcp_socket::enter_recvv(const task& t, opaque_network_state& state, int32_t& bytes_read, std::span<std::span<uint8_t>> data) {
         static constexpr size_t max_inline_buffers = (sizeof(opaque_network_state::data) - sizeof(native_state) - sizeof(WSABUF*) - sizeof(DWORD) - sizeof(bool) - alignof(WSABUF)) / sizeof(WSABUF);
 
-        struct recvv_state : public native_state {
+        struct FT_API_LOCAL recvv_state : public native_state {
             WSABUF inline_bufs[max_inline_buffers];
             WSABUF* bufs = nullptr;
             DWORD flags = 0;
@@ -1121,7 +1123,7 @@ namespace fast_task::net {
     }
 
     bool tcp_socket::enter_send(const task& t, opaque_network_state& state, int32_t& bytes_sent, std::span<const uint8_t> data) {
-        struct send_state : public native_state {
+        struct FT_API_LOCAL send_state : public native_state {
             WSABUF buf{};
 
             send_state(util::native_worker_manager* mgr) : native_state(mgr) {}
@@ -1158,7 +1160,7 @@ namespace fast_task::net {
     bool tcp_socket::enter_sendv(const task& t, opaque_network_state& state, int32_t& bytes_sent, std::span<const std::span<const uint8_t>> data) {
         static constexpr size_t max_inline_buffers = (sizeof(opaque_network_state::data) - sizeof(native_state) - sizeof(WSABUF*) - sizeof(bool) - alignof(WSABUF)) / sizeof(WSABUF);
 
-        struct sendv_state : public native_state {
+        struct FT_API_LOCAL sendv_state : public native_state {
             WSABUF inline_bufs[max_inline_buffers];
             WSABUF* bufs = nullptr;
             bool uses_heap = false;
@@ -1223,7 +1225,7 @@ namespace fast_task::net {
         return true;
     }
 
-    struct transmit_file_state : public native_state {
+    struct FT_API_LOCAL transmit_file_state : public native_state {
         HANDLE file_handle = INVALID_HANDLE_VALUE;
         bool close_file_on_complete = false;
 
@@ -1326,7 +1328,7 @@ namespace fast_task::net {
         return true;
     }
 
-    struct transmit_filev_state : public transmit_file_state {
+    struct FT_API_LOCAL transmit_filev_state : public transmit_file_state {
         TRANSMIT_FILE_BUFFERS tfb{};
 
         transmit_filev_state(util::native_worker_manager* mgr) : transmit_file_state(mgr) {}
@@ -1488,7 +1490,7 @@ namespace fast_task::net {
 
     #pragma region TCP Listener
 
-    class tcp_listener::manager : public util::native_worker_manager {
+    class FT_API_LOCAL tcp_listener::manager : public util::native_worker_manager {
         SOCKET sock = INVALID_SOCKET;
 
     public:
@@ -1596,7 +1598,7 @@ namespace fast_task::net {
 
     static constexpr DWORD accept_addr_buf_len = sizeof(SOCKADDR_IN6) + 16;
 
-    struct accept_state : public native_state {
+    struct FT_API_LOCAL accept_state : public native_state {
         SOCKET accept_socket = INVALID_SOCKET;
         SOCKET listen_socket = INVALID_SOCKET;
         std::optional<tcp_socket>* out_socket = nullptr;
@@ -1755,7 +1757,7 @@ namespace fast_task::net {
 
     #pragma endregion
 
-    class udp_handle : public util::native_worker_manager {
+    class FT_API_LOCAL udp_handle : public util::native_worker_manager {
         SOCKET sock = INVALID_SOCKET;
 
     public:
@@ -1886,7 +1888,7 @@ namespace fast_task::net {
         }
     };
 
-    struct udp_recv_state : public native_state {
+    struct FT_API_LOCAL udp_recv_state : public native_state {
         address* out_sender;
         uint32_t* out_bytes;
         int32_t bytes_io = 0;
@@ -2581,7 +2583,7 @@ namespace fast_task::net {
 
     #pragma region DNS
 
-    struct resolve_state : public native_state {
+    struct FT_API_LOCAL resolve_state : public native_state {
         HANDLE cancel_handle = nullptr;
         address* out_single = nullptr;
         std::vector<address>* out_multi = nullptr;

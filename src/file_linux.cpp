@@ -37,7 +37,7 @@ namespace fast_task::file {
     static void file_manager_begin_op(file_manager* fm) noexcept;
     static void file_manager_end_op(file_manager* fm) noexcept;
 
-    struct completion_struct {
+    struct FT_API_LOCAL completion_struct {
         File_* handle = nullptr;
         uint32_t completed_bytes = 0;
         char* data = nullptr;
@@ -62,7 +62,7 @@ namespace fast_task::file {
         }
     }
 
-    class File_ : public util::native_worker_handle {
+    class FT_API_LOCAL File_ : public util::native_worker_handle {
         condition_variable awaiters;
         mutex mut;
         file_manager* fm = nullptr;
@@ -400,7 +400,7 @@ namespace fast_task::file {
         };
     } // namespace name
 
-    class file_manager : public util::native_worker_manager {
+    class FT_API_LOCAL file_manager : public util::native_worker_manager {
         int _handle = -1;
         uint64_t write_pointer = 0;
         uint64_t read_pointer = 0;

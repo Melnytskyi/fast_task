@@ -298,7 +298,7 @@ namespace fast_task::scheduler {
             );
         }
 
-        struct no_tasks_waiter_guard {
+        struct FT_API_LOCAL no_tasks_waiter_guard {
             no_tasks_waiter_guard() noexcept {
                 glob.no_tasks.waiters.fetch_add(1, std::memory_order_seq_cst);
             }
@@ -357,7 +357,7 @@ namespace fast_task::scheduler {
             }
         } else {
             if (auto* loc = get_loc(); loc && loc->is_task_thread) {
-                struct active_await_end_tasks_guard {
+                struct FT_API_LOCAL active_await_end_tasks_guard {
                     active_await_end_tasks_guard() noexcept {
                         glob.no_tasks.active_await_end_tasks.fetch_add(1, std::memory_order_seq_cst);
                     }
@@ -381,7 +381,8 @@ namespace fast_task::scheduler {
                     if (all_other_tasks_ended(cur_loc))
                         break;
                     ensure_global_worker();
-                    struct self_suspended_guard {
+
+                    struct FT_API_LOCAL self_suspended_guard {
                         ~self_suspended_guard() noexcept {
                             if (auto* resumed_loc = get_loc())
                                 resumed_loc->self_suspended_no_tasks = false;

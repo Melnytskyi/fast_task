@@ -68,7 +68,7 @@ namespace fast_task {
     };
 
     template <class T>
-    struct holder {
+    struct FT_API_LOCAL holder {
         T* res;
 
         holder(T* res) : res(res ? res->acquire() : nullptr) {}
@@ -403,7 +403,8 @@ namespace fast_task {
         if (h->waiting_count.load(std::memory_order_relaxed) == 0)
             h->pending_single_cancels = 0;
         h->waiting_count.fetch_add(1, std::memory_order_relaxed);
-        struct waiting_guard {
+
+        struct FT_API_LOCAL waiting_guard {
             std::atomic_size_t& count;
             uint64_t& pending_single;
             ~waiting_guard() {

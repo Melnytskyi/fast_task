@@ -51,9 +51,9 @@ namespace fast_task::debug {
         return res;
     }
 
-    struct debug_registry;
+    struct FT_API_LOCAL debug_registry;
 
-    struct debug_data {
+    struct FT_API_LOCAL debug_data {
         uintptr_t virtual_id;
         std::optional<raw_stack_trace> init_trace;
 
@@ -64,7 +64,7 @@ namespace fast_task::debug {
         debug_data(debug_registry& reg);
     };
 
-    struct debug_registry {
+    struct FT_API_LOCAL debug_registry {
         std::unordered_map<mutex*, debug_data> mutex_instances;
         std::unordered_map<recursive_mutex*, debug_data> rec_mutex_instances;
         std::unordered_map<rw_mutex*, debug_data> rw_mutex_instances;
@@ -82,7 +82,7 @@ namespace fast_task::debug {
     inline std::atomic<bool> g_dbg_registry_dead{false};
 
     protected_value<debug_registry, native::rw_mutex>& dbg_registry() {
-        struct registry_holder {
+        struct FT_API_LOCAL registry_holder {
             protected_value<debug_registry, native::rw_mutex> d;
 
             ~registry_holder() noexcept {
@@ -129,7 +129,7 @@ namespace fast_task::debug {
         return res;
     }
 
-    struct _debug_collect {
+    struct FT_API_LOCAL _debug_collect {
         static uintptr_t lookup_task_id(const debug_registry& reg, size_t raw_id) {
             if (!raw_id)
                 return FT_DEBUG_OPTIONAL;
@@ -138,7 +138,7 @@ namespace fast_task::debug {
         }
 
         static array<awake_item> collect_futex_waiters(void* address, const debug_registry& reg) {
-            struct waiter_collect_ctx {
+            struct FT_API_LOCAL waiter_collect_ctx {
                 std::vector<awake_item> items;
                 const debug_registry* reg;
             } ctx{{}, &reg};
@@ -207,7 +207,7 @@ namespace fast_task::debug {
             }
         }
 
-        struct rw_waiter_collect {
+        struct FT_API_LOCAL rw_waiter_collect {
             std::vector<awake_item> items;
             std::vector<uint8_t> keys;
             const debug_registry* reg;
@@ -263,7 +263,7 @@ namespace fast_task::debug {
         }
 
         static void collect_task_inst(program_state_dump& dump_z, debug_registry& reg_z) {
-            struct lambda_data_t {
+            struct FT_API_LOCAL lambda_data_t {
                 std::vector<raw_task_info> tasks;
                 debug_registry& reg;
             } lambda_data{{}, reg_z};
@@ -1515,7 +1515,7 @@ namespace fast_task::debug {
         if (!callback)
             return;
         scheduler::request_stw([callback, data]() {
-            struct iterate_task_objects_data {
+            struct FT_API_LOCAL iterate_task_objects_data {
                 void (*callback)(const task_object&, void* data);
                 void* data;
             } d;

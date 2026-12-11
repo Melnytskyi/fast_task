@@ -290,7 +290,7 @@ namespace fast_task::native {
     }
 
     void condition_variable::wait(recursive_mutex& mtx) {
-        struct recursive_cv_wait_guard {
+        struct FT_API_LOCAL recursive_cv_wait_guard {
             recursive_mutex& m;
             unsigned long self;
             recursive_mutex::relock_state state;
@@ -319,7 +319,7 @@ namespace fast_task::native {
     }
 
     cv_status condition_variable::wait_until(recursive_mutex& mtx, fast_task::time_point time) {
-        struct recursive_cv_wait_guard {
+        struct FT_API_LOCAL recursive_cv_wait_guard {
             recursive_mutex& m;
             unsigned long self;
             recursive_mutex::relock_state state;
@@ -647,7 +647,7 @@ namespace fast_task::native {
     }
 
     void condition_variable::wait(recursive_mutex& mtx) {
-        struct recursive_cv_wait_guard {
+        struct FT_API_LOCAL recursive_cv_wait_guard {
             recursive_mutex& m;
             unsigned long self;
             recursive_mutex::relock_state state;
@@ -676,7 +676,7 @@ namespace fast_task::native {
     }
 
     cv_status condition_variable::wait_until(recursive_mutex& mtx, fast_task::time_point time) {
-        struct recursive_cv_wait_guard {
+        struct FT_API_LOCAL recursive_cv_wait_guard {
             recursive_mutex& m;
             unsigned long self;
             recursive_mutex::relock_state state;

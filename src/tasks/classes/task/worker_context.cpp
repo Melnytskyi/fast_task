@@ -70,7 +70,7 @@ namespace fast_task::scheduler {
                 _set_name_thread_dbg("pool " + std::to_string(pool.pool_index) + " worker");
         }
 
-        struct host_waiter_guard {
+        struct FT_API_LOCAL host_waiter_guard {
             worker_pool_storage& pool;
             bool driver_capable;
 
@@ -321,7 +321,7 @@ namespace fast_task::scheduler {
         if (!joined)
             throw std::logic_error("worker_context is not joined to a pool");
 
-        struct serving_guard {
+        struct FT_API_LOCAL serving_guard {
             serving_guard() noexcept {
                 glob.stw.serving_contexts.fetch_add(1, std::memory_order_acq_rel);
             }

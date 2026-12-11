@@ -194,7 +194,7 @@ namespace fast_task {
         }
 
         template <uint32_t MaxSlots>
-        struct exec_snapshot {
+        struct FT_API_LOCAL exec_snapshot {
             uint64_t fold_seq = 0;
             uint64_t mem_seq = 0;
             int64_t retired = 0;
@@ -268,9 +268,10 @@ namespace fast_task {
         }
 
         template <class T>
-        struct snapshot_holder {
+        struct FT_API_LOCAL snapshot_holder {
             static constexpr bool use_heap = sizeof(T) > 1024;
-            struct empty_t {};
+
+            struct FT_API_LOCAL empty_t {};
             [[no_unique_address]] std::conditional_t<use_heap, empty_t, T> inline_val{};
             std::conditional_t<use_heap, T*, empty_t> heap_ptr = {};
 
@@ -407,7 +408,7 @@ namespace fast_task {
         }
 
         template <uint32_t MaxSlots>
-        struct busy_snapshot {
+        struct FT_API_LOCAL busy_snapshot {
             uint64_t mem_seq = 0;
             uint64_t overflow_busy_packed = 0;
             uint32_t count = 0;

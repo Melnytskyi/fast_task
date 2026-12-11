@@ -159,7 +159,7 @@ namespace fast_task {
     }
 
     void condition_variable::callback([[maybe_unused]] fast_task::unique_lock<mutex>&, const task& task) {
-        struct redefine_start_callback : public to_start_override {
+        struct FT_API_LOCAL redefine_start_callback : public to_start_override {
             enter_state state;
 
             redefine_start_callback() {}
@@ -228,7 +228,7 @@ namespace fast_task {
     }
 
     void condition_variable::callback([[maybe_unused]] std::unique_lock<mutex>&, const task& task) {
-        struct redefine_start_callback : public to_start_override {
+        struct FT_API_LOCAL redefine_start_callback : public to_start_override {
             enter_state state;
 
             redefine_start_callback() {}
@@ -297,7 +297,7 @@ namespace fast_task {
     }
 
     namespace {
-        struct cv_relock_override : public to_start_override {
+        struct FT_API_LOCAL cv_relock_override : public to_start_override {
             enter_state relock_state;
             mutex* mut;
             to_start_override* prev_override;

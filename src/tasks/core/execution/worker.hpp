@@ -21,7 +21,7 @@ namespace fast_task {
         until_shutdown,
     };
 
-    struct worker_entry_options {
+    struct FT_API_LOCAL worker_entry_options {
         worker_entry mode = worker_entry::until_shutdown;
         bool prevent_naming = false;
     };

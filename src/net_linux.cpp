@@ -212,7 +212,7 @@ namespace fast_task::net {
 
     #pragma region TCP
 
-    struct native_waiter {
+    struct FT_API_LOCAL native_waiter {
         std::mutex mtx;
         std::condition_variable cv;
         bool done = false;
@@ -250,7 +250,7 @@ namespace fast_task::net {
         }
     }
 
-    struct native_state : public util::native_worker_handle {
+    struct FT_API_LOCAL native_state : public util::native_worker_handle {
         task awaiting_task;
         int32_t* out_processed_bytes = nullptr;
         native_waiter* waiter = nullptr;
@@ -325,7 +325,7 @@ namespace fast_task::net {
 
     namespace {
         template <bool RequireTaskForOutBytes>
-        class net_completion_manager final : public util::native_worker_manager {
+        class FT_API_LOCAL net_completion_manager final : public util::native_worker_manager {
         public:
             void handle(util::native_worker_handle* overlap, int32_t res, uint32_t) override {
                 auto state = static_cast<native_state*>(overlap);
@@ -363,7 +363,7 @@ namespace fast_task::net {
 
         template <class T>
         util::native_worker_manager* immortal_net_manager() noexcept {
-            struct holder {
+            struct FT_API_LOCAL holder {
                 union {
                     T instance;
                 };
@@ -830,7 +830,7 @@ namespace fast_task::net {
         return to_address(&addr);
     }
 
-    struct connect_state : public native_state {
+    struct FT_API_LOCAL connect_state : public native_state {
         std::optional<tcp_socket>* out_socket = nullptr;
         sockaddr_storage dest_addr{};
 
@@ -908,7 +908,7 @@ namespace fast_task::net {
     bool tcp_socket::enter_recvv(const task& t, opaque_network_state& state, int32_t& bytes_read, std::span<std::span<uint8_t>> data) {
         static constexpr size_t max_inline_buffers = (sizeof(opaque_network_state::data) - sizeof(native_state) - sizeof(struct iovec*) - sizeof(bool)) / sizeof(struct iovec);
 
-        struct recvv_state : public native_state {
+        struct FT_API_LOCAL recvv_state : public native_state {
             struct iovec inline_bufs[max_inline_buffers];
             struct iovec* bufs = nullptr;
             bool uses_heap = false;
@@ -978,7 +978,7 @@ namespace fast_task::net {
     bool tcp_socket::enter_sendv(const task& t, opaque_network_state& state, int32_t& bytes_sent, std::span<const std::span<const uint8_t>> data) {
         static constexpr size_t max_inline_buffers = (sizeof(opaque_network_state::data) - sizeof(native_state) - sizeof(struct iovec*) - sizeof(bool)) / sizeof(struct iovec);
 
-        struct sendv_state : public native_state {
+        struct FT_API_LOCAL sendv_state : public native_state {
             struct iovec inline_bufs[max_inline_buffers];
             struct iovec* bufs = nullptr;
             bool uses_heap = false;
@@ -1032,7 +1032,7 @@ namespace fast_task::net {
         return false;
     }
 
-    struct transmit_file_state : public native_state {
+    struct FT_API_LOCAL transmit_file_state : public native_state {
         int file_handle = -1;
         int pipe_rfd = -1;
         int pipe_wfd = -1;
@@ -1141,7 +1141,7 @@ namespace fast_task::net {
         return false;
     }
 
-    struct transmit_filev_state : public transmit_file_state {
+    struct FT_API_LOCAL transmit_filev_state : public transmit_file_state {
         const uint8_t* prefix_data = nullptr;
         uint32_t prefix_len = 0;
         const uint8_t* postfix_data = nullptr;
@@ -1353,7 +1353,7 @@ namespace fast_task::net {
         }
     };
 
-    struct accept_state : public native_state {
+    struct FT_API_LOCAL accept_state : public native_state {
         std::optional<tcp_socket>* out_socket = nullptr;
         int32_t new_fd = -1;
 
@@ -1578,7 +1578,7 @@ namespace fast_task::net {
         }
     };
 
-    struct udp_recv_state : public native_state {
+    struct FT_API_LOCAL udp_recv_state : public native_state {
         address* out_sender;
         uint32_t* out_bytes;
         int32_t bytes_io = 0;
@@ -1608,7 +1608,7 @@ namespace fast_task::net {
     };
     static_assert(sizeof(udp_recv_state) <= sizeof(opaque_network_state::data), "udp_recv_state exceeded opaque_network_state::data");
 
-    struct udp_send_state : public native_state {
+    struct FT_API_LOCAL udp_send_state : public native_state {
         uint32_t* out_bytes;
         int32_t bytes_io = 0;
         struct iovec iov{};
@@ -1635,7 +1635,7 @@ namespace fast_task::net {
         }
     };
 
-    struct udp_recvv_state : public native_state {
+    struct FT_API_LOCAL udp_recvv_state : public native_state {
         address* out_sender;
         uint32_t* out_bytes;
         int32_t bytes_io = 0;
@@ -1668,7 +1668,7 @@ namespace fast_task::net {
         }
     };
 
-    struct udp_sendv_state : public native_state {
+    struct FT_API_LOCAL udp_sendv_state : public native_state {
         uint32_t* out_bytes;
         int32_t bytes_io = 0;
         struct iovec* bufs = nullptr;
@@ -2168,7 +2168,7 @@ namespace fast_task::net {
     #pragma endregion
     #pragma region DNS
 
-    struct resolve_impl : public util::native_worker_manager, public std::enable_shared_from_this<resolve_impl> {
+    struct FT_API_LOCAL resolve_impl : public util::native_worker_manager, public std::enable_shared_from_this<resolve_impl> {
         ares_channel channel = nullptr;
         address* out_single = nullptr;
         std::vector<address>* out_multi = nullptr;
@@ -2180,7 +2180,7 @@ namespace fast_task::net {
         bool done = false;
         bool in_ares_call = false;
 
-        struct sock_poll_handle : public util::native_worker_handle {
+        struct FT_API_LOCAL sock_poll_handle : public util::native_worker_handle {
             std::shared_ptr<resolve_impl> owner;
             ares_socket_t fd;
             int events;
@@ -2316,7 +2316,7 @@ namespace fast_task::net {
         }
     };
 
-    struct resolve_state : public native_state {
+    struct FT_API_LOCAL resolve_state : public native_state {
         std::shared_ptr<resolve_impl> impl;
 
         resolve_state() : native_state(nullptr), impl(std::make_shared<resolve_impl>()) {

@@ -14,7 +14,7 @@ namespace fast_task {
     namespace {
         constexpr uint32_t execution_data_cache_capacity = 64;
 
-        struct execution_data_cache {
+        struct FT_API_LOCAL execution_data_cache {
             void* free_list = nullptr;
             uint32_t count = 0;
 

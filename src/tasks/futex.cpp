@@ -126,7 +126,7 @@ namespace fast_task::futex {
     using wait_node_t = futex_global_t::wait_node;
     using node_type = futex_global_t::node_type;
 
-    struct two_bucket_guard {
+    struct FT_API_LOCAL two_bucket_guard {
         bucket_t& first;
         bucket_t& second;
         bool is_the_same;
@@ -403,7 +403,7 @@ namespace fast_task::futex {
         skipped
     };
 
-    struct wake_batch_result {
+    struct FT_API_LOCAL wake_batch_result {
         size_t woken = 0;
         size_t skipped = 0;
     };
@@ -775,7 +775,7 @@ namespace fast_task::futex {
         }
     }
 
-    struct wait_node_cleanup_guard {
+    struct FT_API_LOCAL wait_node_cleanup_guard {
         wait_node_t& node;
         bool active = true;
 
@@ -790,7 +790,7 @@ namespace fast_task::futex {
         }
     };
 
-    struct self_remove : wait_node_t {
+    struct FT_API_LOCAL self_remove : wait_node_t {
         ~self_remove() {
             cancel_or_wait_node(*this);
             if (lock_acquired && rollback_callback && waiter_obj && waiter_obj->get_is_aborted()) {

@@ -227,7 +227,7 @@ namespace fast_task {
         if (!cd.vtable || !cd.vtable->on_start)
             throw std::logic_error("task::callback requires the on_start callback to be set");
 
-        struct redefine_start_callback : public to_start_override {
+        struct FT_API_LOCAL redefine_start_callback : public to_start_override {
             enter_state state;
 
             redefine_start_callback() {}
@@ -418,7 +418,7 @@ namespace fast_task {
     }
 
     namespace {
-        struct coro_retry_override : public to_start_override {
+        struct FT_API_LOCAL coro_retry_override : public to_start_override {
             bool (*fn)(void*) = nullptr;
             void* ctx = nullptr;
             to_start_override* prev_override = nullptr;

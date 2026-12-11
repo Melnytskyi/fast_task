@@ -45,7 +45,7 @@ namespace fast_task::native {
         bool apply_thread_affinity(HANDLE thread, std::span<const uint32_t> cpus);
         std::vector<uint32_t> read_thread_affinity(HANDLE thread);
 
-        struct win32_thread_start_ctx {
+        struct FT_API_LOCAL win32_thread_start_ctx {
             void (*function)(void*);
             void* arg;
         };
@@ -120,7 +120,7 @@ namespace fast_task::native {
         insert_context(_id, inserted_context, arg);
     }
 
-    struct HANDLE_CLOSER {
+    struct FT_API_LOCAL HANDLE_CLOSER {
         HANDLE handle = nullptr;
 
         HANDLE_CLOSER(HANDLE handle)
@@ -205,7 +205,7 @@ namespace fast_task::native {
             return fn;
         }
 
-        struct alignas(16) win_arm64_preempt_frame {
+        struct FT_API_LOCAL alignas(16) win_arm64_preempt_frame {
             CONTEXT saved_ctx;
             void (*inserted_context)(void*);
             void* arg;
@@ -394,12 +394,12 @@ namespace fast_task::native {
             return cpus;
         }
 
-        struct posix_thread_start_ctx {
+        struct FT_API_LOCAL posix_thread_start_ctx {
             void (*function)(void*);
             void* arg;
         };
 
-        struct pthread_attr_guard {
+        struct FT_API_LOCAL pthread_attr_guard {
             pthread_attr_t& attr;
 
             ~pthread_attr_guard() {
