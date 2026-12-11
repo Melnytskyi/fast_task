@@ -222,14 +222,75 @@ namespace fast_task::net {
 
     #pragma region TCP
 
+    struct native_waiter {
+        std::mutex mtx;
+        std::condition_variable cv;
+        bool done = false;
+
+        void notify() noexcept {
+            std::lock_guard<std::mutex> lk(mtx);
+            done = true;
+            cv.notify_one();
+        }
+
+        bool is_done() noexcept {
+            std::lock_guard<std::mutex> lk(mtx);
+            return done;
+        }
+
+        template <class Rep, class Period>
+        void wait_for(std::chrono::duration<Rep, Period> dur) {
+            std::unique_lock<std::mutex> lk(mtx);
+            cv.wait_for(lk, dur, [&] { return done; });
+        }
+    };
+
+    static void wait_native_io(native_waiter& w) {
+        while (!w.is_done()) {
+            if (glob.driver.driver_lock.try_lock()) {
+                std::unique_lock<fast_task::native::spin_lock> dguard(glob.driver.driver_lock, std::adopt_lock);
+                if (!w.is_done())
+                    util::native_workers_singleton::poll_all(1);
+                dguard.unlock();
+                if (glob.driver.driver_needed())
+                    glob.driver.wake_existing_driver_no_spawn();
+            } else {
+                w.wait_for(std::chrono::milliseconds(1));
+            }
+        }
+    }
+
     struct native_state : public util::native_worker_handle {
         task awaiting_task;
         int32_t* out_processed_bytes = nullptr;
+        native_waiter* waiter = nullptr;
         int error = 0;
         void (*on_complete)(void*) = nullptr;
+        HANDLE cancel_handle = INVALID_HANDLE_VALUE;
+        std::atomic<bool> completed{false};
+        std::atomic<bool> cancelled{false};
 
         native_state(util::native_worker_manager* mgr)
             : util::native_worker_handle(mgr) {
+        }
+
+        void arm_cancel(HANDLE h) noexcept {
+            cancel_handle = h;
+        }
+
+        ~native_state() {
+            if (cancel_handle != INVALID_HANDLE_VALUE && !completed.load(std::memory_order_acquire)) {
+                cancelled.store(true, std::memory_order_release);
+                ::CancelIoEx(cancel_handle, &overlapped);
+                while (!completed.load(std::memory_order_acquire)) {
+                    if (glob.driver.try_claim()) {
+                        std::unique_lock<fast_task::native::spin_lock> driver_guard(glob.driver.driver_lock, std::adopt_lock);
+                        glob.driver.poll(nullptr);
+                    } else {
+                        std::this_thread::yield();
+                    }
+                }
+            }
         }
     };
 
@@ -316,6 +377,10 @@ namespace fast_task::net {
 
         void handle([[maybe_unused]] void*, util::native_worker_handle* overlap, unsigned long dwBytesTransferred) override {
             auto state = static_cast<native_state*>(overlap);
+            if (state->cancelled.load(std::memory_order_acquire)) {
+                state->completed.store(true, std::memory_order_release);
+                return;
+            }
             DWORD dwFlags = 0;
             DWORD cbTransfer = 0;
             if (!::WSAGetOverlappedResult(sock, &state->overlapped, &cbTransfer, FALSE, &dwFlags)) {
@@ -325,6 +390,8 @@ namespace fast_task::net {
 
             if (state->on_complete)
                 state->on_complete(static_cast<void*>(state));
+            task to_wake;
+            native_waiter* to_notify = state->waiter;
             if (state->awaiting_task) {
                 if (state->out_processed_bytes) {
                     if (state->error)
@@ -332,8 +399,13 @@ namespace fast_task::net {
                     else
                         *state->out_processed_bytes = dwBytesTransferred;
                 }
-                transfer_task(std::move(state->awaiting_task));
+                to_wake = std::move(state->awaiting_task);
             }
+            state->completed.store(true, std::memory_order_release);
+            if (to_notify)
+                to_notify->notify();
+            if (to_wake)
+                transfer_task(std::move(to_wake));
         }
 
         bool set_configuration(const tcp_configuration& config) {
@@ -726,28 +798,56 @@ namespace fast_task::net {
         }
     }
 
+    static bool enter_close_impl(const std::shared_ptr<tcp_socket::manager>& handle, const task& t, native_waiter* waiter, opaque_network_state& state) {
+        if (!handle || handle->get_socket() == INVALID_SOCKET)
+            return true;
+
+        struct close_state : public native_state {
+            tcp_socket::manager* mgr;
+
+            close_state(tcp_socket::manager* m) : native_state(m), mgr(m) {
+                on_complete = [](void* base) {
+                    auto* s = static_cast<close_state*>(base);
+                    if (s->mgr)
+                        s->mgr->close_socket();
+                };
+            }
+        };
+
+        auto& ns = *state.use<close_state>(handle.get());
+        ns.awaiting_task = t;
+        ns.waiter = waiter;
+
+        BOOL res = _DisconnectEx(handle->get_socket(), &ns.overlapped, 0, 0);
+
+        if (res == TRUE) {
+            handle->close_socket();
+            return true;
+        }
+
+        int err = ::WSAGetLastError();
+        if (err == WSA_IO_PENDING) {
+            ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
+            return false;
+        }
+
+        handle->close_socket();
+        ns.error = err;
+        return true;
+    }
+
     void tcp_socket::close() {
         opaque_network_state state;
 
         auto* loc = get_loc();
         if (loc && loc->is_task_thread) {
-            if (!tcp_socket::enter_close(loc->curr_task, state)) {
+            if (!enter_close_impl(handle, loc->curr_task, nullptr, state)) {
                 swapCtx();
             }
         } else {
-            std::mutex mtx;
-            std::condition_variable cv;
-            bool done = false;
-            auto t = task::create([&] {
-                std::lock_guard lock(mtx);
-                done = true;
-                cv.notify_one();
-            });
-
-            if (!tcp_socket::enter_close(t, state)) {
-                scheduler::ensure_global_worker();
-                std::unique_lock lock(mtx);
-                cv.wait(lock, [&] { return done; });
+            native_waiter w;
+            if (!enter_close_impl(handle, {}, &w, state)) {
+                wait_native_io(w);
             }
         }
     }
@@ -847,6 +947,7 @@ namespace fast_task::net {
             }
 
             n_state.error = WSA_IO_PENDING;
+            n_state.arm_cancel(reinterpret_cast<HANDLE>(sock));
             tcp_socket new_sock;
             new_sock.handle = std::move(mgr);
             res = std::move(new_sock);
@@ -894,6 +995,7 @@ namespace fast_task::net {
             }
 
             n_state.error = WSA_IO_PENDING;
+            n_state.arm_cancel(reinterpret_cast<HANDLE>(sock));
             tcp_socket new_sock;
             new_sock.handle = std::move(mgr);
             res = std::move(new_sock);
@@ -939,6 +1041,7 @@ namespace fast_task::net {
             }
 
             n_state.error = WSA_IO_PENDING;
+            n_state.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
             return false;
         }
 
@@ -1009,6 +1112,7 @@ namespace fast_task::net {
             }
 
             ns.error = WSA_IO_PENDING;
+            ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
             return false;
         }
 
@@ -1041,8 +1145,10 @@ namespace fast_task::net {
             return true;
 
         int err = ::WSAGetLastError();
-        if (err == WSA_IO_PENDING)
+        if (err == WSA_IO_PENDING) {
+            ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
             return false;
+        }
 
         bytes_sent = -1;
         ns.error = err;
@@ -1107,8 +1213,10 @@ namespace fast_task::net {
             return true;
 
         int err = ::WSAGetLastError();
-        if (err == WSA_IO_PENDING)
+        if (err == WSA_IO_PENDING) {
+            ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
             return false;
+        }
 
         bytes_sent = -1;
         ns.error = err;
@@ -1174,8 +1282,10 @@ namespace fast_task::net {
             return true;
         }
         int err = ::WSAGetLastError();
-        if (err == ERROR_IO_PENDING || err == WSA_IO_PENDING)
+        if (err == ERROR_IO_PENDING || err == WSA_IO_PENDING) {
+            ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
             return false;
+        }
 
         bytes_sent = -1;
         ns.error = err;
@@ -1206,8 +1316,10 @@ namespace fast_task::net {
             return true;
         }
         int err = ::WSAGetLastError();
-        if (err == ERROR_IO_PENDING || err == WSA_IO_PENDING)
+        if (err == ERROR_IO_PENDING || err == WSA_IO_PENDING) {
+            ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
             return false;
+        }
 
         bytes_sent = -1;
         ns.error = err;
@@ -1267,8 +1379,10 @@ namespace fast_task::net {
             return true;
         }
         int err = ::WSAGetLastError();
-        if (err == ERROR_IO_PENDING || err == WSA_IO_PENDING)
+        if (err == ERROR_IO_PENDING || err == WSA_IO_PENDING) {
+            ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
             return false;
+        }
 
         bytes_sent = -1;
         ns.error = err;
@@ -1311,8 +1425,10 @@ namespace fast_task::net {
             return true;
         }
         int err = ::WSAGetLastError();
-        if (err == ERROR_IO_PENDING || err == WSA_IO_PENDING)
+        if (err == ERROR_IO_PENDING || err == WSA_IO_PENDING) {
+            ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
             return false;
+        }
 
         bytes_sent = -1;
         ns.error = err;
@@ -1365,38 +1481,7 @@ namespace fast_task::net {
     }
 
     bool tcp_socket::enter_close(const task& t, opaque_network_state& state) {
-        if (!handle || handle->get_socket() == INVALID_SOCKET)
-            return true;
-
-        struct close_state : public native_state {
-            tcp_socket::manager* mgr;
-
-            close_state(tcp_socket::manager* m) : native_state(m), mgr(m) {
-                on_complete = [](void* base) {
-                    auto* s = static_cast<close_state*>(base);
-                    if (s->mgr)
-                        s->mgr->close_socket();
-                };
-            }
-        };
-
-        auto& ns = *state.use<close_state>(handle.get());
-        ns.awaiting_task = t;
-
-        BOOL res = _DisconnectEx(handle->get_socket(), &ns.overlapped, 0, 0);
-
-        if (res == TRUE) {
-            handle->close_socket();
-            return true;
-        }
-
-        int err = ::WSAGetLastError();
-        if (err == WSA_IO_PENDING)
-            return false;
-
-        handle->close_socket();
-        ns.error = err;
-        return true;
+        return enter_close_impl(handle, t, nullptr, state);
     }
 
     #pragma endregion
@@ -1438,6 +1523,10 @@ namespace fast_task::net {
 
         void handle(void* /*data*/, util::native_worker_handle* overlap, unsigned long dwBytesTransferred) override {
             auto state = static_cast<native_state*>(overlap);
+            if (state->cancelled.load(std::memory_order_acquire)) {
+                state->completed.store(true, std::memory_order_release);
+                return;
+            }
             DWORD dwFlags = 0;
             DWORD cbTransfer = 0;
             if (!::WSAGetOverlappedResult(sock, &state->overlapped, &cbTransfer, FALSE, &dwFlags)) {
@@ -1447,6 +1536,7 @@ namespace fast_task::net {
 
             if (state->on_complete)
                 state->on_complete(static_cast<void*>(state));
+            task to_wake;
             if (state->awaiting_task) {
                 if (state->out_processed_bytes) {
                     if (state->error)
@@ -1454,8 +1544,11 @@ namespace fast_task::net {
                     else
                         *state->out_processed_bytes = static_cast<int32_t>(dwBytesTransferred);
                 }
-                transfer_task(std::move(state->awaiting_task));
+                to_wake = std::move(state->awaiting_task);
             }
+            state->completed.store(true, std::memory_order_release);
+            if (to_wake)
+                transfer_task(std::move(to_wake));
         }
 
         bool set_configuration(const tcp_configuration& config) {
@@ -1652,6 +1745,7 @@ namespace fast_task::net {
                 ns.error = err;
                 return true;
             }
+            ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
             return false;
         }
         ns.error = 0;
@@ -1683,6 +1777,10 @@ namespace fast_task::net {
 
         void handle(void* /*data*/, util::native_worker_handle* overlap, unsigned long dwBytesTransferred) override {
             auto state = static_cast<native_state*>(overlap);
+            if (state->cancelled.load(std::memory_order_acquire)) {
+                state->completed.store(true, std::memory_order_release);
+                return;
+            }
             DWORD dwFlags = 0, cbTransfer = 0;
             if (!::WSAGetOverlappedResult(sock, &state->overlapped, &cbTransfer, FALSE, &dwFlags))
                 state->error = ::WSAGetLastError();
@@ -1696,9 +1794,10 @@ namespace fast_task::net {
             }
             if (state->on_complete)
                 state->on_complete(static_cast<void*>(state));
-            if (state->awaiting_task) {
-                transfer_task(std::move(state->awaiting_task));
-            }
+            task to_wake = std::move(state->awaiting_task);
+            state->completed.store(true, std::memory_order_release);
+            if (to_wake)
+                transfer_task(std::move(to_wake));
         }
 
         bool set_configuration(const udp_configuration& config) {
@@ -2107,6 +2206,7 @@ namespace fast_task::net {
                 return true;
             }
         }
+        ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
         return false;
     }
 
@@ -2127,6 +2227,7 @@ namespace fast_task::net {
                 return true;
             }
         }
+        ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
         return false;
     }
 
@@ -2158,6 +2259,7 @@ namespace fast_task::net {
                 return true;
             }
         }
+        ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
         return false;
     }
 
@@ -2189,6 +2291,7 @@ namespace fast_task::net {
                 return true;
             }
         }
+        ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
         return false;
     }
 
@@ -2355,6 +2458,7 @@ namespace fast_task::net {
                 return true;
             }
         }
+        ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
         return false;
     }
 
@@ -2375,6 +2479,7 @@ namespace fast_task::net {
                 return true;
             }
         }
+        ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
         return false;
     }
 
@@ -2406,6 +2511,7 @@ namespace fast_task::net {
                 return true;
             }
         }
+        ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
         return false;
     }
 
@@ -2437,6 +2543,7 @@ namespace fast_task::net {
                 return true;
             }
         }
+        ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
         return false;
     }
 

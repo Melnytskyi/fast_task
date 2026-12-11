@@ -259,7 +259,7 @@ namespace fast_task {
         uint64_t cur_cd = cd.control.load(std::memory_order_acquire);
         for (;;) {
             const auto st = task_object::extract_status(cur_cd);
-            if (st == task_object::status_e::running || st == task_object::status_e::suspending || st == task_object::status_e::ended) {
+            if (st == task_object::status_e::running || st == task_object::status_e::ended) {
                 cd.on_start_override.store(nullptr, std::memory_order_release);
                 delete res;
                 throw std::runtime_error("Task is running or completed and cannot be registered");

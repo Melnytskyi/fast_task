@@ -234,10 +234,6 @@ namespace fast_task {
         return get_status() == status_e::running;
     }
 
-    bool task_object::is_suspending() const noexcept {
-        return get_status() == status_e::suspending;
-    }
-
     bool task_object::is_suspended() const noexcept {
         return get_status() == status_e::suspended;
     }
@@ -397,8 +393,8 @@ namespace fast_task {
         obj->on_start_override.store(nullptr, std::memory_order_relaxed);
         obj->link_counter.store(1, std::memory_order_relaxed);
         obj->priority = task_priority::high;
-        obj->reserved_pad = 0;
-        obj->reserved_cl0 = 0;
+        //obj->reserved_pad = 0;
+        //obj->reserved_cl0 = 0;
         FT_DEBUG_ONLY(register_object(obj));
         return obj;
     }

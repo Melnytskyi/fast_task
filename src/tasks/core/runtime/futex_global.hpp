@@ -33,12 +33,12 @@ namespace fast_task {
 
             wait_node* tail_waiter = nullptr;
             void* wait_address;
-            node_type type;
+            std::atomic<node_type> type{node_type::wait};
+            std::atomic<bool> in_bucket{false};
             bool needs_awake_check : 1 = false;
             bool is_timed_wait : 1 = false;
-            bool in_bucket : 1 = false;
             bool lock_acquired : 1 = false;
-            uint8_t node_data : 6;
+            uint8_t node_data : 6 = 0;
             uint16_t awake_check = 0;
             std::atomic_uint32_t native_wake;
             task waiter;

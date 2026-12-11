@@ -109,7 +109,7 @@ namespace fast_task {
         uint64_t cur = td.control.load(std::memory_order_acquire);
         for (;;) {
             const auto st = task_object::extract_status(cur);
-            if (st == task_object::status_e::running || st == task_object::status_e::suspending || st == task_object::status_e::ended) {
+            if (st == task_object::status_e::running || st == task_object::status_e::ended) {
 #ifdef FT_ENABLE_ABORT_IF_ALREADY_STARTED
                 assert(false && "The task is already running or stopped.");
                 std::abort();
@@ -193,7 +193,7 @@ namespace fast_task {
                 const auto st = task_object::extract_status(cur);
                 if (st == task_object::status_e::ended)
                     return;
-                if (st == task_object::status_e::suspending) {
+                if (st == task_object::status_e::running) {
                     const uint64_t next = cur | static_cast<uint64_t>(task_object::state_f::resume_requested);
                     if (next == cur || td.control.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire))
                         return;
@@ -314,7 +314,7 @@ namespace fast_task {
         uint64_t cur = td.control.load(std::memory_order_acquire);
         for (;;) {
             const auto st = task_object::extract_status(cur);
-            if (st == task_object::status_e::running || st == task_object::status_e::suspending || st == task_object::status_e::ended) {
+            if (st == task_object::status_e::running || st == task_object::status_e::ended) {
 #ifdef FT_ENABLE_ABORT_IF_ALREADY_STARTED
                 assert(false && "The task is already running or stopped.");
                 std::abort();

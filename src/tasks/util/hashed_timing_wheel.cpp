@@ -78,20 +78,7 @@ namespace fast_task {
                 tail = node;
         }
 
-        tagged_node old = global_stack_.load(std::memory_order_acquire);
-        while (true) {
-            tail->next.store(old.ptr, std::memory_order_relaxed);
-            tagged_node desired{head, old.counter + 1};
-            if (global_stack_.compare_exchange_weak(
-                    old,
-                    desired,
-                    std::memory_order_release,
-                    std::memory_order_acquire
-                )) {
-                break;
-            }
-        }
-        global_available_.fetch_add(num_blocks - 1, std::memory_order_relaxed);
+        push_batch(head, tail, num_blocks - 1);
         expanding_.store(false, std::memory_order_release);
     }
 
@@ -748,9 +735,9 @@ namespace fast_task {
         for (auto& level : slots_)
             for (auto& slot : level)
                 for (
-                    timing* t = slot.load(std::memory_order_relaxed);
+                    timing* t = slot.load(std::memory_order_acquire);
                     t;
-                    t = t->wheel_next.load(std::memory_order_relaxed))
+                    t = t->wheel_next.load(std::memory_order_acquire))
                     ++n;
         if (has_overflow_.load(std::memory_order_relaxed))
             n += overflow_.size_approx();

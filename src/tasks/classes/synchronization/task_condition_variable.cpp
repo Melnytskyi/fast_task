@@ -183,7 +183,7 @@ namespace fast_task {
         {
             const uint64_t cur = td.control.load(std::memory_order_acquire);
             const auto st = task_object::extract_status(cur);
-            if (st == task_object::status_e::running || st == task_object::status_e::suspending || st == task_object::status_e::ended)
+            if (st == task_object::status_e::running || st == task_object::status_e::ended)
                 throw std::runtime_error("Task is running or completed and cannot be registered");
             if (st == task_object::status_e::scheduled)
                 throw std::runtime_error("Task is already in the scheduler queue");
@@ -202,7 +202,7 @@ namespace fast_task {
         uint64_t cur = td.control.load(std::memory_order_acquire);
         for (;;) {
             const auto st = task_object::extract_status(cur);
-            if (st == task_object::status_e::running || st == task_object::status_e::suspending || st == task_object::status_e::ended) {
+            if (st == task_object::status_e::running || st == task_object::status_e::ended) {
                 td.on_start_override.store(nullptr, std::memory_order_release);
                 delete res;
                 throw std::runtime_error("Task is running or completed and cannot be registered");
@@ -252,7 +252,7 @@ namespace fast_task {
         {
             const uint64_t cur = td.control.load(std::memory_order_acquire);
             const auto st = task_object::extract_status(cur);
-            if (st == task_object::status_e::running || st == task_object::status_e::suspending || st == task_object::status_e::ended)
+            if (st == task_object::status_e::running || st == task_object::status_e::ended)
                 throw std::runtime_error("Task is running or completed and cannot be registered");
             if (st == task_object::status_e::scheduled)
                 throw std::runtime_error("Task is already in the scheduler queue");
@@ -271,7 +271,7 @@ namespace fast_task {
         uint64_t cur = td.control.load(std::memory_order_acquire);
         for (;;) {
             const auto st = task_object::extract_status(cur);
-            if (st == task_object::status_e::running || st == task_object::status_e::suspending || st == task_object::status_e::ended) {
+            if (st == task_object::status_e::running || st == task_object::status_e::ended) {
                 td.on_start_override.store(nullptr, std::memory_order_release);
                 delete res;
                 throw std::runtime_error("Task is running or completed and cannot be registered");

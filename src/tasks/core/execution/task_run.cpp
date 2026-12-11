@@ -333,16 +333,12 @@ namespace fast_task {
         loc.is_task_thread = true;
         while (true) {
             const auto mode = data->get_execution_mode();
-            const auto target_prologue_status =
-                (mode == task_object::execution_mode::stackless_callback)
-                    ? task_object::status_e::running
-                    : task_object::status_e::suspending;
             {
                 uint64_t cur = data->control.load(std::memory_order_acquire);
                 for (;;) {
                     if (task_object::extract_status(cur) == task_object::status_e::ended)
                         goto end_task;
-                    uint64_t next = task_object::with_status(cur, target_prologue_status);
+                    uint64_t next = task_object::with_status(cur, task_object::status_e::running);
                     if (mode != task_object::execution_mode::stackless_callback)
                         next &= ~static_cast<uint64_t>(task_object::state_f::resume_requested);
                     if (data->control.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire))
@@ -392,13 +388,13 @@ namespace fast_task {
                         bool iter_re_enqueue = false;
                         if ((cur & static_cast<uint64_t>(task_object::state_f::resume_requested)) != 0) {
                             next &= ~static_cast<uint64_t>(task_object::state_f::resume_requested);
-                            next = task_object::with_status(next, task_object::status_e::running);
+                            next = task_object::with_status(next, task_object::status_e::suspended);
                             iter_re_enqueue = true;
                         } else if (mode == task_object::execution_mode::as_coroutine &&
                                    (cur & static_cast<uint64_t>(task_object::state_f::cancellation_requested)) != 0 &&
                                    (cur & static_cast<uint64_t>(task_object::state_f::awaked)) == 0) {
                             next |= static_cast<uint64_t>(task_object::state_f::awaked);
-                            next = task_object::with_status(next, task_object::status_e::running);
+                            next = task_object::with_status(next, task_object::status_e::suspended);
                             iter_re_enqueue = true;
                         } else {
                             next = task_object::with_status(next, task_object::status_e::suspended);
@@ -486,7 +482,7 @@ namespace fast_task {
 
                 const auto target_status = iter_yield
                                                ? task_object::status_e::scheduled
-                                               : (iter_invalid ? task_object::status_e::running : task_object::status_e::suspended);
+                                               : task_object::status_e::suspended;
                 next = task_object::with_status(next, target_status);
                 if (finished.control.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
                     end_of_life = false;

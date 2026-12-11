@@ -303,9 +303,9 @@ namespace fast_task::debug {
                     case task_object::status_e::running:
                         info.status = raw_task_info::status_e::running;
                         break;
-                    case task_object::status_e::suspending:
-                        info.status = raw_task_info::status_e::suspending;
-                        break;
+                    //case task_object::status_e::suspending:
+                    //    info.status = raw_task_info::status_e::suspending;
+                    //    break;
                     case task_object::status_e::suspended:
                         info.status = raw_task_info::status_e::suspended;
                         break;

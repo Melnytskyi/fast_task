@@ -210,7 +210,7 @@ namespace fast_task::scheduler {
             uint64_t cur = td.control.load(std::memory_order_acquire);
             for (;;) {
                 const auto st = task_object::extract_status(cur);
-                if (st == task_object::status_e::running || st == task_object::status_e::suspending || st == task_object::status_e::ended) {
+                if (st == task_object::status_e::running || st == task_object::status_e::ended) {
 #ifdef FT_ENABLE_ABORT_IF_ALREADY_STARTED
                     assert(false && "The task is already running or stopped.");
                     std::abort();

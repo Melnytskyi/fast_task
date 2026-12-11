@@ -374,7 +374,7 @@ namespace fast_task::futex {
     }
 
     void make_wait(bucket_t& bucket, wait_node_t* item) {
-        item->in_bucket = true;
+        item->in_bucket.store(true, std::memory_order_release);
         item->next_addr = nullptr;
         item->prev_addr = nullptr;
         item->next_waiter = nullptr;
@@ -634,7 +634,7 @@ namespace fast_task::futex {
         bucket_t& bucket = glob.futex_global.get_bucket(next_addr);
         std::unique_lock guard(bucket.lock);
         std::atomic_ref<void*>(head->wait_address).store(next_addr, std::memory_order_release);
-        head->type = node_type::wait;
+        head->type.store(node_type::wait, std::memory_order_release);
         if (head->next_wait_addr_check_callback(next_addr, true)) {
             guard.unlock();
             return wake_item(head);
@@ -753,7 +753,9 @@ namespace fast_task::futex {
             if (cur_addr != addr)
                 continue;
 
-            if (me.in_bucket) {
+            if (me.in_bucket.load(std::memory_order_acquire)) {
+                if (std::atomic_ref<void*>(me.wait_address).load(std::memory_order_acquire) != addr)
+                    continue;
                 remove_waiter(my_bucket, &me);
                 return false;
             }

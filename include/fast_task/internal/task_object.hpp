@@ -25,7 +25,6 @@ namespace fast_task {
             created,
             scheduled,
             running,
-            suspending,
             suspended,
             ended,
         };
@@ -195,7 +194,6 @@ namespace fast_task {
         bool is_scheduled() const noexcept; // status != created
         bool is_created() const noexcept;   // status == created
         bool is_running() const noexcept;   // status == running
-        bool is_suspending() const noexcept; // status == suspending
         bool is_suspended() const noexcept; // status == suspended
         bool is_ended() const noexcept;     // status == ended
         bool is_released() const noexcept;  // status == released
