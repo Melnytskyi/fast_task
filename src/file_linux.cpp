@@ -986,14 +986,6 @@ namespace fast_task::file {
                 return res;
         }
 
-        static void handle(class util::native_worker_handle* overlapped, int32_t res, uint32_t) {
-            auto file = (File_*)overlapped;
-            if (res <= 0)
-                file->error_filter(-res);
-            else
-                file->operation_fullifed(res);
-        }
-
         std::string get_path() const {
             struct stat st;
             if (fstat(_handle, &st) == 0) {

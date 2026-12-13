@@ -998,10 +998,6 @@ namespace fast_task::file {
                 return res;
         }
 
-        static void handle([[maybe_unused]] void*, util::native_worker_handle* overlapped, unsigned long dwBytesTransferred) {
-            File_::iocp_callback(nullptr, overlapped, dwBytesTransferred);
-        }
-
         void* get_handle() {
             return _handle;
         }

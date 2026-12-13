@@ -92,6 +92,10 @@ namespace fast_task {
         future() = default;
         ~future() = default;
 
+#if defined(__GNUC__) && !defined(__clang__)
+    #pragma GCC diagnostic push
+    #pragma GCC diagnostic ignored "-Wattributes"
+#endif
         template <class FN>
         static std::shared_ptr<future> start(FN&& fn, scheduler::worker_pool* pool = nullptr)
             requires std::is_same_v<std::invoke_result_t<FN>, T>
@@ -113,6 +117,9 @@ namespace fast_task {
             scheduler::start(future_->task_);
             return future_;
         }
+#if defined(__GNUC__) && !defined(__clang__)
+    #pragma GCC diagnostic pop
+#endif
 
         template <class FN>
         static std::shared_ptr<future> start(fast_task::queue& queue, FN&& fn, scheduler::worker_pool* pool = nullptr)
