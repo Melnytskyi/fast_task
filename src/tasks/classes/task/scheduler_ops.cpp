@@ -18,7 +18,7 @@
 #include <tasks/core/pool/pool_table.hpp>
 #include <tasks/core/pool/router.hpp>
 #include <tasks/core/runtime/runtime.hpp>
-#include <tasks/util/native_workers_singleton.hpp>
+#include <tasks/io/io_reactor.hpp>
 
 namespace fast_task::scheduler {
     namespace {
@@ -31,7 +31,7 @@ namespace fast_task::scheduler {
                     return false;
                 if (!glob.timing.wheel.empty_of_live_timers())
                     return false;
-                if (util::native_workers_singleton::has_active_or_pending_io())
+                if (io::io_reactor::has_active_or_pending_io())
                     return false;
                 if (glob.no_tasks.active_await_end_tasks.load(std::memory_order_acquire) != 0)
                     return false;
@@ -55,7 +55,7 @@ namespace fast_task::scheduler {
                     return false;
                 if (!glob.timing.wheel.empty_of_live_timers())
                     return false;
-                if (util::native_workers_singleton::has_active_or_pending_io())
+                if (io::io_reactor::has_active_or_pending_io())
                     return false;
                 if (glob.no_tasks.active_await_end_tasks.load(std::memory_order_acquire) != 0)
                     return false;
@@ -98,7 +98,7 @@ namespace fast_task::scheduler {
                     return false;
                 if (!glob.timing.wheel.empty_of_live_timers())
                     return false;
-                if (util::native_workers_singleton::has_active_or_pending_io())
+                if (io::io_reactor::has_active_or_pending_io())
                     return false;
 
                 for (uint16_t i = 0; i < pool_table_size; ++i) {
@@ -123,7 +123,7 @@ namespace fast_task::scheduler {
                     return false;
                 if (!glob.timing.wheel.empty_of_live_timers())
                     return false;
-                if (util::native_workers_singleton::has_active_or_pending_io())
+                if (io::io_reactor::has_active_or_pending_io())
                     return false;
 
                 bool changed = false;
@@ -278,23 +278,26 @@ namespace fast_task::scheduler {
     }
 
     namespace {
-        thread_local uint64_t tl_expected_no_tasks_epoch = 0;
-
         void wait_no_tasks_epoch(uint64_t seen_epoch) {
-            tl_expected_no_tasks_epoch = seen_epoch;
-            futex::wait_on_address(&glob.no_tasks.epoch, [](void* addr) {
-                return static_cast<std::atomic<uint64_t>*>(addr)->load(std::memory_order_acquire) != tl_expected_no_tasks_epoch;
-            });
+            futex::wait_on_address(
+                &glob.no_tasks.epoch,
+                [](void* addr, void* user_data) {
+                    const uint64_t expected = *reinterpret_cast<const uint64_t*>(user_data);
+                    return static_cast<std::atomic<uint64_t>*>(addr)->load(std::memory_order_acquire) != expected;
+                },
+                &seen_epoch
+            );
         }
 
         void wait_no_tasks_epoch_until(uint64_t seen_epoch, fast_task::time_point deadline) {
-            tl_expected_no_tasks_epoch = seen_epoch;
             futex::wait_on_address_until(
                 &glob.no_tasks.epoch,
-                [](void* addr) {
-                    return static_cast<std::atomic<uint64_t>*>(addr)->load(std::memory_order_acquire) != tl_expected_no_tasks_epoch;
+                [](void* addr, void* user_data) {
+                    const uint64_t expected = *reinterpret_cast<const uint64_t*>(user_data);
+                    return static_cast<std::atomic<uint64_t>*>(addr)->load(std::memory_order_acquire) != expected;
                 },
-                deadline
+                deadline,
+                &seen_epoch
             );
         }
 

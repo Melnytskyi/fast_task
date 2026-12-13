@@ -68,7 +68,7 @@ namespace fast_task {
             return (head_.load(std::memory_order_seq_cst) - tail_.load(std::memory_order_seq_cst)) < capacity_;
         }
 
-        static bool check_recv_ready(void* addr) noexcept {
+        static bool check_recv_ready(void* addr, void*) noexcept {
             auto* fw = reinterpret_cast<futex_word*>(addr);
             uint64_t prev = fw->bits.fetch_or(detail::channel_has_waiter_bit, std::memory_order_seq_cst);
             if ((prev & detail::channel_closed_bit) != 0)
@@ -76,7 +76,7 @@ namespace fast_task {
             return fw->owner->has_item();
         }
 
-        static bool check_send_ready(void* addr) noexcept {
+        static bool check_send_ready(void* addr, void*) noexcept {
             auto* fw = reinterpret_cast<futex_word*>(addr);
             uint64_t prev = fw->bits.fetch_or(detail::channel_has_waiter_bit, std::memory_order_seq_cst);
             if ((prev & detail::channel_closed_bit) != 0)

@@ -42,7 +42,7 @@ namespace fast_task {
                 st.fetch_and(COUNT_MASK, std::memory_order_release);
         }
 
-        static bool check_zero(void* addr) noexcept {
+        static bool check_zero(void* addr, void*) noexcept {
             auto& st = *reinterpret_cast<std::atomic<uint64_t>*>(addr);
             uint64_t cur = st.load(std::memory_order_acquire);
             for (;;) {
@@ -136,8 +136,6 @@ namespace fast_task {
         struct empty_barrier_completion {
             void operator()() noexcept {}
         };
-
-        inline thread_local uint32_t g_barrier_wait_token = 0;
     }
 
     // Reusable multi-phase barrier backed by fast_task::futex.
@@ -164,9 +162,9 @@ namespace fast_task {
                 st.fetch_and(~WAITER_BIT, std::memory_order_release);
         }
 
-        static bool check_phase_open(void* addr) noexcept {
+        static bool check_phase_open(void* addr, void* user_data) noexcept {
             auto& st = *reinterpret_cast<std::atomic<uint64_t>*>(addr);
-            const uint32_t expected_phase = detail::g_barrier_wait_token;
+            const uint32_t expected_phase = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(user_data));
             uint64_t cur = st.load(std::memory_order_acquire);
             for (;;) {
                 if (static_cast<uint32_t>(cur >> FUTEX_PHASE_SHIFT) != expected_phase || (cur & OPEN_BIT) != 0)
@@ -236,11 +234,9 @@ namespace fast_task {
         }
 
         void wait(arrival_token token) {
-            while (static_cast<uint32_t>(state_.load(std::memory_order_acquire) >> PHASE_SHIFT) == token) {
-                interrupt_unsafe_region region;
-                detail::g_barrier_wait_token = token;
-                futex::wait_on_address(&phase_futex_[token & 1u], &check_phase_open);
-            }
+            void* tok_ctx = reinterpret_cast<void*>(static_cast<uintptr_t>(token));
+            while (static_cast<uint32_t>(state_.load(std::memory_order_acquire) >> PHASE_SHIFT) == token)
+                futex::wait_on_address(&phase_futex_[token & 1u], &check_phase_open, tok_ctx);
         }
 
         void arrive_and_wait() {
@@ -270,9 +266,13 @@ namespace fast_task {
         bool enter_wait(const task& t, enter_state& state, arrival_token token) {
             if (static_cast<uint32_t>(state_.load(std::memory_order_acquire) >> PHASE_SHIFT) != token)
                 return true;
-            interrupt_unsafe_region region;
-            detail::g_barrier_wait_token = token;
-            return futex::enter_wait_on_address(t, &phase_futex_[token & 1u], &check_phase_open, state);
+            return futex::enter_wait_on_address(
+                t,
+                &phase_futex_[token & 1u],
+                &check_phase_open,
+                state,
+                reinterpret_cast<void*>(static_cast<uintptr_t>(token))
+            );
         }
 
 #if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)

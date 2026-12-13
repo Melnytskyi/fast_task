@@ -521,7 +521,7 @@ namespace fast_task::futex {
                 item->waiter = std::move(waiter);
                 bucket_t& bucket = glob.futex_global.get_bucket(item->wait_address);
                 std::unique_lock guard(bucket.lock);
-                if (!item->check_callback || !item->check_callback(item->wait_address)) {
+                if (!item->check_callback || !item->check_callback(item->wait_address, item->check_data)) {
                     make_wait(bucket, item);
                     item->native_wake.store(2, std::memory_order_release);
                     return wake_result::requeued;
@@ -531,7 +531,7 @@ namespace fast_task::futex {
             while (!item->lock_callback(item->wait_address, item->waiter, {item->node_data})) {
                 bucket_t& bucket = glob.futex_global.get_bucket(item->wait_address);
                 std::unique_lock guard(bucket.lock);
-                if (!item->check_callback || !item->check_callback(item->wait_address)) {
+                if (!item->check_callback || !item->check_callback(item->wait_address, item->check_data)) {
                     make_wait(bucket, item);
                     item->native_wake.store(2, std::memory_order_release);
                     return wake_result::requeued;
@@ -802,11 +802,11 @@ namespace fast_task::futex {
 
     static_assert(sizeof(self_remove) <= sizeof(enter_state::data), "self_remove must fit inside enter_state::data");
 
-    void FT_API wait_on_address(void* address, bool (*check_callback)(void*), node_data data) {
+    void FT_API wait_on_address(void* address, bool (*check_callback)(void*, void*), void* user_data, node_data data) {
         bucket_t& bucket = glob.futex_global.get_bucket(address);
         std::unique_lock guard(bucket.lock);
 
-        if (check_callback(address))
+        if (check_callback(address, user_data))
             return;
 
         wait_node_t me;
@@ -838,11 +838,11 @@ namespace fast_task::futex {
         }
     }
 
-    bool FT_API wait_on_address_until(void* address, bool (*check_callback)(void*), fast_task::time_point time_point, node_data data) {
+    bool FT_API wait_on_address_until(void* address, bool (*check_callback)(void*, void*), fast_task::time_point time_point, void* user_data, node_data data) {
         bucket_t& bucket = glob.futex_global.get_bucket(address);
         std::unique_lock guard(bucket.lock);
 
-        if (check_callback(address))
+        if (check_callback(address, user_data))
             return true;
 
         if (fast_task::is_no_deadline(time_point) || fast_task::clock::now() >= time_point)
@@ -892,10 +892,11 @@ namespace fast_task::futex {
     void FT_API unlock_and_wait(
         void* address,
         void (*mark_up_callback)(void* address),
-        bool (*check_callback)(void*),
+        bool (*check_callback)(void*, void*),
         void* lock_address,
         bool (*make_unlock_callback)(void*, bool more_waiters_present),
         bool (*is_unlocked_callback)(void*, bool),
+        void* user_data,
         node_data data
     ) {
         bucket_t& bucket = glob.futex_global.get_bucket(address);
@@ -907,7 +908,7 @@ namespace fast_task::futex {
             waiting_node = extract_one(lock_bucket, lock_address);
         guard.unlock_b1();
 
-        if (check_callback(address)) {
+        if (check_callback(address, user_data)) {
             guard.unlock_b0();
             if (waiting_node)
                 process_wakeups(waiting_node, 1);
@@ -955,11 +956,12 @@ namespace fast_task::futex {
     bool FT_API unlock_and_wait_until(
         void* address,
         void (*mark_up_callback)(void* address),
-        bool (*check_callback)(void*),
+        bool (*check_callback)(void*, void*),
         void* lock_address,
         bool (*make_unlock_callback)(void*, bool more_waiters_present),
         bool (*is_unlocked_callback)(void*, bool),
         fast_task::time_point time_point,
+        void* user_data,
         node_data data
     ) {
         bucket_t& bucket = glob.futex_global.get_bucket(address);
@@ -971,7 +973,7 @@ namespace fast_task::futex {
             waiting_node = extract_one(lock_bucket, lock_address);
         guard.unlock_b1();
 
-        if (check_callback(address)) {
+        if (check_callback(address, user_data)) {
             guard.unlock_b0();
             if (waiting_node)
                 process_wakeups(waiting_node, 1);
@@ -1032,14 +1034,15 @@ namespace fast_task::futex {
     bool FT_API enter_wait_on_address(
         const task& task_obj,
         void* address,
-        bool (*check_callback)(void*),
+        bool (*check_callback)(void*, void*),
         enter_state& state,
+        void* user_data,
         node_data data
     ) {
         bucket_t& bucket = glob.futex_global.get_bucket(address);
         std::lock_guard guard(bucket.lock);
 
-        if (check_callback(address))
+        if (check_callback(address, user_data))
             return true;
 
         wait_node_t* me = state.template use<self_remove>();
@@ -1059,15 +1062,16 @@ namespace fast_task::futex {
     bool FT_API enter_wait_on_address_until(
         const task& task_obj,
         void* address,
-        bool (*check_callback)(void*),
+        bool (*check_callback)(void*, void*),
         enter_state& state,
         fast_task::time_point time_point,
+        void* user_data,
         node_data data
     ) {
         bucket_t& bucket = glob.futex_global.get_bucket(address);
         std::lock_guard guard(bucket.lock);
 
-        if (check_callback(address))
+        if (check_callback(address, user_data))
             return true;
 
         if (fast_task::is_no_deadline(time_point) || fast_task::clock::now() >= time_point) {
@@ -1096,11 +1100,12 @@ namespace fast_task::futex {
         const task& task_obj,
         void* address,
         void (*mark_up_callback)(void* address),
-        bool (*check_callback)(void*),
+        bool (*check_callback)(void*, void*),
         void* lock_address,
         bool (*make_unlock_callback)(void*, bool more_waiters_present),
         bool (*is_unlocked_callback)(void*, bool),
         enter_state& state,
+        void* user_data,
         node_data data
     ) {
         bucket_t& bucket = glob.futex_global.get_bucket(address);
@@ -1113,7 +1118,7 @@ namespace fast_task::futex {
             if (make_unlock_callback(lock_address, ___more_wait_items_on(lock_bucket, lock_address, 1)))
                 waiting_node = extract_one(lock_bucket, lock_address);
             guard.unlock_b1();
-            if (check_callback(address)) {
+            if (check_callback(address, user_data)) {
                 already_ready = true;
             } else {
                 wait_node_t* me = state.template use<self_remove>();
@@ -1140,12 +1145,13 @@ namespace fast_task::futex {
         const task& task_obj,
         void* address,
         void (*mark_up_callback)(void* address),
-        bool (*check_callback)(void*),
+        bool (*check_callback)(void*, void*),
         void* lock_address,
         bool (*make_unlock_callback)(void*, bool more_waiters_present),
         bool (*is_unlocked_callback)(void*, bool mark_request),
         enter_state& state,
         fast_task::time_point time_point,
+        void* user_data,
         node_data data
     ) {
         bucket_t& bucket = glob.futex_global.get_bucket(address);
@@ -1158,7 +1164,7 @@ namespace fast_task::futex {
             if (make_unlock_callback(lock_address, ___more_wait_items_on(lock_bucket, lock_address, 1)))
                 waiting_node = extract_one(lock_bucket, lock_address);
             guard.unlock_b1();
-            if (check_callback(address)) {
+            if (check_callback(address, user_data)) {
                 already_ready = true;
             } else if (fast_task::is_no_deadline(time_point) || fast_task::clock::now() >= time_point) {
                 get_data(task_obj).set_time_end(true);
@@ -1189,16 +1195,17 @@ namespace fast_task::futex {
     bool FT_API enter_wait_on_address_lock(
         const task& task_obj,
         void* address,
-        bool (*check_callback)(void*),
+        bool (*check_callback)(void*, void*),
         bool (*lock_callback)(void*, const task& task_obj, node_data),
         enter_state& state,
+        void* user_data,
         node_data data,
         void (*rollback_callback)(void* address, size_t task_id, node_data) noexcept
     ) {
         bucket_t& bucket = glob.futex_global.get_bucket(address);
         std::unique_lock guard(bucket.lock);
 
-        while (check_callback(address)) {
+        while (check_callback(address, user_data)) {
             if (lock_callback(address, task_obj, data))
                 return true;
         }
@@ -1207,6 +1214,7 @@ namespace fast_task::futex {
         get_data(task_obj).set_awaked(false);
         me->wait_address = address;
         me->check_callback = check_callback;
+        me->check_data = user_data;
         me->lock_callback = lock_callback;
         me->rollback_callback = rollback_callback;
         me->waiter = task_obj;
@@ -1226,17 +1234,18 @@ namespace fast_task::futex {
     bool FT_API enter_wait_on_address_lock_until(
         const task& task_obj,
         void* address,
-        bool (*check_callback)(void*),
+        bool (*check_callback)(void*, void*),
         bool (*lock_callback)(void*, const task& task_obj, node_data),
         enter_state& state,
         fast_task::time_point time_point,
+        void* user_data,
         node_data data,
         void (*rollback_callback)(void* address, size_t task_id, node_data) noexcept
     ) {
         bucket_t& bucket = glob.futex_global.get_bucket(address);
         std::unique_lock guard(bucket.lock);
 
-        while (check_callback(address)) {
+        while (check_callback(address, user_data)) {
             if (lock_callback(address, task_obj, data))
                 return true;
         }
@@ -1250,6 +1259,7 @@ namespace fast_task::futex {
         get_data(task_obj).set_awaked(false);
         me->wait_address = address;
         me->check_callback = check_callback;
+        me->check_data = user_data;
         me->lock_callback = lock_callback;
         me->rollback_callback = rollback_callback;
         me->waiter = task_obj;
@@ -1288,7 +1298,7 @@ namespace fast_task::futex {
             if (!curr)
                 return total_woken;
 
-            if (!first_pass && curr->type == node_type::enter_wait_and_lock && curr->check_callback && !curr->check_callback(address))
+            if (!first_pass && curr->type == node_type::enter_wait_and_lock && curr->check_callback && !curr->check_callback(address, curr->check_data))
                 return total_woken;
 
             wait_node_t *to_wake_head, *to_wake_tail;
@@ -1345,7 +1355,7 @@ namespace fast_task::futex {
                     return total_woken;
                 }
 
-                if (pre_released && curr->type == node_type::enter_wait_and_lock && curr->check_callback && !curr->check_callback(address))
+                if (pre_released && curr->type == node_type::enter_wait_and_lock && curr->check_callback && !curr->check_callback(address, curr->check_data))
                     return total_woken;
 
                 wait_node_t *to_wake_head, *to_wake_tail;
@@ -1409,7 +1419,7 @@ namespace fast_task::futex {
                     break;
                 }
             }
-            if (pre_released && first_match && first_match->type == node_type::enter_wait_and_lock && first_match->check_callback && !first_match->check_callback(address))
+            if (pre_released && first_match && first_match->type == node_type::enter_wait_and_lock && first_match->check_callback && !first_match->check_callback(address, first_match->check_data))
                 return total_woken;
 
             wait_node_t *to_wake_head, *to_wake_tail;

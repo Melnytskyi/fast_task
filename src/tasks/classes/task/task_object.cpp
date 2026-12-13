@@ -319,7 +319,7 @@ namespace fast_task {
             return;
         futex::wait_on_address(
             this,
-            [](void* self) {
+            [](void* self, void*) {
                 return reinterpret_cast<task_object*>(self)->is_ended();
             }
         );
@@ -333,7 +333,7 @@ namespace fast_task {
             return;
         futex::wait_on_address_until(
             this,
-            [](void* self) {
+            [](void* self, void*) {
                 return reinterpret_cast<task_object*>(self)->is_ended();
             },
             time_point
@@ -353,7 +353,7 @@ namespace fast_task {
         return futex::enter_wait_on_address(
             waiter,
             this,
-            [](void* self) {
+            [](void* self, void*) {
                 return reinterpret_cast<task_object*>(self)->is_ended();
             },
             st
@@ -369,7 +369,7 @@ namespace fast_task {
         return futex::enter_wait_on_address_until(
             waiter,
             this,
-            [](void* self) {
+            [](void* self, void*) {
                 return reinterpret_cast<task_object*>(self)->is_ended();
             },
             st,

@@ -87,16 +87,8 @@ psnip_cpu_feature_check(enum PSnipCPUFeature feature) {
 #if defined(PSNIP_CPU_ARCH_X86) || defined(PSNIP_CPU_ARCH_X86_64)
     if ((feature & PSNIP_CPU_FEATURE_CPU_MASK) != PSNIP_CPU_FEATURE_X86)
         return 0;
-#elif defined(PSNIP_CPU_ARCH_ARM) || defined(PSNIP_CPU_ARCH_ARM64)
-    if ((feature & PSNIP_CPU_FEATURE_CPU_MASK) != PSNIP_CPU_FEATURE_ARM)
-        return 0;
-#else
-    return 0;
-#endif
 
     feature = PSnipCPUFeature(feature & ~PSNIP_CPU_FEATURE_CPU_MASK);
-
-#if defined(PSNIP_CPU_ARCH_X86) || defined(PSNIP_CPU_ARCH_X86_64)
     i = (feature >> 16) & 0xff;
     r = (feature >> 8) & 0xff;
     b = (feature) & 0xff;
@@ -106,9 +98,16 @@ psnip_cpu_feature_check(enum PSnipCPUFeature feature) {
 
     return (psnip_cpuinfo[(i * 4) + r] >> b) & 1;
 #elif defined(PSNIP_CPU_ARCH_ARM) || defined(PSNIP_CPU_ARCH_ARM64)
+    if ((feature & PSNIP_CPU_FEATURE_CPU_MASK) != PSNIP_CPU_FEATURE_ARM)
+        return 0;
+
+    feature = PSnipCPUFeature(feature & ~PSNIP_CPU_FEATURE_CPU_MASK);
     b = 1UL << ((feature & 0xff) - 1);
     i = psnip_cpuinfo[(feature >> 0x08) & 0xff];
     return (i & b) == b;
+#else
+    (void)feature;
+    return 0;
 #endif
 }
 

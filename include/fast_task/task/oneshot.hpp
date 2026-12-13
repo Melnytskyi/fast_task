@@ -57,7 +57,7 @@ namespace fast_task {
             return std::launder(reinterpret_cast<T*>(storage_));
         }
 
-        static bool check_ready(void* addr) noexcept {
+        static bool check_ready(void* addr, void*) noexcept {
             auto& st = *reinterpret_cast<std::atomic<uint8_t>*>(addr);
             uint8_t prev = st.fetch_or(WAITER_BIT, std::memory_order_acq_rel);
             return (prev & STATUS_MASK) >= OS_VALUE;

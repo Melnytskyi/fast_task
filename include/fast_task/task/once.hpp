@@ -24,7 +24,7 @@ namespace fast_task {
 
         std::atomic<uint8_t> state_{UNINIT};
 
-        static bool check_ready(void* addr) noexcept {
+        static bool check_ready(void* addr, void*) noexcept {
             auto& st = *reinterpret_cast<std::atomic<uint8_t>*>(addr);
             uint8_t cur = st.load(std::memory_order_acquire);
             for (;;) {

@@ -153,8 +153,8 @@ namespace fast_task {
             return (state & private_values::OWNERSHIP_MASK) == 0;
         }
 
-        static bool read_probe(void* state_address) noexcept;
-        static bool write_probe(void* state_address) noexcept;
+        static bool read_probe(void* state_address, void*) noexcept;
+        static bool write_probe(void* state_address, void*) noexcept;
 
         static size_t wake_writers(private_values& values, size_t count);
         static size_t wake_readers(private_values& values);

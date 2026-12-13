@@ -19,7 +19,7 @@ namespace fast_task {
     constexpr size_t HAS_WAITER = native_thread_data;
 
     namespace {
-        bool mutex_enter_check_callback(void* addr) {
+        bool mutex_enter_check_callback(void* addr, void*) {
             auto& state = *reinterpret_cast<std::atomic_size_t*>(addr);
             size_t cur = state.load(std::memory_order_relaxed);
             while (true) {
@@ -108,7 +108,7 @@ namespace fast_task {
         if ((expected & OWNER_MASK) == self_id)
             return;
         while (true) {
-            futex::wait_on_address(&state, [](void* addr) {
+            futex::wait_on_address(&state, [](void* addr, void*) {
                 auto& state = *reinterpret_cast<std::atomic_size_t*>(addr);
                 size_t cur = state.load(std::memory_order_relaxed);
                 while (true) {
@@ -153,7 +153,7 @@ namespace fast_task {
         while (true) {
             if (!futex::wait_on_address_until(
                     &state,
-                    [](void* addr) {
+                    [](void* addr, void*) {
                         auto& state = *reinterpret_cast<std::atomic_size_t*>(addr);
                         size_t cur = state.load(std::memory_order_relaxed);
                         while (true) {
@@ -238,6 +238,7 @@ namespace fast_task {
             &mutex_enter_check_callback,
             &mutex_enter_lock_callback,
             es,
+            nullptr,
             {0},
             &mutex_enter_rollback_callback
         );
@@ -263,6 +264,7 @@ namespace fast_task {
             &mutex_enter_lock_callback,
             es,
             time_point,
+            nullptr,
             {0},
             &mutex_enter_rollback_callback
         );

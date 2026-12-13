@@ -16,7 +16,7 @@
     #include <tasks/core/execution/executors_local.hpp>
     #include <tasks/core/execution/task_access.hpp>
     #include <tasks/core/runtime/runtime.hpp>
-    #include <tasks/util/native_workers_singleton.hpp>
+    #include <tasks/io/win_io.hpp>
     #include <variant>
     #include <vector>
 
@@ -52,7 +52,7 @@ namespace fast_task::file {
         }
     }
 
-    class FT_API_LOCAL File_ : public util::native_worker_handle {
+    class FT_API_LOCAL File_ : public io::io_request {
         condition_variable awaiters;
         mutex mut;
         file_manager* fm = nullptr;
@@ -62,7 +62,7 @@ namespace fast_task::file {
         bool in_flight = false;
         bool destroy_on_complete = false;
 
-        static void iocp_callback([[maybe_unused]] void*, util::native_worker_handle* overlapped, unsigned long dwBytesTransferred) {
+        static void iocp_callback([[maybe_unused]] void*, io::io_request* overlapped, unsigned long dwBytesTransferred) {
             auto file = static_cast<File_*>(overlapped);
             if (file->overlapped.Internal)
                 file->status_filter((DWORD)file->overlapped.Internal, dwBytesTransferred);
@@ -71,7 +71,7 @@ namespace fast_task::file {
         }
 
         File_(bool buffer_alloc, file_manager* manager, void* handle, char* buffer, uint32_t buffer_size, uint64_t offset)
-            : native_worker_handle(&iocp_callback), fm(manager), handle(handle), buffer_size(buffer_size), offset(offset), is_read(false), required_full(true), buffer_alloc(buffer_alloc) {
+            : io_request(&iocp_callback), fm(manager), handle(handle), buffer_size(buffer_size), offset(offset), is_read(false), required_full(true), buffer_alloc(buffer_alloc) {
             overlapped.Offset = offset & 0xFFFFFFFF;
             overlapped.OffsetHigh = (offset >> 32) & 0xFFFFFFFF;
             if (buffer_alloc) {
@@ -84,7 +84,7 @@ namespace fast_task::file {
         }
 
         File_(file_manager* manager, void* handle, uint32_t buffer_size, uint64_t offset, bool required_full)
-            : native_worker_handle(&iocp_callback), fm(manager), handle(handle), buffer_size(buffer_size), offset(offset), is_read(true), required_full(required_full), buffer_alloc(true) {
+            : io_request(&iocp_callback), fm(manager), handle(handle), buffer_size(buffer_size), offset(offset), is_read(true), required_full(required_full), buffer_alloc(true) {
             overlapped.Offset = offset & 0xFFFFFFFF;
             overlapped.OffsetHigh = (offset >> 32) & 0xFFFFFFFF;
 
@@ -92,7 +92,7 @@ namespace fast_task::file {
         }
 
         File_(file_manager* manager, void* handle, char* buffer, uint32_t buffer_size, uint64_t offset, bool required_full)
-            : native_worker_handle(&iocp_callback), fm(manager), handle(handle), buffer_size(buffer_size), offset(offset), is_read(true), required_full(required_full), buffer_alloc(false) {
+            : io_request(&iocp_callback), fm(manager), handle(handle), buffer_size(buffer_size), offset(offset), is_read(true), required_full(required_full), buffer_alloc(false) {
             overlapped.Offset = offset & 0xFFFFFFFF;
             overlapped.OffsetHigh = (offset >> 32) & 0xFFFFFFFF;
 
@@ -153,18 +153,33 @@ namespace fast_task::file {
             if (should_cancel) {
                 if (CancelIoEx(handle, &overlapped))
                     return;
-                fast_task::unique_lock lock(mut);
-                if (fullifed)
-                    return;
-                fullifed = true;
-                if (awaiter) {
-                    if (is_read && !required_full)
-                        awaiter.end_dummy([&](auto) {});
-                    else
-                        awaiter.end_dummy([&](auto data) { ((completion_struct*)data)->error = io_errors::operation_canceled; });
+                const DWORD cancel_err = GetLastError();
+                bool was_in_flight = false;
+                bool should_delete = false;
+                file_manager* mgr = fm;
+                const bool read_short = is_read && !required_full;
+                {
+                    fast_task::unique_lock lock(mut);
+                    if (fullifed)
+                        return;
+                    if (in_flight && cancel_err == ERROR_NOT_FOUND)
+                        return;
+                    was_in_flight = in_flight;
+                    in_flight = false;
+                    should_delete = destroy_on_complete;
+                    old_awaiter = std::move(awaiter);
+                    if (old_awaiter && !read_short)
+                        old_awaiter.access_dummy([&](auto data) { ((completion_struct*)data)->error = io_errors::operation_canceled; });
+                    fullifed = true;
+                    awaiters.notify_all();
                 }
-                awaiters.notify_all();
-                old_awaiter = std::move(awaiter);
+                if (should_delete)
+                    delete this;
+                if (was_in_flight && mgr)
+                    file_manager_end_op(mgr);
+                if (old_awaiter)
+                    old_awaiter.end_dummy([](auto) {});
+                old_awaiter = nullptr;
             }
         }
 
@@ -178,57 +193,64 @@ namespace fast_task::file {
             bool was_in_flight = false;
             bool should_delete = false;
             file_manager* mgr = fm;
+            char* buf_ptr = buffer;
+            uint32_t bytes = fullifed_bytes;
+            const bool read_op = is_read;
             task old_awaiter;
             {
                 fast_task::unique_lock lock(mut);
                 was_in_flight = in_flight;
                 in_flight = false;
-                fullifed = true;
-                if (awaiter) {
-                    if (is_read)
-                        awaiter.end_dummy([&](auto data) { auto tt = (completion_struct*)data; tt->completed_bytes = fullifed_bytes; tt->data = buffer; });
-                    else
-                        awaiter.end_dummy([&](auto data) { auto tt = (completion_struct*)data; tt->completed_bytes = fullifed_bytes; });
-                }
-                awaiters.notify_all();
                 should_delete = destroy_on_complete;
                 old_awaiter = std::move(awaiter);
+                if (old_awaiter) {
+                    if (read_op)
+                        old_awaiter.access_dummy([&](auto data) { auto tt = (completion_struct*)data; tt->completed_bytes = bytes; tt->data = buf_ptr; });
+                    else
+                        old_awaiter.access_dummy([&](auto data) { auto tt = (completion_struct*)data; tt->completed_bytes = bytes; });
+                }
+                fullifed = true;
+                awaiters.notify_all();
             }
-            old_awaiter = nullptr;
             if (should_delete)
                 delete this;
             if (was_in_flight && mgr)
                 file_manager_end_op(mgr);
+            if (old_awaiter)
+                old_awaiter.end_dummy([](auto) {});
+            old_awaiter = nullptr;
         }
 
         void exception(io_errors e) {
             bool was_in_flight = false;
             bool should_delete = false;
             file_manager* mgr = fm;
+            char* buf_ptr = buffer;
+            uint32_t bytes = fullifed_bytes;
             task old_awaiter;
             {
                 fast_task::unique_lock lock(mut);
                 was_in_flight = in_flight;
                 in_flight = false;
-                fullifed = true;
-                if (awaiter) {
-                    if (fullifed_bytes) {
-                        if (is_read)
-                            awaiter.end_dummy([&](auto data) { auto tt = (completion_struct*)data; tt->completed_bytes = fullifed_bytes; tt->data = buffer; tt->error = e; });
-                        else
-                            awaiter.end_dummy([&](auto data) { auto tt = (completion_struct*)data; tt->completed_bytes = fullifed_bytes; tt->error = e; });
-                    } else
-                        awaiter.end_dummy([&](auto data) { auto tt = (completion_struct*)data; tt->error = e; });
-                }
-                awaiters.notify_all();
                 should_delete = destroy_on_complete;
                 old_awaiter = std::move(awaiter);
+                if (old_awaiter) {
+                    if (bytes) {
+                        old_awaiter.access_dummy([&](auto data) { auto tt = (completion_struct*)data; tt->completed_bytes = bytes; tt->data = buf_ptr; tt->error = e; });
+                    } else {
+                        old_awaiter.access_dummy([&](auto data) { auto tt = (completion_struct*)data; tt->error = e; });
+                    }
+                }
+                fullifed = true;
+                awaiters.notify_all();
             }
-            old_awaiter = nullptr;
             if (should_delete)
                 delete this;
             if (was_in_flight && mgr)
                 file_manager_end_op(mgr);
+            if (old_awaiter)
+                old_awaiter.end_dummy([](auto) {});
+            old_awaiter = nullptr;
         }
 
         void readed(uint32_t len) {
@@ -563,7 +585,7 @@ namespace fast_task::file {
                     return "FileException, Unknown error";
                 }
             }
-            util::native_workers_singleton::register_handle(ptr->_handle, ptr.get());
+            io::register_handle(ptr->_handle, ptr.get());
             if (flags.at_end)
                 ptr->seek_pos(0, pointer_offset::end);
             return ptr.release();

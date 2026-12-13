@@ -20,6 +20,7 @@
 #include <tasks/core/runtime/hdi.hpp>
 #include <tasks/core/runtime/pool_manager.hpp>
 #include <tasks/core/runtime/stw.hpp>
+#include <tasks/io/io_reactor.hpp>
 #include <tasks/util/macro.hpp>
 
 namespace fast_task {
@@ -48,6 +49,7 @@ namespace fast_task {
         runtime_allocators allocators;
         no_tasks_state no_tasks;
 
+        io::io_reactor_context io;
         driver_context driver;
         pool_manager pools;
 

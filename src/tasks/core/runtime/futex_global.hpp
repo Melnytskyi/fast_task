@@ -47,7 +47,7 @@ namespace fast_task {
 
             union {
                 void* next_wait_addr;
-                bool (*check_callback)(void*);
+                bool (*check_callback)(void*, void*);
             };
 
             union {
@@ -56,6 +56,7 @@ namespace fast_task {
             };
 
             void (*rollback_callback)(void* address, size_t task_id, futex::node_data) noexcept = nullptr;
+            void* check_data = nullptr;
         };
 
         struct alignas(hardware_destructive_interference_size) bucket {

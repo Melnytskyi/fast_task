@@ -25,26 +25,28 @@ namespace fast_task::futex {
         bool is_native;
     };
 
-    void FT_API wait_on_address(void* address, bool (*check_callback)(void* address), node_data key = {0});
-    bool FT_API wait_on_address_until(void* address, bool (*check_callback)(void* address), fast_task::time_point time_point, node_data key = {0});
+    void FT_API wait_on_address(void* address, bool (*check_callback)(void* address, void* user_data), void* user_data = nullptr, node_data key = {0});
+    bool FT_API wait_on_address_until(void* address, bool (*check_callback)(void* address, void* user_data), fast_task::time_point time_point, void* user_data = nullptr, node_data key = {0});
 
     void FT_API unlock_and_wait(
         void* address,
         void (*mark_up_callback)(void* address),
-        bool (*check_callback)(void* address),
+        bool (*check_callback)(void* address, void* user_data),
         void* lock_address,
         bool (*make_unlock_callback)(void* lock_address, bool more_waiters_present),
         bool (*is_unlocked_callback)(void* lock_address, bool mark_request),
+        void* user_data = nullptr,
         node_data key = {0}
     );
     bool FT_API unlock_and_wait_until(
         void* address,
         void (*mark_up_callback)(void* address),
-        bool (*check_callback)(void* address),
+        bool (*check_callback)(void* address, void* user_data),
         void* lock_address,
         bool (*make_unlock_callback)(void* lock_address, bool more_waiters_present),
         bool (*is_unlocked_callback)(void* lock_address, bool mark_request),
         fast_task::time_point time_point,
+        void* user_data = nullptr,
         node_data key = {0}
     );
 
@@ -94,55 +96,60 @@ namespace fast_task::futex {
         return wake_and_requeue_on_address(address, count, SIZE_MAX);
     }
 
-    bool FT_API enter_wait_on_address(const task& task_obj, void* address, bool (*check_callback)(void* address), enter_state& state, node_data key = {0});
+    bool FT_API enter_wait_on_address(const task& task_obj, void* address, bool (*check_callback)(void* address, void* user_data), enter_state& state, void* user_data = nullptr, node_data key = {0});
     bool FT_API enter_wait_on_address_until(
         const task& task_obj,
         void* address,
-        bool (*check_callback)(void* address),
+        bool (*check_callback)(void* address, void* user_data),
         enter_state& state,
         fast_task::time_point time_point,
+        void* user_data = nullptr,
         node_data key = {0}
     );
     bool FT_API enter_unlock_and_wait(
         const task& task_obj,
         void* address,
         void (*mark_up_callback)(void* address),
-        bool (*check_callback)(void* address),
+        bool (*check_callback)(void* address, void* user_data),
         void* lock_address,
         bool (*make_unlock_callback)(void* lock_address, bool more_waiters_present),
         bool (*is_unlocked_callback)(void* lock_address, bool mark_request),
         enter_state& state,
+        void* user_data = nullptr,
         node_data key = {0}
     );
     bool FT_API enter_unlock_and_wait_until(
         const task& task_obj,
         void* address,
         void (*mark_up_callback)(void* address),
-        bool (*check_callback)(void* address),
+        bool (*check_callback)(void* address, void* user_data),
         void* lock_address,
         bool (*make_unlock_callback)(void* lock_address, bool more_waiters_present),
         bool (*is_unlocked_callback)(void* lock_address, bool mark_request),
         enter_state& state,
         fast_task::time_point time_point,
+        void* user_data = nullptr,
         node_data key = {0}
     );
 
     bool FT_API enter_wait_on_address_lock(
         const task& task_obj,
         void* address,
-        bool (*check_callback)(void* address),
+        bool (*check_callback)(void* address, void* user_data),
         bool (*lock_callback)(void* address, const task& task_obj, node_data),
         enter_state& state,
+        void* user_data = nullptr,
         node_data key = {0},
         void (*rollback_callback)(void* address, size_t task_id, node_data) noexcept = nullptr
     );
     bool FT_API enter_wait_on_address_lock_until(
         const task& task_obj,
         void* address,
-        bool (*check_callback)(void* address),
+        bool (*check_callback)(void* address, void* user_data),
         bool (*lock_callback)(void* address, const task& task_obj, node_data),
         enter_state& state,
         fast_task::time_point time_point,
+        void* user_data = nullptr,
         node_data key = {0},
         void (*rollback_callback)(void* address, size_t task_id, node_data) noexcept = nullptr
     );

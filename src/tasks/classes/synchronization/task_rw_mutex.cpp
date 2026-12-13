@@ -12,7 +12,7 @@
 #include <tasks/core/runtime/debug_objects.hpp>
 
 namespace fast_task {
-    bool rw_mutex::read_probe(void* state_address) noexcept {
+    bool rw_mutex::read_probe(void* state_address, void*) noexcept {
         private_values& values = values_of(state_address);
         uint64_t state = values.state.load(std::memory_order_relaxed);
         if (reader_can_acquire(state))
@@ -22,7 +22,7 @@ namespace fast_task {
         return reader_can_acquire(state);
     }
 
-    bool rw_mutex::write_probe(void* state_address) noexcept {
+    bool rw_mutex::write_probe(void* state_address, void*) noexcept {
         private_values& values = values_of(state_address);
         uint64_t state = values.state.load(std::memory_order_relaxed);
         if (writer_can_acquire(state))
@@ -132,6 +132,7 @@ namespace fast_task {
             futex::wait_on_address(
                 &values.state,
                 &rw_mutex::read_probe,
+                nullptr,
                 {private_values::READER_KEY}
             );
         }
@@ -161,6 +162,7 @@ namespace fast_task {
                     &values.state,
                     &rw_mutex::read_probe,
                     time_point,
+                    nullptr,
                     {private_values::READER_KEY}
                 ))
                 return false;
@@ -224,6 +226,7 @@ namespace fast_task {
             futex::wait_on_address(
                 &values.state,
                 &rw_mutex::write_probe,
+                nullptr,
                 {private_values::WRITER_KEY}
             );
         }
@@ -269,6 +272,7 @@ namespace fast_task {
                     &values.state,
                     &rw_mutex::write_probe,
                     time_point,
+                    nullptr,
                     {private_values::WRITER_KEY}
                 )) {
                 cleanup_timed_out_write_waiter();
@@ -381,6 +385,7 @@ namespace fast_task {
             &rw_mutex::read_probe,
             lock_cb,
             state,
+            nullptr,
             {private_values::READER_KEY},
             [](void* addr, size_t, futex::node_data) noexcept { rw_mutex::read_rollback_cb(addr); }
         );
@@ -422,6 +427,7 @@ namespace fast_task {
             lock_cb,
             state,
             time_point,
+            nullptr,
             {private_values::READER_KEY},
             [](void* addr, size_t, futex::node_data) noexcept { rw_mutex::read_rollback_cb(addr); }
         );
@@ -465,6 +471,7 @@ namespace fast_task {
             &rw_mutex::write_probe,
             lock_cb,
             state,
+            nullptr,
             {private_values::WRITER_KEY},
             [](void* addr, size_t tid, futex::node_data) noexcept { rw_mutex::write_rollback_cb(addr, tid); }
         );
@@ -510,6 +517,7 @@ namespace fast_task {
             lock_cb,
             state,
             time_point,
+            nullptr,
             {private_values::WRITER_KEY},
             [](void* addr, size_t tid, futex::node_data) noexcept { rw_mutex::write_rollback_cb(addr, tid); }
         );

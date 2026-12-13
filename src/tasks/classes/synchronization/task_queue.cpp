@@ -71,7 +71,7 @@ namespace fast_task {
             virtual ~redefine_start_queue() = default;
         };
 
-        bool queue_wait_check_callback(void* addr) {
+        bool queue_wait_check_callback(void* addr, void*) {
             return reinterpret_cast<std::atomic_uint8_t*>(addr)->load(std::memory_order_acquire) == 0;
         }
     }

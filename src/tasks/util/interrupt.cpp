@@ -18,7 +18,6 @@
 #include <tasks/core/execution/task_access.hpp>
 #include <tasks/core/runtime/runtime.hpp>
 #include <tasks/util/interrupt.hpp>
-#include <tasks/util/native_workers_singleton.hpp>
 
 #ifdef FT_ENABLE_PREEMPTIVE_SCHEDULER
     #if PLATFORM_WINDOWS

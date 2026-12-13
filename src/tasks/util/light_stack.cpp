@@ -42,9 +42,9 @@ size_t page_size = []() {
 namespace fast_task {
     stack_context create_stack(size_t size) {
         const size_t guard_page_size = page_size * FT_GUARD_PAGE_COUNT;
-        const size_t init_commit_size = page_size * 3;
-        const size_t min_stack_size = init_commit_size + guard_page_size;
+        const size_t min_stack_size = page_size * 3 + guard_page_size;
         size = std::max(size, min_stack_size);
+        const size_t init_commit_size = std::min(size - guard_page_size, page_size * 16);
 
         void* vp = ::VirtualAlloc(0, size, MEM_RESERVE, PAGE_READWRITE);
         if (!vp)

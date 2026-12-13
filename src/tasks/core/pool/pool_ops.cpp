@@ -8,7 +8,7 @@
 #include <stdexcept>
 #include <thread>
 
-#include <tasks/util/native_workers_singleton.hpp>
+#include <tasks/io/io_reactor.hpp>
 
 #include <tasks/core/execution/context_impl.hpp>
 #include <tasks/core/execution/executor_wake.hpp>
@@ -529,7 +529,7 @@ namespace fast_task {
                 auto& b2 = b2_h.get();
                 if (glob.driver.polling.load(std::memory_order_acquire) ||
                     !glob.timing.wheel.empty_of_live_timers() ||
-                    util::native_workers_singleton::has_active_or_pending_io())
+                    io::io_reactor::has_active_or_pending_io())
                     return false;
                 if (!sample_busy(b1))
                     return false;
@@ -541,7 +541,7 @@ namespace fast_task {
 
                     if (glob.driver.polling.load(std::memory_order_acquire) ||
                         !glob.timing.wheel.empty_of_live_timers() ||
-                        util::native_workers_singleton::has_active_or_pending_io())
+                        io::io_reactor::has_active_or_pending_io())
                         return false;
                     if (base.ops.queue.pending(base) != 0 || base.ops.executors.any_work(base))
                         return false;
@@ -1425,7 +1425,7 @@ namespace fast_task {
                         const bool timer_due =
                             glob.timing.enabled.load(std::memory_order_acquire) &&
                             glob.timing.wheel.next_deadline() <= fast_task::clock::now();
-                        if (timer_due || util::native_workers_singleton::has_ready_work())
+                        if (timer_due || io::io_reactor::has_ready_work())
                             glob.driver.poll(nullptr);
                         if (pool.runtime.paused.load(std::memory_order_acquire) &&
                             !pool.runtime.stop_requested.load(std::memory_order_acquire) &&
@@ -1656,7 +1656,7 @@ namespace fast_task {
                              glob.timing.wheel.next_deadline() <= fast_task::clock::now());
 
                         if (has_runnable() || pool.work_event.current_epoch() != work_epoch) {
-                            if (timer_due || util::native_workers_singleton::has_ready_work())
+                            if (timer_due || io::io_reactor::has_ready_work())
                                 glob.driver.poll(&loc);
                             driver_guard.unlock();
                             std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -1665,7 +1665,7 @@ namespace fast_task {
                             continue;
                         }
 
-                        if (timer_due || util::native_workers_singleton::has_ready_work())
+                        if (timer_due || io::io_reactor::has_ready_work())
                             glob.driver.poll(&loc);
 
                         if (has_runnable() || pool.work_event.current_epoch() != work_epoch) {

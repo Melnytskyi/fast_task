@@ -14,7 +14,7 @@
 #include <tasks/core/runtime/debug_objects.hpp>
 #include <tasks/core/runtime/runtime.hpp>
 #include <tasks/util/cpu_topology.hpp>
-#include <tasks/util/native_workers_singleton.hpp>
+#include <tasks/io/io_reactor.hpp>
 
 namespace fast_task::scheduler {
 
@@ -30,7 +30,7 @@ namespace fast_task::scheduler {
                 auto next = glob.timing.wheel.next_deadline();
                 auto res = next < limit ? next : limit;
                 if (!glob.driver.parked.load(std::memory_order_acquire) &&
-                    util::native_workers_singleton::has_active_or_pending_io()) {
+                    io::io_reactor::has_active_or_pending_io()) {
                     auto backstop = fast_task::clock::now() + std::chrono::milliseconds(10);
                     if (backstop < res)
                         res = backstop;
@@ -377,7 +377,7 @@ namespace fast_task::scheduler {
                     (((!polled_driver || glob.driver.handoff_epoch.load(std::memory_order_seq_cst) != handoff_seq) &&
                       glob.driver.driver_needed() && driver_claimable(&local)) ||
                      bounded_wait_deadline(time_point) < wait_deadline ||
-                     util::native_workers_singleton::has_ready_work()))
+                     io::io_reactor::has_ready_work()))
                     return true;
                 return false;
             };
@@ -438,7 +438,7 @@ namespace fast_task::scheduler {
                     (((!polled_driver || glob.driver.handoff_epoch.load(std::memory_order_seq_cst) != handoff_seq) &&
                       glob.driver.driver_needed() && driver_claimable(&local)) ||
                      bounded_wait_deadline(time_point) < wait_deadline ||
-                     util::native_workers_singleton::has_ready_work()))
+                     io::io_reactor::has_ready_work()))
                     return true;
                 return false;
             };

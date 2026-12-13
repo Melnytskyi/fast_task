@@ -1,0 +1,157 @@
+// Copyright Danyil Melnytskyi 2024-Present
+//
+// Distributed under the Boost Software License, Version 1.0.
+// (See accompanying file LICENSE or copy at
+// http://www.boost.org/LICENSE_1_0.txt)
+
+#ifndef _WIN32
+
+#include <algorithm>
+#include <cerrno>
+#include <sys/stat.h>
+#include <sys/uio.h>
+#include <system_error>
+#include <unistd.h>
+
+#include <tasks/io/linux/linux_state.hpp>
+
+namespace fast_task::io::detail {
+    namespace {
+        void file_pool_worker_loop(linux_io_backend& base, file_pool_state& fp) {
+            for (;;) {
+                io_request* h = nullptr;
+                {
+                    std::unique_lock<std::mutex> lk(fp.mtx);
+                    fp.cv.wait(lk, [&] {
+                        return fp.stop || !fp.queue.empty();
+                    });
+                    if (fp.stop && fp.queue.empty())
+                        return;
+                    h = fp.queue.front();
+                    fp.queue.pop_front();
+                }
+
+                int32_t res = 0;
+                if (linux_io_access::cancel_requested(h).load(std::memory_order_acquire)) {
+                    res = -ECANCELED;
+                } else {
+                    auto& req = linux_io_access::data(h);
+                    const int fd = req.fd;
+                    const uint64_t off = req.offset;
+                    const uint32_t len = req.b.len;
+                    if (req.opcode == operations::read) {
+                        void* buf = const_cast<void*>(req.b.buf);
+                        ssize_t n;
+                        do {
+                            n = (off == UINT64_MAX)
+                                    ? ::read(fd, buf, len)
+                                    : ::pread(fd, buf, len, static_cast<off_t>(off));
+                        } while (n < 0 && errno == EINTR);
+                        res = (n >= 0) ? static_cast<int32_t>(n) : -errno;
+                    } else {
+                        const void* buf = req.b.buf;
+                        ssize_t n;
+                        if (off == UINT64_MAX) {
+                            struct iovec iov{const_cast<void*>(buf), len};
+                            do {
+                                n = ::pwritev2(fd, &iov, 1, -1, RWF_APPEND);
+                            } while (n < 0 && errno == EINTR);
+                            if (n < 0 && (errno == ENOTSUP || errno == EOPNOTSUPP || errno == ENOSYS || errno == EINVAL)) {
+                                res = fallback_append_write(base, fd, buf, len);
+                            } else {
+                                res = (n >= 0) ? static_cast<int32_t>(n) : -errno;
+                            }
+                        } else {
+                            do {
+                                n = ::pwrite(fd, buf, len, static_cast<off_t>(off));
+                            } while (n < 0 && errno == EINTR);
+                            res = (n >= 0) ? static_cast<int32_t>(n) : -errno;
+                        }
+                    }
+                }
+
+                {
+                    std::lock_guard<std::mutex> clk(fp.comp_mtx);
+                    fp.completions.push_back({h, res});
+                    fp.ready_completions.fetch_add(1, std::memory_order_release);
+                }
+                wake_eventfd(base.wakeup_eventfd);
+                if (!reactor_context().stopped.load(std::memory_order_acquire))
+                    fast_task::util::driver_notify_io_submission();
+            }
+        }
+    }
+
+    void file_pool_submit(linux_io_backend& base, file_pool_state& fp, io_request* handle) {
+        {
+            std::lock_guard<std::mutex> lk(fp.mtx);
+            if (fp.stop)
+                throw std::system_error(ECANCELED, std::generic_category(), "file IO pool stopped");
+            if (!fp.started) {
+                const unsigned nthreads = std::clamp(
+                    static_cast<unsigned>(fast_task::native::thread::hardware_concurrency()),
+                    2u,
+                    4u
+                );
+                fp.started = true;
+                try {
+                    fp.threads.reserve(nthreads);
+                    for (unsigned i = 0; i < nthreads; ++i) {
+                        fp.threads.emplace_back([&base, &fp]() {
+                            file_pool_worker_loop(base, fp);
+                        });
+                    }
+                } catch (...) {
+                    fp.stop = true;
+                    fp.cv.notify_all();
+                    throw;
+                }
+            }
+            fp.queue.push_back(handle);
+        }
+        fp.cv.notify_one();
+    }
+
+    bool file_pool_try_cancel(file_pool_state& fp, io_request* target) noexcept {
+        std::lock_guard<std::mutex> lk(fp.mtx);
+        for (auto it = fp.queue.begin(); it != fp.queue.end(); ++it) {
+            if (*it == target) {
+                fp.queue.erase(it);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool file_pool_drain_completions(file_pool_state& fp, void (*complete_fn)(io_request*, int32_t, uint32_t)) {
+        std::vector<completed_file_op> batch;
+        {
+            std::lock_guard<std::mutex> lk(fp.comp_mtx);
+            if (fp.completions.empty())
+                return false;
+            batch.swap(fp.completions);
+            fp.ready_completions.store(0, std::memory_order_release);
+        }
+        for (const auto& item : batch)
+            complete_fn(item.handle, item.res, 0);
+        return true;
+    }
+
+    void file_pool_shutdown(file_pool_state& fp) noexcept {
+        {
+            std::lock_guard<std::mutex> lk(fp.mtx);
+            if (fp.started)
+                fp.stop = true;
+        }
+        fp.cv.notify_all();
+        for (auto& t : fp.threads) {
+            if (t.joinable())
+                t.join();
+        }
+        fp.threads.clear();
+        fp.completions.clear();
+        fp.queue.clear();
+    }
+}
+
+#endif /* !_WIN32 */

@@ -16,6 +16,7 @@
     #include <fast_task/net.hpp>
     #include <fcntl.h>
     #include <mutex>
+    #include <poll.h>
 
     #include <fast_task/task/scheduler.hpp>
     #include <tasks/core/execution/context_switch.hpp>
@@ -23,7 +24,8 @@
     #include <tasks/core/execution/worker.hpp>
     #include <tasks/core/pool/router.hpp>
     #include <tasks/core/runtime/runtime.hpp>
-    #include <tasks/util/native_workers_singleton.hpp>
+    #include <tasks/io/io_reactor.hpp>
+    #include <tasks/io/linux_io.hpp>
 
 namespace fast_task::net {
     std::atomic<bool> inited{false};
@@ -240,7 +242,7 @@ namespace fast_task::net {
             if (glob.driver.driver_lock.try_lock()) {
                 std::unique_lock<fast_task::native::spin_lock> dguard(glob.driver.driver_lock, std::adopt_lock);
                 if (!w.is_done())
-                    util::native_workers_singleton::poll_all(1);
+                    io::io_reactor::poll_all(1);
                 dguard.unlock();
                 if (glob.driver.driver_needed())
                     glob.driver.wake_existing_driver_no_spawn();
@@ -250,7 +252,7 @@ namespace fast_task::net {
         }
     }
 
-    struct FT_API_LOCAL native_state : public util::native_worker_handle {
+    struct FT_API_LOCAL native_state : public io::io_request {
         task awaiting_task;
         int32_t* out_processed_bytes = nullptr;
         native_waiter* waiter = nullptr;
@@ -258,27 +260,27 @@ namespace fast_task::net {
         int error = 0;
         std::atomic<bool> cancelled_by_dtor{false};
 
-        native_state(util::native_worker_callback cb)
-            : util::native_worker_handle(cb) {
+        native_state(io::io_callback cb)
+            : io::io_request(cb) {
         }
 
         void cancel_and_wait() noexcept {
             if (is_in_flight()) {
                 cancelled_by_dtor.store(true, std::memory_order_release);
-                util::native_worker_handle cancel_req(nullptr);
+                io::io_request cancel_req(nullptr);
                 try {
                     auto* loc = get_loc();
                     if (loc && loc->is_task_thread)
-                        util::native_workers_singleton::post_cancel_handle(&cancel_req, this);
+                        io::post_cancel_handle(&cancel_req, this);
                     else
-                        util::native_workers_singleton::post_cancel_handle_no_spawn(&cancel_req, this);
+                        io::post_cancel_handle_no_spawn(&cancel_req, this);
                 } catch (...) {
                     return;
                 }
                 while (is_in_flight() || cancel_req.is_in_flight()) {
                     if (glob.driver.driver_lock.try_lock()) {
                         std::unique_lock<fast_task::native::spin_lock> dguard(glob.driver.driver_lock, std::adopt_lock);
-                        util::native_workers_singleton::poll_all(1);
+                        io::io_reactor::poll_all(1);
                         dguard.unlock();
                         if (glob.driver.driver_needed())
                             glob.driver.wake_existing_driver_no_spawn();
@@ -325,10 +327,10 @@ namespace fast_task::net {
 
     namespace {
         template <bool RequireTaskForOutBytes>
-        void net_iocp_callback(util::native_worker_handle* overlap, int32_t res, uint32_t) {
+        void net_iocp_callback(io::io_request* overlap, int32_t res, uint32_t) {
             auto state = static_cast<native_state*>(overlap);
             if (state->cancelled_by_dtor.load(std::memory_order_acquire)) {
-                if (state->opcode() == util::operations::accept && res >= 0)
+                if (state->is_accept() && res >= 0)
                     ::close(res);
                 state->awaiting_task = nullptr;
                 auto* w = state->waiter;
@@ -358,16 +360,16 @@ namespace fast_task::net {
             }
         }
 
-        util::native_worker_callback socket_completion_mgr() noexcept {
+        io::io_callback socket_completion_mgr() noexcept {
             return &net_iocp_callback<true>;
         }
 
-        util::native_worker_callback common_net_completion_mgr() noexcept {
+        io::io_callback common_net_completion_mgr() noexcept {
             return &net_iocp_callback<false>;
         }
 
         template <class HandlePtr, class PrepFn>
-        void close_fd_sync(HandlePtr& handle, util::native_worker_callback mgr, PrepFn&& prep_fd) {
+        void close_fd_sync(HandlePtr& handle, io::io_callback mgr, PrepFn&& prep_fd) {
             if (!handle)
                 return;
             int fd = handle->detach_socket();
@@ -380,17 +382,17 @@ namespace fast_task::net {
             try {
                 if (loc && loc->is_task_thread) {
                     ns.awaiting_task = loc->curr_task;
-                    util::native_workers_singleton::post_close(&ns, fd);
+                    io::post_close(&ns, fd);
                     swapCtx();
                 } else {
                     native_waiter w;
                     ns.waiter = &w;
-                    util::native_workers_singleton::post_close_no_spawn(&ns, fd);
+                    io::post_close_no_spawn(&ns, fd);
                     wait_native_io(w);
                 }
             } catch (...) {
                 if (!ns.is_in_flight()) {
-                    util::native_workers_singleton::cleanup_fd(fd);
+                    io::cleanup_fd(fd);
                     ::close(fd);
                 }
                 throw;
@@ -407,7 +409,7 @@ namespace fast_task::net {
         ~manager() {
             int fd = sock.exchange(INVALID_SOCKET, std::memory_order_acq_rel);
             if (fd != INVALID_SOCKET) {
-                util::native_workers_singleton::cleanup_fd(fd);
+                io::cleanup_fd(fd);
                 ::close(fd);
             }
         }
@@ -818,7 +820,7 @@ namespace fast_task::net {
         std::optional<tcp_socket>* out_socket = nullptr;
         sockaddr_storage dest_addr{};
 
-        connect_state(util::native_worker_callback mgr, std::optional<tcp_socket>* out, const address& ip_port)
+        connect_state(io::io_callback mgr, std::optional<tcp_socket>* out, const address& ip_port)
             : native_state(mgr), out_socket(out) {
             memcpy(&dest_addr, ip_port.get_data(), sizeof(dest_addr));
             on_complete = [](void* base) {
@@ -848,7 +850,7 @@ namespace fast_task::net {
         new_sock.handle = std::move(mgr);
         res = std::move(new_sock);
 
-        util::native_workers_singleton::post_connect(&n_state, clientSocket, (sockaddr*)&n_state.dest_addr, sizeof(n_state.dest_addr));
+        io::post_connect(&n_state, clientSocket, (sockaddr*)&n_state.dest_addr, sizeof(n_state.dest_addr));
         return false;
     }
 
@@ -872,7 +874,7 @@ namespace fast_task::net {
         new_sock.handle = std::move(mgr);
         res = std::move(new_sock);
 
-        util::native_workers_singleton::post_fast_connect(&n_state, clientSocket, (sockaddr*)&n_state.dest_addr, sizeof(n_state.dest_addr), data, size);
+        io::post_fast_connect(&n_state, clientSocket, (sockaddr*)&n_state.dest_addr, sizeof(n_state.dest_addr), data, size);
         return false;
     }
 
@@ -885,7 +887,7 @@ namespace fast_task::net {
         auto& n_state = *state.use<native_state>(socket_completion_mgr());
         n_state.awaiting_task = t;
         n_state.out_processed_bytes = &bytes_read;
-        util::native_workers_singleton::post_recv(&n_state, handle->get_socket(), data.data(), data.size(), 0);
+        io::post_recv(&n_state, handle->get_socket(), data.data(), data.size(), 0);
         return false;
     }
 
@@ -897,7 +899,7 @@ namespace fast_task::net {
             struct iovec* bufs = nullptr;
             bool uses_heap = false;
 
-            recvv_state(util::native_worker_callback mgr) : native_state(mgr) {
+            recvv_state(io::io_callback mgr) : native_state(mgr) {
                 on_complete = [](void* base) {
                     auto s = static_cast<recvv_state*>(base);
                     if (s->uses_heap) {
@@ -942,7 +944,7 @@ namespace fast_task::net {
 
         n_state.awaiting_task = t;
         n_state.out_processed_bytes = &bytes_read;
-        util::native_workers_singleton::post_readv(&n_state, handle->get_socket(), n_state.bufs, buf_count, 0);
+        io::post_readv(&n_state, handle->get_socket(), n_state.bufs, buf_count, 0);
         return false;
     }
 
@@ -955,7 +957,7 @@ namespace fast_task::net {
         auto& ns = *state.use<native_state>(socket_completion_mgr());
         ns.awaiting_task = t;
         ns.out_processed_bytes = &bytes_sent;
-        util::native_workers_singleton::post_send(&ns, handle->get_socket(), (char*)data.data(), data.size(), 0);
+        io::post_send(&ns, handle->get_socket(), (char*)data.data(), data.size(), 0);
         return false;
     }
 
@@ -967,7 +969,7 @@ namespace fast_task::net {
             struct iovec* bufs = nullptr;
             bool uses_heap = false;
 
-            sendv_state(util::native_worker_callback mgr) : native_state(mgr) {
+            sendv_state(io::io_callback mgr) : native_state(mgr) {
                 on_complete = [](void* base) {
                     auto s = static_cast<sendv_state*>(base);
                     if (s->uses_heap) {
@@ -1012,7 +1014,7 @@ namespace fast_task::net {
 
         n_state.awaiting_task = t;
         n_state.out_processed_bytes = &bytes_sent;
-        util::native_workers_singleton::post_writev(&n_state, handle->get_socket(), n_state.bufs, buf_count, 0);
+        io::post_writev(&n_state, handle->get_socket(), n_state.bufs, buf_count, 0);
         return false;
     }
 
@@ -1022,7 +1024,7 @@ namespace fast_task::net {
         int pipe_wfd = -1;
         bool close_file_on_complete = false;
 
-        transmit_file_state(util::native_worker_callback mgr) : native_state(mgr) {
+        transmit_file_state(io::io_callback mgr) : native_state(mgr) {
             on_complete = [](void* base) {
                 auto s = static_cast<transmit_file_state*>(base);
                 if (s->close_file_on_complete && s->file_handle != -1) {
@@ -1091,7 +1093,7 @@ namespace fast_task::net {
         ns.pipe_rfd = pipe_fds[0];
         ns.pipe_wfd = pipe_fds[1];
 
-        util::native_workers_singleton::post_sendfile(&ns, handle->get_socket(), ns.file_handle, ns.pipe_rfd, ns.pipe_wfd, data_len ? data_len : UINT32_MAX, offset);
+        io::post_sendfile(&ns, handle->get_socket(), ns.file_handle, ns.pipe_rfd, ns.pipe_wfd, data_len ? data_len : UINT32_MAX, offset);
         return false;
     }
 
@@ -1121,7 +1123,7 @@ namespace fast_task::net {
         ns.pipe_rfd = pipe_fds[0];
         ns.pipe_wfd = pipe_fds[1];
 
-        util::native_workers_singleton::post_sendfile(&ns, handle->get_socket(), ns.file_handle, ns.pipe_rfd, ns.pipe_wfd, data_len ? data_len : UINT32_MAX, offset);
+        io::post_sendfile(&ns, handle->get_socket(), ns.file_handle, ns.pipe_rfd, ns.pipe_wfd, data_len ? data_len : UINT32_MAX, offset);
         return false;
     }
 
@@ -1131,7 +1133,7 @@ namespace fast_task::net {
         const uint8_t* postfix_data = nullptr;
         uint32_t postfix_len = 0;
 
-        transmit_filev_state(util::native_worker_callback mgr) : transmit_file_state(mgr) {}
+        transmit_filev_state(io::io_callback mgr) : transmit_file_state(mgr) {}
     };
 
     bool tcp_socket::enter_sendv_file(const task& t, opaque_network_state& state, int32_t& bytes_sent, const std::span<const uint8_t> prefix, const std::span<const uint8_t> postfix, const char* file_path, size_t file_path_len, uint32_t data_len, uint64_t offset, uint32_t) {
@@ -1173,7 +1175,7 @@ namespace fast_task::net {
         ns.pipe_rfd = pipe_fds[0];
         ns.pipe_wfd = pipe_fds[1];
 
-        util::native_workers_singleton::post_sendv_file(&ns, handle->get_socket(), ns.file_handle, ns.pipe_rfd, ns.pipe_wfd, data_len ? data_len : UINT32_MAX, offset, ns.prefix_data, ns.prefix_len, ns.postfix_data, ns.postfix_len);
+        io::post_sendv_file(&ns, handle->get_socket(), ns.file_handle, ns.pipe_rfd, ns.pipe_wfd, data_len ? data_len : UINT32_MAX, offset, ns.prefix_data, ns.prefix_len, ns.postfix_data, ns.postfix_len);
         return false;
     }
 
@@ -1208,7 +1210,7 @@ namespace fast_task::net {
         ns.pipe_rfd = pipe_fds[0];
         ns.pipe_wfd = pipe_fds[1];
 
-        util::native_workers_singleton::post_sendv_file(&ns, handle->get_socket(), ns.file_handle, ns.pipe_rfd, ns.pipe_wfd, data_len ? data_len : UINT32_MAX, offset, ns.prefix_data, ns.prefix_len, ns.postfix_data, ns.postfix_len);
+        io::post_sendv_file(&ns, handle->get_socket(), ns.file_handle, ns.pipe_rfd, ns.pipe_wfd, data_len ? data_len : UINT32_MAX, offset, ns.prefix_data, ns.prefix_len, ns.postfix_data, ns.postfix_len);
         return false;
     }
 
@@ -1254,7 +1256,7 @@ namespace fast_task::net {
 
         auto& ns = *state.use<native_state>(socket_completion_mgr());
         ns.awaiting_task = t;
-        util::native_workers_singleton::post_close(&ns, fd);
+        io::post_close(&ns, fd);
         return false;
     }
 
@@ -1267,7 +1269,7 @@ namespace fast_task::net {
 
         auto& ns = *state.use<native_state>(socket_completion_mgr());
         ns.awaiting_task = t;
-        util::native_workers_singleton::post_close(&ns, fd);
+        io::post_close(&ns, fd);
         return false;
     }
 
@@ -1280,7 +1282,7 @@ namespace fast_task::net {
         ~manager() {
             int fd = sock.exchange(INVALID_SOCKET, std::memory_order_acq_rel);
             if (fd != INVALID_SOCKET) {
-                util::native_workers_singleton::cleanup_fd(fd);
+                io::cleanup_fd(fd);
                 ::close(fd);
             }
         }
@@ -1341,7 +1343,7 @@ namespace fast_task::net {
         std::optional<tcp_socket>* out_socket = nullptr;
         int32_t new_fd = -1;
 
-        accept_state(util::native_worker_callback mgr) : native_state(mgr) {
+        accept_state(io::io_callback mgr) : native_state(mgr) {
             out_processed_bytes = &new_fd;
         }
     };
@@ -1425,7 +1427,7 @@ namespace fast_task::net {
             return true;
         auto& ns = *state.use<native_state>(common_net_completion_mgr());
         ns.awaiting_task = t;
-        util::native_workers_singleton::post_close(&ns, fd);
+        io::post_close(&ns, fd);
         return false;
     }
 
@@ -1447,7 +1449,7 @@ namespace fast_task::net {
                 *s->out_socket = std::nullopt;
             }
         };
-        util::native_workers_singleton::post_accept(&ns, handle->get_socket(), nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
+        io::post_accept(&ns, handle->get_socket(), nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
         return false;
     }
 
@@ -1463,7 +1465,7 @@ namespace fast_task::net {
         ~udp_handle() {
             int fd = sock.exchange(INVALID_SOCKET, std::memory_order_acq_rel);
             if (fd != INVALID_SOCKET) {
-                util::native_workers_singleton::cleanup_fd(fd);
+                io::cleanup_fd(fd);
                 ::close(fd);
             }
         }
@@ -1570,7 +1572,7 @@ namespace fast_task::net {
         struct msghdr msg{};
         sockaddr_storage sender_addr{};
 
-        udp_recv_state(util::native_worker_callback h, address* sender, uint32_t* bytes, uint8_t* data, size_t size)
+        udp_recv_state(io::io_callback h, address* sender, uint32_t* bytes, uint8_t* data, size_t size)
             : native_state(h), out_sender(sender), out_bytes(bytes) {
             out_processed_bytes = &bytes_io;
             iov.iov_base = data;
@@ -1599,7 +1601,7 @@ namespace fast_task::net {
         struct msghdr msg{};
         sockaddr_storage dest_addr{};
 
-        udp_send_state(util::native_worker_callback h, uint32_t* bytes, const uint8_t* data, size_t size, const address* to = nullptr)
+        udp_send_state(io::io_callback h, uint32_t* bytes, const uint8_t* data, size_t size, const address* to = nullptr)
             : native_state(h), out_bytes(bytes) {
             out_processed_bytes = &bytes_io;
             iov.iov_base = const_cast<uint8_t*>(data);
@@ -1627,7 +1629,7 @@ namespace fast_task::net {
         struct msghdr msg{};
         sockaddr_storage sender_addr{};
 
-        udp_recvv_state(util::native_worker_callback h, address* sender, uint32_t* bytes)
+        udp_recvv_state(io::io_callback h, address* sender, uint32_t* bytes)
             : native_state(h), out_sender(sender), out_bytes(bytes) {
             out_processed_bytes = &bytes_io;
             if (sender) {
@@ -1659,7 +1661,7 @@ namespace fast_task::net {
         struct msghdr msg{};
         sockaddr_storage dest_addr{};
 
-        udp_sendv_state(util::native_worker_callback h, uint32_t* bytes, const address* to = nullptr)
+        udp_sendv_state(io::io_callback h, uint32_t* bytes, const address* to = nullptr)
             : native_state(h), out_bytes(bytes) {
             out_processed_bytes = &bytes_io;
             if (to) {
@@ -1877,7 +1879,7 @@ namespace fast_task::net {
         }
         auto& ns = *state.use<udp_recv_state>(common_net_completion_mgr(), &sender, &bytes_read, data.data(), data.size());
         ns.awaiting_task = t;
-        util::native_workers_singleton::post_recvmsg(&ns, handle->get_socket(), &ns.msg, 0);
+        io::post_recvmsg(&ns, handle->get_socket(), &ns.msg, 0);
         return false;
     }
 
@@ -1888,7 +1890,7 @@ namespace fast_task::net {
         }
         auto& ns = *state.use<udp_send_state>(common_net_completion_mgr(), &bytes_sent, data.data(), data.size(), &to);
         ns.awaiting_task = t;
-        util::native_workers_singleton::post_sendmsg(&ns, handle->get_socket(), &ns.msg, 0);
+        io::post_sendmsg(&ns, handle->get_socket(), &ns.msg, 0);
         return false;
     }
 
@@ -1910,7 +1912,7 @@ namespace fast_task::net {
         ns.msg.msg_iov = ns.bufs;
         ns.msg.msg_iovlen = count;
         ns.awaiting_task = t;
-        util::native_workers_singleton::post_recvmsg(&ns, handle->get_socket(), &ns.msg, 0);
+        io::post_recvmsg(&ns, handle->get_socket(), &ns.msg, 0);
         return false;
     }
 
@@ -1932,7 +1934,7 @@ namespace fast_task::net {
         ns.msg.msg_iov = ns.bufs;
         ns.msg.msg_iovlen = count;
         ns.awaiting_task = t;
-        util::native_workers_singleton::post_sendmsg(&ns, handle->get_socket(), &ns.msg, 0);
+        io::post_sendmsg(&ns, handle->get_socket(), &ns.msg, 0);
         return false;
     }
 
@@ -1944,7 +1946,7 @@ namespace fast_task::net {
             return true;
         auto& ns = *state.use<native_state>(common_net_completion_mgr());
         ns.awaiting_task = t;
-        util::native_workers_singleton::post_close(&ns, fd);
+        io::post_close(&ns, fd);
         return false;
     }
 
@@ -2078,7 +2080,7 @@ namespace fast_task::net {
         }
         auto& ns = *state.use<udp_recv_state>(common_net_completion_mgr(), nullptr, &bytes_read, data.data(), data.size());
         ns.awaiting_task = t;
-        util::native_workers_singleton::post_recvmsg(&ns, handle->get_socket(), &ns.msg, 0);
+        io::post_recvmsg(&ns, handle->get_socket(), &ns.msg, 0);
         return false;
     }
 
@@ -2089,7 +2091,7 @@ namespace fast_task::net {
         }
         auto& ns = *state.use<udp_send_state>(common_net_completion_mgr(), &bytes_sent, data.data(), data.size());
         ns.awaiting_task = t;
-        util::native_workers_singleton::post_sendmsg(&ns, handle->get_socket(), &ns.msg, 0);
+        io::post_sendmsg(&ns, handle->get_socket(), &ns.msg, 0);
         return false;
     }
 
@@ -2111,7 +2113,7 @@ namespace fast_task::net {
         ns.msg.msg_iov = ns.bufs;
         ns.msg.msg_iovlen = count;
         ns.awaiting_task = t;
-        util::native_workers_singleton::post_recvmsg(&ns, handle->get_socket(), &ns.msg, 0);
+        io::post_recvmsg(&ns, handle->get_socket(), &ns.msg, 0);
         return false;
     }
 
@@ -2133,7 +2135,7 @@ namespace fast_task::net {
         ns.msg.msg_iov = ns.bufs;
         ns.msg.msg_iovlen = count;
         ns.awaiting_task = t;
-        util::native_workers_singleton::post_sendmsg(&ns, handle->get_socket(), &ns.msg, 0);
+        io::post_sendmsg(&ns, handle->get_socket(), &ns.msg, 0);
         return false;
     }
 
@@ -2145,7 +2147,7 @@ namespace fast_task::net {
             return true;
         auto& ns = *state.use<native_state>(common_net_completion_mgr());
         ns.awaiting_task = t;
-        util::native_workers_singleton::post_close(&ns, fd);
+        io::post_close(&ns, fd);
         return false;
     }
 
@@ -2164,7 +2166,7 @@ namespace fast_task::net {
         bool done = false;
         bool in_ares_call = false;
 
-        struct FT_API_LOCAL sock_poll_handle : public util::native_worker_handle {
+        struct FT_API_LOCAL sock_poll_handle : public io::io_request {
             std::shared_ptr<resolve_impl> owner;
             ares_socket_t fd;
             int events;
@@ -2172,9 +2174,9 @@ namespace fast_task::net {
             sock_poll_handle* next;
 
             sock_poll_handle(resolve_impl*, ares_socket_t f)
-                : util::native_worker_handle(&iocp_callback), fd(f), events(0), is_active(false), next(nullptr) {}
+                : io::io_request(&iocp_callback), fd(f), events(0), is_active(false), next(nullptr) {}
 
-            static void iocp_callback(util::native_worker_handle* h, int32_t res, uint32_t flags) {
+            static void iocp_callback(io::io_request* h, int32_t res, uint32_t flags) {
                 auto* ph = static_cast<sock_poll_handle*>(h);
                 std::shared_ptr<resolve_impl> keep_alive = std::move(ph->owner);
                 if (keep_alive)
@@ -2201,7 +2203,7 @@ namespace fast_task::net {
         void add_poll(sock_poll_handle* ph) {
             ph->is_active = true;
             ph->owner = shared_from_this();
-            util::native_workers_singleton::post_poll_add(ph, ph->fd, ph->events);
+            io::post_poll_add(ph, ph->fd, ph->events);
         }
 
         void cancel_from_dtor() noexcept {
@@ -2229,17 +2231,17 @@ namespace fast_task::net {
                 }
             }
             for (auto* ph : to_cancel) {
-                util::native_worker_handle cancel_req(nullptr);
+                io::io_request cancel_req(nullptr);
                 try {
                     auto* loc = get_loc();
                     if (loc && loc->is_task_thread)
-                        util::native_workers_singleton::post_cancel_handle(&cancel_req, ph);
+                        io::post_cancel_handle(&cancel_req, ph);
                     else
-                        util::native_workers_singleton::post_cancel_handle_no_spawn(&cancel_req, ph);
+                        io::post_cancel_handle_no_spawn(&cancel_req, ph);
                     while (cancel_req.is_in_flight()) {
                         if (glob.driver.driver_lock.try_lock()) {
                             std::unique_lock<fast_task::native::spin_lock> dguard(glob.driver.driver_lock, std::adopt_lock);
-                            util::native_workers_singleton::poll_all(1);
+                            io::io_reactor::poll_all(1);
                             dguard.unlock();
                             if (glob.driver.driver_needed())
                                 glob.driver.wake_existing_driver_no_spawn();
@@ -2252,7 +2254,7 @@ namespace fast_task::net {
             }
         }
 
-        void handle(util::native_worker_handle* h, int32_t res, uint32_t) {
+        void handle(io::io_request* h, int32_t res, uint32_t) {
             auto* ph = static_cast<sock_poll_handle*>(h);
 
             task to_resume;
@@ -2343,7 +2345,7 @@ namespace fast_task::net {
                 if (handle->is_active)
                     handle->request_cancel();
             }
-            util::native_workers_singleton::cleanup_fd(socket_fd);
+            io::cleanup_fd(socket_fd);
         } else {
             if (!handle) {
                 handle = new resolve_impl::sock_poll_handle(impl, socket_fd);

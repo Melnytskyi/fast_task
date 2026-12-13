@@ -553,7 +553,7 @@ namespace fast_task {
                 }
             }
 
-            static bool check_recv_ready(void* addr) noexcept {
+            static bool check_recv_ready(void* addr, void*) noexcept {
                 auto* fw = reinterpret_cast<futex_word*>(addr);
                 uint64_t prev = fw->bits.fetch_or(channel_has_waiter_bit, std::memory_order_seq_cst);
                 if ((prev & channel_closed_bit) != 0)
@@ -561,7 +561,7 @@ namespace fast_task {
                 return fw->owner->has_ready_item();
             }
 
-            static bool check_send_ready(void* addr) noexcept {
+            static bool check_send_ready(void* addr, void*) noexcept {
                 auto* fw = reinterpret_cast<futex_word*>(addr);
                 uint64_t prev = fw->bits.fetch_or(channel_has_waiter_bit, std::memory_order_seq_cst);
                 if ((prev & channel_closed_bit) != 0)
@@ -853,14 +853,14 @@ namespace fast_task {
                 return (recv_futex_.bits.load(std::memory_order_acquire) & channel_closed_bit) != 0;
             }
 
-            static bool check_recv_ready(void* addr) noexcept {
+            static bool check_recv_ready(void* addr, void*) noexcept {
                 auto* fw = reinterpret_cast<futex_word*>(addr);
                 fw->bits.fetch_or(channel_has_waiter_bit, std::memory_order_seq_cst);
                 fast_task::lock_guard<fast_task::native::spin_lock> guard(fw->owner->mut_);
                 return fw->owner->count_ > 0 || fw->owner->closed_locked();
             }
 
-            static bool check_send_ready(void* addr) noexcept {
+            static bool check_send_ready(void* addr, void*) noexcept {
                 auto* fw = reinterpret_cast<futex_word*>(addr);
                 fw->bits.fetch_or(channel_has_waiter_bit, std::memory_order_seq_cst);
                 fast_task::lock_guard<fast_task::native::spin_lock> guard(fw->owner->mut_);
@@ -1140,7 +1140,7 @@ namespace fast_task {
                 }
             }
 
-            static bool check_recv_ready(void* addr) noexcept {
+            static bool check_recv_ready(void* addr, void*) noexcept {
                 auto* fw = reinterpret_cast<futex_word*>(addr);
                 uint64_t prev = fw->bits.fetch_or(channel_has_waiter_bit, std::memory_order_seq_cst);
                 if ((prev & channel_closed_bit) != 0)

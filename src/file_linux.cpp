@@ -26,7 +26,8 @@
     #include <tasks/core/execution/executors_local.hpp>
     #include <tasks/core/execution/task_access.hpp>
     #include <tasks/core/runtime/runtime.hpp>
-    #include <tasks/util/native_workers_singleton.hpp>
+    #include <tasks/io/io_reactor.hpp>
+    #include <tasks/io/linux_io.hpp>
     #include <variant>
     #include <vector>
 
@@ -62,7 +63,7 @@ namespace fast_task::file {
         }
     }
 
-    class FT_API_LOCAL File_ : public util::native_worker_handle {
+    class FT_API_LOCAL File_ : public io::io_request {
         condition_variable awaiters;
         mutex mut;
         file_manager* fm = nullptr;
@@ -72,7 +73,7 @@ namespace fast_task::file {
         bool in_flight = false;
         bool destroy_on_complete = false;
 
-        static void iocp_callback(class util::native_worker_handle* overlapped, int32_t res, uint32_t) {
+        static void iocp_callback(class io::io_request* overlapped, int32_t res, uint32_t) {
             auto file = static_cast<File_*>(overlapped);
             if (res <= 0)
                 file->error_filter(-res);
@@ -81,19 +82,19 @@ namespace fast_task::file {
         }
 
         File_(file_manager* manager, int handle, const char* buffer, uint32_t buffer_size, uint64_t offset)
-            : util::native_worker_handle(&iocp_callback), fm(manager), handle(handle), buffer_size(buffer_size), offset(offset), is_read(false), required_full(true), buffer_alloc(true) {
+            : io::io_request(&iocp_callback), fm(manager), handle(handle), buffer_size(buffer_size), offset(offset), is_read(false), required_full(true), buffer_alloc(true) {
             this->buffer = new char[buffer_size];
             if (buffer_size > 0)
                 memcpy(this->buffer, buffer, buffer_size);
         }
 
         File_(file_manager* manager, int handle, uint32_t buffer_size, uint64_t offset, bool required_full = true)
-            : util::native_worker_handle(&iocp_callback), fm(manager), handle(handle), buffer_size(buffer_size), offset(offset), is_read(true), required_full(required_full), buffer_alloc(true) {
+            : io::io_request(&iocp_callback), fm(manager), handle(handle), buffer_size(buffer_size), offset(offset), is_read(true), required_full(required_full), buffer_alloc(true) {
             this->buffer = new char[buffer_size];
         }
 
         File_(bool buffer_alloc, file_manager* manager, int handle, char* buffer, uint32_t buffer_size, uint64_t offset)
-            : util::native_worker_handle(&iocp_callback), fm(manager), handle(handle), buffer_size(buffer_size), offset(offset), is_read(false), required_full(true), buffer_alloc(buffer_alloc) {
+            : io::io_request(&iocp_callback), fm(manager), handle(handle), buffer_size(buffer_size), offset(offset), is_read(false), required_full(true), buffer_alloc(buffer_alloc) {
             if (buffer_alloc) {
                 this->buffer = new char[buffer_size];
                 if (buffer_size > 0)
@@ -103,7 +104,7 @@ namespace fast_task::file {
         }
 
         File_(file_manager* manager, int handle, char* buffer, uint32_t buffer_size, uint64_t offset, bool required_full)
-            : util::native_worker_handle(&iocp_callback), fm(manager), handle(handle), buffer_size(buffer_size), offset(offset), is_read(true), required_full(required_full), buffer_alloc(false) {
+            : io::io_request(&iocp_callback), fm(manager), handle(handle), buffer_size(buffer_size), offset(offset), is_read(true), required_full(required_full), buffer_alloc(false) {
             this->buffer = buffer;
         }
 
@@ -159,7 +160,7 @@ namespace fast_task::file {
                 should_cancel = !fullifed && (!awaiter || !get_data(awaiter).is_ended());
             }
             if (should_cancel) {
-                if (util::native_workers_singleton::await_cancel_fd_all(handle)) {
+                if (io::await_cancel_fd_all(handle)) {
                     bool was_in_flight = false;
                     bool should_delete = false;
                     file_manager* mgr = fm;
@@ -271,9 +272,9 @@ namespace fast_task::file {
             uint64_t new_offset = (offset == static_cast<uint64_t>(-1)) ? static_cast<uint64_t>(-1) : (offset + fullifed_bytes);
             try {
                 if (is_read)
-                    util::native_workers_singleton::post_read_resubmit(this, handle, buffer + fullifed_bytes, buffer_size - fullifed_bytes, new_offset);
+                    io::post_read_resubmit(this, handle, buffer + fullifed_bytes, buffer_size - fullifed_bytes, new_offset);
                 else
-                    util::native_workers_singleton::post_write_resubmit(this, handle, buffer + fullifed_bytes, buffer_size - fullifed_bytes, new_offset);
+                    io::post_write_resubmit(this, handle, buffer + fullifed_bytes, buffer_size - fullifed_bytes, new_offset);
             } catch (...) {
                 exception(io_errors::unknown_error);
             }
@@ -326,9 +327,9 @@ namespace fast_task::file {
                 file_manager_begin_op(fm);
             try {
                 if (is_read)
-                    util::native_workers_singleton::post_read(this, handle, buffer, buffer_size, offset);
+                    io::post_read(this, handle, buffer, buffer_size, offset);
                 else
-                    util::native_workers_singleton::post_write(this, handle, buffer, buffer_size, offset);
+                    io::post_write(this, handle, buffer, buffer_size, offset);
             } catch (...) {
                 {
                     fast_task::lock_guard lock(mut);
@@ -544,7 +545,7 @@ namespace fast_task::file {
         ~file_manager() {
             if (_handle != -1) {
                 if (pending_ops.load(std::memory_order_acquire) > 0)
-                    util::native_workers_singleton::await_cancel_fd_all(_handle);
+                    io::await_cancel_fd_all(_handle);
                 auto* loc = get_loc();
                 const bool in_stackless_coro = loc && loc->is_task_thread && loc->curr_task &&
                                                get_data(loc->curr_task).get_is_on_scheduler();
@@ -553,7 +554,7 @@ namespace fast_task::file {
                         if (glob.driver.driver_lock.try_lock()) {
                             std::unique_lock<fast_task::native::spin_lock> dguard(glob.driver.driver_lock, std::adopt_lock);
                             if (pending_ops.load(std::memory_order_acquire) > 0)
-                                util::native_workers_singleton::poll_all(1);
+                                io::io_reactor::poll_all(1);
                             dguard.unlock();
                             if (glob.driver.driver_needed())
                                 glob.driver.wake_existing_driver_no_spawn();

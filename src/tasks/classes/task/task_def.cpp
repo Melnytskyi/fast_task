@@ -286,7 +286,7 @@ namespace fast_task {
                 already_ended = futex::enter_wait_on_address(
                     cbtask,
                     obj,
-                    [](void* self) {
+                    [](void* self, void*) {
                         return reinterpret_cast<task_object*>(self)->is_ended();
                     },
                     res->state

@@ -30,7 +30,7 @@ namespace fast_task {
             return futex::wake_on_address(&state, limiter_release_waiter_bit, count);
         }
 
-        bool lim_enter_check_callback(void* addr) {
+        bool lim_enter_check_callback(void* addr, void*) {
             auto& state = *reinterpret_cast<std::atomic_size_t*>(addr);
             size_t cur = state.load(std::memory_order_relaxed);
             while (true) {
@@ -153,7 +153,7 @@ namespace fast_task {
                 if (values.lock_check.find(self_id) != holder_set::npos)
                     throw std::logic_error("Dead lock. task try lock already locked task limiter");
             }
-            futex::wait_on_address(&values.state, [](void* addr) {
+            futex::wait_on_address(&values.state, [](void* addr, void*) {
                 auto& state = *reinterpret_cast<std::atomic_size_t*>(addr);
                 size_t cur = state.load(std::memory_order_relaxed);
                 while (true) {
@@ -240,7 +240,7 @@ namespace fast_task {
                 if (values.lock_check.find(self_id) != holder_set::npos)
                     return false;
             }
-            if (!futex::wait_on_address_until(&values.state, [](void* addr) {
+            if (!futex::wait_on_address_until(&values.state, [](void* addr, void*) {
                     auto& state = *reinterpret_cast<std::atomic_size_t*>(addr);
                     size_t cur = state.load(std::memory_order_relaxed);
                     while (true) {
@@ -366,6 +366,7 @@ namespace fast_task {
             &lim_enter_check_callback,
             lock_cb,
             state,
+            nullptr,
             {0},
             [](void* addr, size_t tid, futex::node_data) noexcept { limiter::rollback_unlock(addr, tid); }
         );
@@ -438,6 +439,7 @@ namespace fast_task {
             lock_cb,
             state,
             time_point,
+            nullptr,
             {0},
             [](void* addr, size_t tid, futex::node_data) noexcept { limiter::rollback_unlock(addr, tid); }
         );

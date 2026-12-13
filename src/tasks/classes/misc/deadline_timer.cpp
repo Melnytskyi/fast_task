@@ -16,7 +16,6 @@ namespace fast_task {
     namespace {
         constexpr uint64_t DT_WAITER_BIT = 1ull;
         constexpr uint64_t DT_SEQ_INC = 2ull;
-        thread_local uint64_t g_dt_expected_seq = 0;
 
         void dt_release_waiter_bit(void* addr, size_t, bool has_remaining) noexcept {
             auto& st = *reinterpret_cast<std::atomic<uint64_t>*>(addr);
@@ -26,11 +25,12 @@ namespace fast_task {
                 st.fetch_and(~DT_WAITER_BIT, std::memory_order_release);
         }
 
-        bool dt_check_seq(void* addr) noexcept {
+        bool dt_check_seq(void* addr, void* user_data) noexcept {
             auto& st = *reinterpret_cast<std::atomic<uint64_t>*>(addr);
+            const uint64_t expected_seq = *reinterpret_cast<const uint64_t*>(user_data);
             uint64_t cur = st.load(std::memory_order_acquire);
             for (;;) {
-                if ((cur >> 1) != g_dt_expected_seq)
+                if ((cur >> 1) != expected_seq)
                     return true;
                 if (st.compare_exchange_weak(cur, cur | DT_WAITER_BIT, std::memory_order_seq_cst, std::memory_order_acquire))
                     return false;
@@ -424,13 +424,9 @@ namespace fast_task {
             }
             if (fast_task::clock::now() >= timeout_time)
                 return status::timeouted;
-            const uint64_t expected_seq = h->wait_seq.load(std::memory_order_acquire) >> 1;
+            uint64_t expected_seq = h->wait_seq.load(std::memory_order_acquire) >> 1;
             lock.unlock();
-            {
-                interrupt_unsafe_region region;
-                g_dt_expected_seq = expected_seq;
-                futex::wait_on_address_until(&h->wait_seq, &dt_check_seq, timeout_time);
-            }
+            futex::wait_on_address_until(&h->wait_seq, &dt_check_seq, timeout_time, &expected_seq);
             lock.lock();
         }
     }

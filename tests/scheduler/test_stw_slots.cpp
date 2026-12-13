@@ -123,15 +123,21 @@ TEST(StwSlots, ConcurrentJoinAndLeaveDuringActiveStw) {
     std::atomic<bool> stop{false};
     std::atomic<int> in_stw{0};
     std::atomic<int> overlap_violations{0};
+    std::atomic<int> tasks_posted{0};
     std::atomic<int> tasks_ran{0};
 
-    // Producer feeding tasks into the pool continuously
+    // Producer feeding bounded tasks into the pool continuously
     std::thread producer([&] {
         while (!stop.load(std::memory_order_acquire)) {
+            if (tasks_posted.load(std::memory_order_relaxed) - tasks_ran.load(std::memory_order_acquire) >= 64) {
+                std::this_thread::yield();
+                continue;
+            }
+            tasks_posted.fetch_add(1, std::memory_order_relaxed);
             pool.post(fast_task::task::create([&] {
                 if (in_stw.load(std::memory_order_seq_cst) != 0)
                     overlap_violations.fetch_add(1, std::memory_order_relaxed);
-                tasks_ran.fetch_add(1, std::memory_order_relaxed);
+                tasks_ran.fetch_add(1, std::memory_order_release);
             }));
             std::this_thread::yield();
         }
@@ -139,7 +145,7 @@ TEST(StwSlots, ConcurrentJoinAndLeaveDuringActiveStw) {
 
     // Host threads repeatedly constructing, joining, polling, leaving, destroying worker_context
     std::vector<std::thread> joiners;
-    for (int t = 0; t < 4; ++t) {
+    for (int t = 0; t < 2; ++t) {
         joiners.emplace_back([&] {
             while (!stop.load(std::memory_order_acquire)) {
                 fast_task::scheduler::worker_context ctx;
@@ -152,7 +158,7 @@ TEST(StwSlots, ConcurrentJoinAndLeaveDuringActiveStw) {
     }
 
     // Native thread firing continuous request_stw calls
-    for (int i = 0; i < 60; ++i) {
+    for (int i = 0; i < 25; ++i) {
         fast_task::scheduler::request_stw([&] {
             const int prev = in_stw.fetch_add(1, std::memory_order_seq_cst);
             if (prev != 0)

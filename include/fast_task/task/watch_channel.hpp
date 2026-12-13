@@ -34,8 +34,6 @@ namespace fast_task {
         inline constexpr uint64_t watch_version_shift = 2;
         inline constexpr uint64_t watch_version_inc = 1ull << watch_version_shift;
 
-        inline thread_local uint64_t g_watch_seen_version = 0;
-
         inline void watch_release_waiter_bit(void* addr, size_t, bool has_remaining) noexcept {
             auto& ver = *reinterpret_cast<std::atomic<uint64_t>*>(addr);
             if (has_remaining)
@@ -44,11 +42,12 @@ namespace fast_task {
                 ver.fetch_and(~watch_waiter_bit, std::memory_order_release);
         }
 
-        inline bool watch_check_changed(void* addr) noexcept {
+        inline bool watch_check_changed(void* addr, void* user_data) noexcept {
             auto& ver = *reinterpret_cast<std::atomic<uint64_t>*>(addr);
+            const uint64_t seen_version = *reinterpret_cast<const uint64_t*>(user_data);
             uint64_t cur = ver.load(std::memory_order_acquire);
             for (;;) {
-                if ((cur & watch_closed_bit) != 0 || (cur >> watch_version_shift) != g_watch_seen_version)
+                if ((cur & watch_closed_bit) != 0 || (cur >> watch_version_shift) != seen_version)
                     return true;
                 if (ver.compare_exchange_weak(
                         cur, cur | watch_waiter_bit, std::memory_order_seq_cst, std::memory_order_acquire
@@ -124,11 +123,7 @@ namespace fast_task {
                 }
                 if ((raw & detail::watch_closed_bit) != 0)
                     return false;
-                {
-                    interrupt_unsafe_region region;
-                    detail::g_watch_seen_version = seen_version_;
-                    futex::wait_on_address(&state_->version, &detail::watch_check_changed);
-                }
+                futex::wait_on_address(&state_->version, &detail::watch_check_changed, &seen_version_);
             }
         }
 
@@ -144,12 +139,7 @@ namespace fast_task {
                 }
                 if ((raw & detail::watch_closed_bit) != 0)
                     return false;
-                bool wait_ok = false;
-                {
-                    interrupt_unsafe_region region;
-                    detail::g_watch_seen_version = seen_version_;
-                    wait_ok = futex::wait_on_address_until(&state_->version, &detail::watch_check_changed, time_point);
-                }
+                bool wait_ok = futex::wait_on_address_until(&state_->version, &detail::watch_check_changed, time_point, &seen_version_);
                 if (!wait_ok) {
                     uint64_t after = state_->version.load(std::memory_order_acquire) >> detail::watch_version_shift;
                     if (after != seen_version_) {
@@ -172,9 +162,7 @@ namespace fast_task {
             uint64_t raw = state_->version.load(std::memory_order_acquire);
             if ((raw & detail::watch_closed_bit) != 0 || (raw >> detail::watch_version_shift) != seen_version_)
                 return true;
-            interrupt_unsafe_region region;
-            detail::g_watch_seen_version = seen_version_;
-            return futex::enter_wait_on_address(t, &state_->version, &detail::watch_check_changed, state);
+            return futex::enter_wait_on_address(t, &state_->version, &detail::watch_check_changed, state, &seen_version_);
         }
 
         bool enter_changed_until(const task& t, enter_state& state, fast_task::time_point time_point) {
@@ -183,9 +171,7 @@ namespace fast_task {
             uint64_t raw = state_->version.load(std::memory_order_acquire);
             if ((raw & detail::watch_closed_bit) != 0 || (raw >> detail::watch_version_shift) != seen_version_)
                 return true;
-            interrupt_unsafe_region region;
-            detail::g_watch_seen_version = seen_version_;
-            return futex::enter_wait_on_address_until(t, &state_->version, &detail::watch_check_changed, state, time_point);
+            return futex::enter_wait_on_address_until(t, &state_->version, &detail::watch_check_changed, state, time_point, &seen_version_);
         }
 
 #if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)

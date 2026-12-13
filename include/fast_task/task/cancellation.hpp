@@ -52,7 +52,7 @@ namespace fast_task {
                     f.fetch_and(static_cast<uint8_t>(~cancel_flag_waiter), std::memory_order_release);
             }
 
-            static bool check_cancelled(void* addr) noexcept {
+            static bool check_cancelled(void* addr, void*) noexcept {
                 auto& f = *reinterpret_cast<std::atomic<uint8_t>*>(addr);
                 uint8_t cur = f.load(std::memory_order_acquire);
                 for (;;) {

@@ -14,7 +14,7 @@
 #include <tasks/core/pool/pool_table.hpp>
 #include <tasks/core/pool/router.hpp>
 #include <tasks/core/runtime/runtime.hpp>
-#include <tasks/util/native_workers_singleton.hpp>
+#include <tasks/io/io_reactor.hpp>
 
 namespace fast_task {
 #if defined(__GNUC__) || defined(__clang__)
@@ -40,17 +40,17 @@ namespace fast_task {
 
     bool driver_context::driver_needed() const noexcept {
         return (glob.timing.enabled.load(std::memory_order_acquire) && !glob.timing.wheel.empty()) ||
-               util::native_workers_singleton::has_active_or_pending_io() ||
+               io::io_reactor::has_active_or_pending_io() ||
                glob.shutdown.requested.load(std::memory_order_acquire);
     }
 
     void driver_context::poll(executors_local* loc) {
         if ((!glob.timing.enabled.load(std::memory_order_acquire) || glob.timing.wheel.prune_stale_and_empty()) &&
-            !util::native_workers_singleton::has_ready_work()) {
+            !io::io_reactor::has_ready_work()) {
             armed_deadline_ticks.store(UINT64_MAX, std::memory_order_seq_cst);
-            const bool had_io = util::native_workers_singleton::has_active_or_pending_io();
+            const bool had_io = io::io_reactor::has_active_or_pending_io();
             if (had_io) {
-                util::native_workers_singleton::poll_all(0);
+                io::io_reactor::poll_all(0);
                 std::atomic_thread_fence(std::memory_order_seq_cst);
                 if (glob.no_tasks.waiters.load(std::memory_order_relaxed) != 0) {
                     fast_task::shared_lock sg(glob.no_tasks.guard);
@@ -163,10 +163,10 @@ namespace fast_task {
         flush_wake_ups();
         flush_cold();
 
-        const bool had_io = util::native_workers_singleton::has_active_or_pending_io() ||
-                            util::native_workers_singleton::has_ready_work();
+        const bool had_io = io::io_reactor::has_active_or_pending_io() ||
+                            io::io_reactor::has_ready_work();
         if (had_io)
-            util::native_workers_singleton::poll_all(0);
+            io::io_reactor::poll_all(0);
 
         armed_deadline_ticks.store(UINT64_MAX, std::memory_order_seq_cst);
         polling.store(false, std::memory_order_release);
@@ -247,7 +247,7 @@ namespace fast_task {
             return;
         }
 
-        util::native_workers_singleton::poll_all(timeout_ms);
+        io::io_reactor::poll_all(timeout_ms);
         parked.store(false, std::memory_order_release);
         parked_pool.store(UINT16_MAX, std::memory_order_release);
         parked_deadline_ticks.store(UINT64_MAX, std::memory_order_relaxed);
@@ -259,7 +259,7 @@ namespace fast_task {
             return;
         wake_token.fetch_add(1, std::memory_order_seq_cst);
         if (parked.load(std::memory_order_seq_cst))
-            util::native_workers_singleton::wake_all();
+            io::io_reactor::wake_all();
     }
 
     namespace {

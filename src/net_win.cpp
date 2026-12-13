@@ -13,7 +13,8 @@
     #include <tasks/core/execution/worker.hpp>
     #include <tasks/core/pool/router.hpp>
     #include <tasks/core/runtime/runtime.hpp>
-    #include <tasks/util/native_workers_singleton.hpp>
+    #include <tasks/io/io_reactor.hpp>
+    #include <tasks/io/win_io.hpp>
 
 namespace fast_task::net {
     static_assert(sizeof(universal_address) <= sizeof(address), "address buffer is too small for universal_address!");
@@ -250,7 +251,7 @@ namespace fast_task::net {
             if (glob.driver.driver_lock.try_lock()) {
                 std::unique_lock<fast_task::native::spin_lock> dguard(glob.driver.driver_lock, std::adopt_lock);
                 if (!w.is_done())
-                    util::native_workers_singleton::poll_all(1);
+                    io::io_reactor::poll_all(1);
                 dguard.unlock();
                 if (glob.driver.driver_needed())
                     glob.driver.wake_existing_driver_no_spawn();
@@ -260,7 +261,7 @@ namespace fast_task::net {
         }
     }
 
-    struct FT_API_LOCAL native_state : public util::native_worker_handle {
+    struct FT_API_LOCAL native_state : public io::io_request {
         task awaiting_task;
         int32_t* out_processed_bytes = nullptr;
         native_waiter* waiter = nullptr;
@@ -271,8 +272,8 @@ namespace fast_task::net {
         std::atomic<bool> completed{false};
         std::atomic<bool> cancelled{false};
 
-        native_state(util::native_worker_callback cb)
-            : util::native_worker_handle(cb) {
+        native_state(io::io_callback cb)
+            : io::io_request(cb) {
         }
 
         void arm_cancel(HANDLE h) noexcept {
@@ -324,7 +325,7 @@ namespace fast_task::net {
         return std::error_code(state.error, std::system_category());
     }
 
-    static void net_iocp_callback([[maybe_unused]] void*, util::native_worker_handle* overlap, unsigned long dwBytesTransferred) {
+    static void net_iocp_callback([[maybe_unused]] void*, io::io_request* overlap, unsigned long dwBytesTransferred) {
         auto state = static_cast<native_state*>(overlap);
         if (state->cancelled.load(std::memory_order_acquire)) {
             state->completed.store(true, std::memory_order_release);
@@ -377,7 +378,7 @@ namespace fast_task::net {
             if (sock != INVALID_SOCKET) {
                 init_win_fns(sock);
                 HANDLE hSock = reinterpret_cast<HANDLE>(sock);
-                util::native_workers_singleton::register_handle(hSock, nullptr);
+                io::register_handle(hSock, nullptr);
                 ::SetFileCompletionNotificationModes(hSock, FILE_SKIP_COMPLETION_PORT_ON_SUCCESS | FILE_SKIP_SET_EVENT_ON_HANDLE);
             }
         }
@@ -901,7 +902,7 @@ namespace fast_task::net {
         std::optional<tcp_socket>* out_socket = nullptr;
         SOCKET sock = INVALID_SOCKET;
 
-        connect_state(util::native_worker_callback cb, std::optional<tcp_socket>* out, SOCKET s)
+        connect_state(io::io_callback cb, std::optional<tcp_socket>* out, SOCKET s)
             : native_state(cb), out_socket(out), sock(s) {
             io_sock = s;
             on_complete = [](void* base) {
@@ -1016,7 +1017,7 @@ namespace fast_task::net {
             WSABUF buf{};
             DWORD flags = 0;
 
-            recv_state(util::native_worker_callback cb) : native_state(cb) {}
+            recv_state(io::io_callback cb) : native_state(cb) {}
         };
 
         if (!handle || handle->get_socket() == INVALID_SOCKET) {
@@ -1059,7 +1060,7 @@ namespace fast_task::net {
             DWORD flags = 0;
             bool uses_heap = false;
 
-            recvv_state(util::native_worker_callback cb) : native_state(cb) {
+            recvv_state(io::io_callback cb) : native_state(cb) {
                 on_complete = [](void* base) {
                     auto s = static_cast<recvv_state*>(base);
                     if (s->uses_heap) {
@@ -1126,7 +1127,7 @@ namespace fast_task::net {
         struct FT_API_LOCAL send_state : public native_state {
             WSABUF buf{};
 
-            send_state(util::native_worker_callback cb) : native_state(cb) {}
+            send_state(io::io_callback cb) : native_state(cb) {}
         };
 
         if (!handle || handle->get_socket() == INVALID_SOCKET) {
@@ -1166,7 +1167,7 @@ namespace fast_task::net {
             WSABUF* bufs = nullptr;
             bool uses_heap = false;
 
-            sendv_state(util::native_worker_callback cb) : native_state(cb) {
+            sendv_state(io::io_callback cb) : native_state(cb) {
                 on_complete = [](void* base) {
                     auto s = static_cast<sendv_state*>(base);
                     if (s->uses_heap) {
@@ -1231,7 +1232,7 @@ namespace fast_task::net {
         HANDLE file_handle = INVALID_HANDLE_VALUE;
         bool close_file_on_complete = false;
 
-        transmit_file_state(util::native_worker_callback cb) : native_state(cb) {
+        transmit_file_state(io::io_callback cb) : native_state(cb) {
             on_complete = [](void* base) {
                 auto s = static_cast<transmit_file_state*>(base);
                 if (s->close_file_on_complete && s->file_handle != INVALID_HANDLE_VALUE) {
@@ -1351,7 +1352,7 @@ namespace fast_task::net {
     struct FT_API_LOCAL transmit_filev_state : public transmit_file_state {
         TRANSMIT_FILE_BUFFERS tfb{};
 
-        transmit_filev_state(util::native_worker_callback cb) : transmit_file_state(cb) {}
+        transmit_filev_state(io::io_callback cb) : transmit_file_state(cb) {}
     };
 
     bool tcp_socket::enter_sendv_file(const task& t, opaque_network_state& state, int32_t& bytes_sent, const std::span<const uint8_t> prefix, const std::span<const uint8_t> postfix, const char* file_path, size_t file_path_len, uint32_t data_len, uint64_t offset, uint32_t chunks_size) {
@@ -1520,7 +1521,7 @@ namespace fast_task::net {
             if (sock != INVALID_SOCKET) {
                 init_win_fns(sock);
                 HANDLE hSock = reinterpret_cast<HANDLE>(sock);
-                util::native_workers_singleton::register_handle(hSock, nullptr);
+                io::register_handle(hSock, nullptr);
                 ::SetFileCompletionNotificationModes(hSock, FILE_SKIP_COMPLETION_PORT_ON_SUCCESS | FILE_SKIP_SET_EVENT_ON_HANDLE);
             }
         }
@@ -1597,7 +1598,7 @@ namespace fast_task::net {
         std::optional<tcp_socket>* out_socket = nullptr;
         char addr_buf[accept_addr_buf_len * 2];
 
-        accept_state(util::native_worker_callback cb, SOCKET ls) : native_state(cb), listen_socket(ls) {
+        accept_state(io::io_callback cb, SOCKET ls) : native_state(cb), listen_socket(ls) {
             io_sock = ls;
         }
     };
@@ -1758,7 +1759,7 @@ namespace fast_task::net {
     public:
         udp_handle(SOCKET s) : sock(s) {
             if (sock != INVALID_SOCKET)
-                util::native_workers_singleton::register_handle(reinterpret_cast<HANDLE>(sock), nullptr);
+                io::register_handle(reinterpret_cast<HANDLE>(sock), nullptr);
         }
 
         ~udp_handle() {

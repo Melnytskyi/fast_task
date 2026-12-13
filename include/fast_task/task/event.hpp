@@ -123,7 +123,7 @@ namespace fast_task {
     class manual_reset_event {
         std::atomic<uint8_t> state_;
 
-        static bool check_set(void* addr) noexcept {
+        static bool check_set(void* addr, void*) noexcept {
             auto& st = *reinterpret_cast<std::atomic<uint8_t>*>(addr);
             uint8_t cur = st.load(std::memory_order_relaxed);
             for (;;) {
@@ -220,7 +220,7 @@ namespace fast_task {
     class auto_reset_event {
         std::atomic<uint8_t> state_;
 
-        static bool check_set(void* addr) noexcept {
+        static bool check_set(void* addr, void*) noexcept {
             auto& st = *reinterpret_cast<std::atomic<uint8_t>*>(addr);
             uint8_t cur = st.load(std::memory_order_relaxed);
             for (;;) {
@@ -318,14 +318,14 @@ namespace fast_task {
         bool enter_wait(const task& t, enter_state& state) {
             if (try_wait())
                 return true;
-            return futex::enter_wait_on_address_lock(t, &state_, &check_set, &claim_set, state, {0}, &rollback_set);
+            return futex::enter_wait_on_address_lock(t, &state_, &check_set, &claim_set, state, nullptr, {0}, &rollback_set);
         }
 
         bool enter_wait_until(const task& t, enter_state& state, fast_task::time_point time_point) {
             t.reset_awake();
             if (try_wait())
                 return true;
-            return futex::enter_wait_on_address_lock_until(t, &state_, &check_set, &claim_set, state, time_point, {0}, &rollback_set);
+            return futex::enter_wait_on_address_lock_until(t, &state_, &check_set, &claim_set, state, time_point, nullptr, {0}, &rollback_set);
         }
 
 #if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)

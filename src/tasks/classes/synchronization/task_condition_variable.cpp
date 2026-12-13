@@ -39,7 +39,7 @@ namespace fast_task {
             futex::unlock_and_wait(
                 &address,
                 [](void* address) { reinterpret_cast<std::atomic_uint8_t*>(address)->store(HAS_WAITERS, std::memory_order_release); },
-                [](void*) { return false; },
+                [](void*, void*) { return false; },
                 mut,
                 [](void* mut_, bool more_present) { reinterpret_cast<fast_task::mutex*>(mut_)->set_unlocked(more_present); return true; },
                 [](void* mut_, bool mark_request) {
@@ -63,7 +63,7 @@ namespace fast_task {
             res = futex::unlock_and_wait_until(
                 &address,
                 [](void* address) { reinterpret_cast<std::atomic_uint8_t*>(address)->store(HAS_WAITERS, std::memory_order_release); },
-                [](void*) { return false; },
+                [](void*, void*) { return false; },
                 mut,
                 [](void* mut_, bool more_present) { reinterpret_cast<fast_task::mutex*>(mut_)->set_unlocked(more_present); return true; },
                 [](void* mut_, bool mark_request) {
@@ -88,7 +88,7 @@ namespace fast_task {
             futex::unlock_and_wait(
                 &address,
                 [](void* address) { reinterpret_cast<std::atomic_uint8_t*>(address)->store(HAS_WAITERS, std::memory_order_release); },
-                [](void*) { return false; },
+                [](void*, void*) { return false; },
                 mut,
                 [](void* mut_, bool more_present) { reinterpret_cast<fast_task::mutex*>(mut_)->set_unlocked(more_present); return true; },
                 [](void* mut_, bool mark_request) {
@@ -112,7 +112,7 @@ namespace fast_task {
             res = futex::unlock_and_wait_until(
                 &address,
                 [](void* address) { reinterpret_cast<std::atomic_uint8_t*>(address)->store(HAS_WAITERS, std::memory_order_release); },
-                [](void*) { return false; },
+                [](void*, void*) { return false; },
                 mut,
                 [](void* mut_, bool more_present) { reinterpret_cast<fast_task::mutex*>(mut_)->set_unlocked(more_present); return true; },
                 [](void* mut_, bool mark_request) {
@@ -222,7 +222,7 @@ namespace fast_task {
         futex::enter_wait_on_address(
             task,
             &address,
-            [](void* address) { reinterpret_cast<std::atomic_uint8_t*>(address)->store(HAS_WAITERS, std::memory_order_release); return false; },
+            [](void* address, void*) { reinterpret_cast<std::atomic_uint8_t*>(address)->store(HAS_WAITERS, std::memory_order_release); return false; },
             res->state
         );
     }
@@ -291,7 +291,7 @@ namespace fast_task {
         futex::enter_wait_on_address(
             task,
             &address,
-            [](void* address) { reinterpret_cast<std::atomic_uint8_t*>(address)->store(HAS_WAITERS, std::memory_order_release); return false; },
+            [](void* address, void*) { reinterpret_cast<std::atomic_uint8_t*>(address)->store(HAS_WAITERS, std::memory_order_release); return false; },
             res->state
         );
     }
@@ -344,7 +344,7 @@ namespace fast_task {
             task,
             &address,
             [](void* address) { reinterpret_cast<std::atomic_uint8_t*>(address)->store(HAS_WAITERS, std::memory_order_release); },
-            [](void*) { return false; },
+            [](void*, void*) { return false; },
             &mut,
             [](void* mut_, bool more_present) { reinterpret_cast<fast_task::mutex*>(mut_)->set_unlocked(more_present); return true; },
             [](void* mut_, bool mark_request) {
@@ -371,7 +371,7 @@ namespace fast_task {
             task,
             &address,
             [](void* address) { reinterpret_cast<std::atomic_uint8_t*>(address)->store(HAS_WAITERS, std::memory_order_release); },
-            [](void*) { return false; },
+            [](void*, void*) { return false; },
             &mut,
             [](void* mut_, bool more_present) { reinterpret_cast<fast_task::mutex*>(mut_)->set_unlocked(more_present); return true; },
             [](void* mut_, bool mark_request) {

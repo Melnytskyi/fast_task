@@ -31,7 +31,7 @@ namespace fast_task {
             return futex::wake_on_address(&state, semaphore_release_waiter_bit, count);
         }
 
-        bool sem_enter_check_callback(void* addr) {
+        bool sem_enter_check_callback(void* addr, void*) {
             auto& state = *reinterpret_cast<std::atomic_size_t*>(addr);
             size_t cur = state.load(std::memory_order_relaxed);
             while (true) {
@@ -92,7 +92,7 @@ namespace fast_task {
                 if (values.state.compare_exchange_weak(expected, expected - 1, std::memory_order_acquire, std::memory_order_relaxed))
                     return;
             }
-            futex::wait_on_address(&values.state, [](void* addr) {
+            futex::wait_on_address(&values.state, [](void* addr, void*) {
                 auto& state = *reinterpret_cast<std::atomic_size_t*>(addr);
                 size_t cur = state.load(std::memory_order_relaxed);
                 while (true) {
@@ -123,7 +123,7 @@ namespace fast_task {
                 if (values.state.compare_exchange_weak(expected, expected - 1, std::memory_order_acquire, std::memory_order_relaxed))
                     return true;
             }
-            if (!futex::wait_on_address_until(&values.state, [](void* addr) {
+            if (!futex::wait_on_address_until(&values.state, [](void* addr, void*) {
                     auto& state = *reinterpret_cast<std::atomic_size_t*>(addr);
                     size_t cur = state.load(std::memory_order_relaxed);
                     while (true) {
@@ -204,6 +204,7 @@ namespace fast_task {
             &sem_enter_check_callback,
             &sem_enter_lock_callback,
             state,
+            nullptr,
             {0},
             [](void* addr, size_t, futex::node_data) noexcept { semaphore::rollback_release(addr); }
         );
@@ -224,6 +225,7 @@ namespace fast_task {
             &sem_enter_lock_callback,
             state,
             time_point,
+            nullptr,
             {0},
             [](void* addr, size_t, futex::node_data) noexcept { semaphore::rollback_release(addr); }
         );
