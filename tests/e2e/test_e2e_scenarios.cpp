@@ -198,7 +198,7 @@ TEST(E2EScenarios, Scenario2_PriorityRequestRouterWithRateLimiterAndDeadlines) {
     std::this_thread::sleep_for(20ms);
 
     auto submit_req = [&](fast_task::task_priority prio, std::atomic<int>& counter, bool track_high, bool track_bg) {
-        router_pool.post(fast_task::task::create([&, prio, track_high, track_bg] {
+        router_pool.post(fast_task::task::create([&, track_high, track_bg] {
             concurrency_cap.lock();
             struct unlock_guard {
                 fast_task::limiter& l;

@@ -258,8 +258,8 @@ namespace fast_task::net {
         int error = 0;
         std::atomic<bool> cancelled_by_dtor{false};
 
-        native_state(util::native_worker_manager* mgr)
-            : util::native_worker_handle(mgr) {
+        native_state(util::native_worker_callback cb)
+            : util::native_worker_handle(cb) {
         }
 
         void cancel_and_wait() noexcept {
@@ -325,65 +325,49 @@ namespace fast_task::net {
 
     namespace {
         template <bool RequireTaskForOutBytes>
-        class FT_API_LOCAL net_completion_manager final : public util::native_worker_manager {
-        public:
-            void handle(util::native_worker_handle* overlap, int32_t res, uint32_t) override {
-                auto state = static_cast<native_state*>(overlap);
-                if (state->cancelled_by_dtor.load(std::memory_order_acquire)) {
-                    if (state->opcode() == util::operations::accept && res >= 0)
-                        ::close(res);
-                    state->awaiting_task = nullptr;
-                    auto* w = state->waiter;
-                    state->mark_completed();
-                    if (w)
-                        w->notify();
-                    return;
-                }
-                state->error = res < 0 ? -res : 0;
-                if constexpr (!RequireTaskForOutBytes) {
-                    if (state->out_processed_bytes)
-                        *state->out_processed_bytes = res > -1 ? res : -1;
-                }
-                if (state->on_complete)
-                    state->on_complete(static_cast<void*>(state));
-                task to_wake = std::move(state->awaiting_task);
+        void net_iocp_callback(util::native_worker_handle* overlap, int32_t res, uint32_t) {
+            auto state = static_cast<native_state*>(overlap);
+            if (state->cancelled_by_dtor.load(std::memory_order_acquire)) {
+                if (state->opcode() == util::operations::accept && res >= 0)
+                    ::close(res);
+                state->awaiting_task = nullptr;
                 auto* w = state->waiter;
-                if constexpr (RequireTaskForOutBytes) {
-                    if (to_wake && state->out_processed_bytes)
-                        *state->out_processed_bytes = res > -1 ? res : -1;
-                }
                 state->mark_completed();
-                if (to_wake) {
-                    transfer_task(std::move(to_wake));
-                } else if (w) {
+                if (w)
                     w->notify();
-                }
+                return;
             }
-        };
-
-        template <class T>
-        util::native_worker_manager* immortal_net_manager() noexcept {
-            struct FT_API_LOCAL holder {
-                union {
-                    T instance;
-                };
-                holder() noexcept { ::new (&instance) T(); }
-                ~holder() noexcept {}
-            };
-            static holder h;
-            return &h.instance;
+            state->error = res < 0 ? -res : 0;
+            if constexpr (!RequireTaskForOutBytes) {
+                if (state->out_processed_bytes)
+                    *state->out_processed_bytes = res > -1 ? res : -1;
+            }
+            if (state->on_complete)
+                state->on_complete(static_cast<void*>(state));
+            task to_wake = std::move(state->awaiting_task);
+            auto* w = state->waiter;
+            if constexpr (RequireTaskForOutBytes) {
+                if (to_wake && state->out_processed_bytes)
+                    *state->out_processed_bytes = res > -1 ? res : -1;
+            }
+            state->mark_completed();
+            if (to_wake) {
+                transfer_task(std::move(to_wake));
+            } else if (w) {
+                w->notify();
+            }
         }
 
-        util::native_worker_manager* socket_completion_mgr() noexcept {
-            return immortal_net_manager<net_completion_manager<true>>();
+        util::native_worker_callback socket_completion_mgr() noexcept {
+            return &net_iocp_callback<true>;
         }
 
-        util::native_worker_manager* common_net_completion_mgr() noexcept {
-            return immortal_net_manager<net_completion_manager<false>>();
+        util::native_worker_callback common_net_completion_mgr() noexcept {
+            return &net_iocp_callback<false>;
         }
 
         template <class HandlePtr, class PrepFn>
-        void close_fd_sync(HandlePtr& handle, util::native_worker_manager* mgr, PrepFn&& prep_fd) {
+        void close_fd_sync(HandlePtr& handle, util::native_worker_callback mgr, PrepFn&& prep_fd) {
             if (!handle)
                 return;
             int fd = handle->detach_socket();
@@ -834,7 +818,7 @@ namespace fast_task::net {
         std::optional<tcp_socket>* out_socket = nullptr;
         sockaddr_storage dest_addr{};
 
-        connect_state(util::native_worker_manager* mgr, std::optional<tcp_socket>* out, const address& ip_port)
+        connect_state(util::native_worker_callback mgr, std::optional<tcp_socket>* out, const address& ip_port)
             : native_state(mgr), out_socket(out) {
             memcpy(&dest_addr, ip_port.get_data(), sizeof(dest_addr));
             on_complete = [](void* base) {
@@ -913,7 +897,7 @@ namespace fast_task::net {
             struct iovec* bufs = nullptr;
             bool uses_heap = false;
 
-            recvv_state(util::native_worker_manager* mgr) : native_state(mgr) {
+            recvv_state(util::native_worker_callback mgr) : native_state(mgr) {
                 on_complete = [](void* base) {
                     auto s = static_cast<recvv_state*>(base);
                     if (s->uses_heap) {
@@ -983,7 +967,7 @@ namespace fast_task::net {
             struct iovec* bufs = nullptr;
             bool uses_heap = false;
 
-            sendv_state(util::native_worker_manager* mgr) : native_state(mgr) {
+            sendv_state(util::native_worker_callback mgr) : native_state(mgr) {
                 on_complete = [](void* base) {
                     auto s = static_cast<sendv_state*>(base);
                     if (s->uses_heap) {
@@ -1038,7 +1022,7 @@ namespace fast_task::net {
         int pipe_wfd = -1;
         bool close_file_on_complete = false;
 
-        transmit_file_state(util::native_worker_manager* mgr) : native_state(mgr) {
+        transmit_file_state(util::native_worker_callback mgr) : native_state(mgr) {
             on_complete = [](void* base) {
                 auto s = static_cast<transmit_file_state*>(base);
                 if (s->close_file_on_complete && s->file_handle != -1) {
@@ -1147,7 +1131,7 @@ namespace fast_task::net {
         const uint8_t* postfix_data = nullptr;
         uint32_t postfix_len = 0;
 
-        transmit_filev_state(util::native_worker_manager* mgr) : transmit_file_state(mgr) {}
+        transmit_filev_state(util::native_worker_callback mgr) : transmit_file_state(mgr) {}
     };
 
     bool tcp_socket::enter_sendv_file(const task& t, opaque_network_state& state, int32_t& bytes_sent, const std::span<const uint8_t> prefix, const std::span<const uint8_t> postfix, const char* file_path, size_t file_path_len, uint32_t data_len, uint64_t offset, uint32_t) {
@@ -1357,7 +1341,7 @@ namespace fast_task::net {
         std::optional<tcp_socket>* out_socket = nullptr;
         int32_t new_fd = -1;
 
-        accept_state(util::native_worker_manager* mgr) : native_state(mgr) {
+        accept_state(util::native_worker_callback mgr) : native_state(mgr) {
             out_processed_bytes = &new_fd;
         }
     };
@@ -1586,7 +1570,7 @@ namespace fast_task::net {
         struct msghdr msg{};
         sockaddr_storage sender_addr{};
 
-        udp_recv_state(util::native_worker_manager* h, address* sender, uint32_t* bytes, uint8_t* data, size_t size)
+        udp_recv_state(util::native_worker_callback h, address* sender, uint32_t* bytes, uint8_t* data, size_t size)
             : native_state(h), out_sender(sender), out_bytes(bytes) {
             out_processed_bytes = &bytes_io;
             iov.iov_base = data;
@@ -1615,7 +1599,7 @@ namespace fast_task::net {
         struct msghdr msg{};
         sockaddr_storage dest_addr{};
 
-        udp_send_state(util::native_worker_manager* h, uint32_t* bytes, const uint8_t* data, size_t size, const address* to = nullptr)
+        udp_send_state(util::native_worker_callback h, uint32_t* bytes, const uint8_t* data, size_t size, const address* to = nullptr)
             : native_state(h), out_bytes(bytes) {
             out_processed_bytes = &bytes_io;
             iov.iov_base = const_cast<uint8_t*>(data);
@@ -1643,7 +1627,7 @@ namespace fast_task::net {
         struct msghdr msg{};
         sockaddr_storage sender_addr{};
 
-        udp_recvv_state(util::native_worker_manager* h, address* sender, uint32_t* bytes)
+        udp_recvv_state(util::native_worker_callback h, address* sender, uint32_t* bytes)
             : native_state(h), out_sender(sender), out_bytes(bytes) {
             out_processed_bytes = &bytes_io;
             if (sender) {
@@ -1675,7 +1659,7 @@ namespace fast_task::net {
         struct msghdr msg{};
         sockaddr_storage dest_addr{};
 
-        udp_sendv_state(util::native_worker_manager* h, uint32_t* bytes, const address* to = nullptr)
+        udp_sendv_state(util::native_worker_callback h, uint32_t* bytes, const address* to = nullptr)
             : native_state(h), out_bytes(bytes) {
             out_processed_bytes = &bytes_io;
             if (to) {
@@ -2168,7 +2152,7 @@ namespace fast_task::net {
     #pragma endregion
     #pragma region DNS
 
-    struct FT_API_LOCAL resolve_impl : public util::native_worker_manager, public std::enable_shared_from_this<resolve_impl> {
+    struct FT_API_LOCAL resolve_impl : public std::enable_shared_from_this<resolve_impl> {
         ares_channel channel = nullptr;
         address* out_single = nullptr;
         std::vector<address>* out_multi = nullptr;
@@ -2187,13 +2171,20 @@ namespace fast_task::net {
             bool is_active;
             sock_poll_handle* next;
 
-            sock_poll_handle(resolve_impl* s, ares_socket_t f)
-                : util::native_worker_handle(s), fd(f), events(0), is_active(false), next(nullptr) {}
+            sock_poll_handle(resolve_impl*, ares_socket_t f)
+                : util::native_worker_handle(&iocp_callback), fd(f), events(0), is_active(false), next(nullptr) {}
+
+            static void iocp_callback(util::native_worker_handle* h, int32_t res, uint32_t flags) {
+                auto* ph = static_cast<sock_poll_handle*>(h);
+                std::shared_ptr<resolve_impl> keep_alive = std::move(ph->owner);
+                if (keep_alive)
+                    keep_alive->handle(h, res, flags);
+            }
         };
 
         sock_poll_handle* active_polls = nullptr;
 
-        ~resolve_impl() override {
+        ~resolve_impl() {
             if (channel) {
                 in_ares_call = true;
                 ares_destroy(channel);
@@ -2261,9 +2252,8 @@ namespace fast_task::net {
             }
         }
 
-        void handle(util::native_worker_handle* h, int32_t res, uint32_t) override {
+        void handle(util::native_worker_handle* h, int32_t res, uint32_t) {
             auto* ph = static_cast<sock_poll_handle*>(h);
-            std::shared_ptr<resolve_impl> keep_alive = std::move(ph->owner);
 
             task to_resume;
             {

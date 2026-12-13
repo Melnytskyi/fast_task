@@ -72,20 +72,28 @@ namespace fast_task::file {
         bool in_flight = false;
         bool destroy_on_complete = false;
 
-        File_(util::native_worker_manager* manager, int handle, const char* buffer, uint32_t buffer_size, uint64_t offset)
-            : util::native_worker_handle(manager), fm(reinterpret_cast<file_manager*>(manager)), handle(handle), buffer_size(buffer_size), offset(offset), is_read(false), required_full(true), buffer_alloc(true) {
+        static void iocp_callback(class util::native_worker_handle* overlapped, int32_t res, uint32_t) {
+            auto file = static_cast<File_*>(overlapped);
+            if (res <= 0)
+                file->error_filter(-res);
+            else
+                file->operation_fullifed(res);
+        }
+
+        File_(file_manager* manager, int handle, const char* buffer, uint32_t buffer_size, uint64_t offset)
+            : util::native_worker_handle(&iocp_callback), fm(manager), handle(handle), buffer_size(buffer_size), offset(offset), is_read(false), required_full(true), buffer_alloc(true) {
             this->buffer = new char[buffer_size];
             if (buffer_size > 0)
                 memcpy(this->buffer, buffer, buffer_size);
         }
 
-        File_(util::native_worker_manager* manager, int handle, uint32_t buffer_size, uint64_t offset, bool required_full = true)
-            : util::native_worker_handle(manager), fm(reinterpret_cast<file_manager*>(manager)), handle(handle), buffer_size(buffer_size), offset(offset), is_read(true), required_full(required_full), buffer_alloc(true) {
+        File_(file_manager* manager, int handle, uint32_t buffer_size, uint64_t offset, bool required_full = true)
+            : util::native_worker_handle(&iocp_callback), fm(manager), handle(handle), buffer_size(buffer_size), offset(offset), is_read(true), required_full(required_full), buffer_alloc(true) {
             this->buffer = new char[buffer_size];
         }
 
-        File_(bool buffer_alloc, util::native_worker_manager* manager, int handle, char* buffer, uint32_t buffer_size, uint64_t offset)
-            : util::native_worker_handle(manager), fm(reinterpret_cast<file_manager*>(manager)), handle(handle), buffer_size(buffer_size), offset(offset), is_read(false), required_full(true), buffer_alloc(buffer_alloc) {
+        File_(bool buffer_alloc, file_manager* manager, int handle, char* buffer, uint32_t buffer_size, uint64_t offset)
+            : util::native_worker_handle(&iocp_callback), fm(manager), handle(handle), buffer_size(buffer_size), offset(offset), is_read(false), required_full(true), buffer_alloc(buffer_alloc) {
             if (buffer_alloc) {
                 this->buffer = new char[buffer_size];
                 if (buffer_size > 0)
@@ -94,8 +102,8 @@ namespace fast_task::file {
                 this->buffer = buffer;
         }
 
-        File_(util::native_worker_manager* manager, int handle, char* buffer, uint32_t buffer_size, uint64_t offset, bool required_full)
-            : util::native_worker_handle(manager), fm(reinterpret_cast<file_manager*>(manager)), handle(handle), buffer_size(buffer_size), offset(offset), is_read(true), required_full(required_full), buffer_alloc(false) {
+        File_(file_manager* manager, int handle, char* buffer, uint32_t buffer_size, uint64_t offset, bool required_full)
+            : util::native_worker_handle(&iocp_callback), fm(manager), handle(handle), buffer_size(buffer_size), offset(offset), is_read(true), required_full(required_full), buffer_alloc(false) {
             this->buffer = buffer;
         }
 
@@ -108,19 +116,19 @@ namespace fast_task::file {
         const bool required_full;
         const bool buffer_alloc;
 
-        static File_* command_write(util::native_worker_manager* manager, int handle, char* buffer, uint32_t buffer_size, uint64_t offset) {
+        static File_* command_write(file_manager* manager, int handle, char* buffer, uint32_t buffer_size, uint64_t offset) {
             return new File_(true, manager, handle, buffer, buffer_size, offset);
         }
 
-        static File_* command_write_inline(util::native_worker_manager* manager, int handle, char* buffer, uint32_t buffer_size, uint64_t offset) {
+        static File_* command_write_inline(file_manager* manager, int handle, char* buffer, uint32_t buffer_size, uint64_t offset) {
             return new File_(false, manager, handle, buffer, buffer_size, offset);
         }
 
-        static File_* command_read(util::native_worker_manager* manager, int handle, uint32_t buffer_size, uint64_t offset, bool required_full = true) {
+        static File_* command_read(file_manager* manager, int handle, uint32_t buffer_size, uint64_t offset, bool required_full = true) {
             return new File_(manager, handle, buffer_size, offset, required_full);
         }
 
-        static File_* command_read_inline(util::native_worker_manager* manager, int handle, char* buffer, uint32_t buffer_size, uint64_t offset, bool required_full = true) {
+        static File_* command_read_inline(file_manager* manager, int handle, char* buffer, uint32_t buffer_size, uint64_t offset, bool required_full = true) {
             return new File_(manager, handle, buffer, buffer_size, offset, required_full);
         }
 
@@ -400,7 +408,7 @@ namespace fast_task::file {
         };
     } // namespace name
 
-    class FT_API_LOCAL file_manager : public util::native_worker_manager {
+    class FT_API_LOCAL file_manager {
         int _handle = -1;
         uint64_t write_pointer = 0;
         uint64_t read_pointer = 0;
@@ -978,7 +986,7 @@ namespace fast_task::file {
                 return res;
         }
 
-        void handle(class util::native_worker_handle* overlapped, int32_t res, uint32_t) override {
+        static void handle(class util::native_worker_handle* overlapped, int32_t res, uint32_t) {
             auto file = (File_*)overlapped;
             if (res <= 0)
                 file->error_filter(-res);

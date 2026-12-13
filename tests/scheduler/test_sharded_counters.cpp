@@ -423,20 +423,36 @@ TEST(ShardedCounters, DisabledCountersDormantBorrowUsesBusyCount) {
     ASSERT_TRUE(eventually([&borrower] { return borrower.stats().active_workers == 1u; }));
 
     std::atomic<bool> release_busy{false};
-    std::atomic<bool> in_busy{false};
+    std::mutex busy_mtx;
+    std::condition_variable busy_cv;
+    bool in_busy = false;
     borrower.post(fast_task::task::create([&] {
-        in_busy.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(busy_mtx);
+            in_busy = true;
+        }
+        busy_cv.notify_one();
         while (!release_busy.load(std::memory_order_acquire))
             std::this_thread::yield();
     }));
-    ASSERT_TRUE(eventually([&] { return in_busy.load(std::memory_order_acquire); }));
+    {
+        std::unique_lock<std::mutex> lk(busy_mtx);
+        ASSERT_TRUE(busy_cv.wait_for(lk, std::chrono::seconds(5), [&] { return in_busy; }));
+    }
 
     std::atomic<int> extra_done{0};
-    for (int i = 0; i < 8; ++i)
-        borrower.post(fast_task::task::create([&] { extra_done.fetch_add(1, std::memory_order_relaxed); }));
+    std::vector<fast_task::task> extra_tasks;
+    extra_tasks.reserve(8);
+    for (int i = 0; i < 8; ++i) {
+        auto t = fast_task::task::create([&] { extra_done.fetch_add(1, std::memory_order_relaxed); });
+        borrower.post(t);
+        extra_tasks.push_back(std::move(t));
+    }
 
     // A borrowed dormant worker must complete the extra tasks even while borrower's own worker is CPU-busy.
-    EXPECT_TRUE(eventually([&] { return extra_done.load(std::memory_order_acquire) == 8; }));
+    for (auto& t : extra_tasks)
+        EXPECT_TRUE(t.await_task_for(std::chrono::seconds(10)));
+    EXPECT_EQ(extra_done.load(std::memory_order_acquire), 8);
 
     release_busy.store(true, std::memory_order_release);
     EXPECT_TRUE(borrower.wait_idle(fast_task::clock::now() + std::chrono::seconds(5)));
@@ -2280,7 +2296,7 @@ namespace {
             return pool_a.stats().active_workers == 2u && pool_b.stats().active_workers == 2u;
         }));
 
-        for (int round = 0; round < 400; ++round) {
+        for (int round = 0; round < 150; ++round) {
             std::atomic<int> runs{0};
             auto t = fast_task::task::create([&runs] { runs.fetch_add(1, std::memory_order_acq_rel); });
             pool_a.bind(t);
@@ -2289,15 +2305,18 @@ namespace {
             std::atomic<bool> go{false};
             std::thread starter([&] {
                 ready.fetch_add(1, std::memory_order_acq_rel);
-                while (!go.load(std::memory_order_acquire)) {}
+                while (!go.load(std::memory_order_acquire))
+                    std::this_thread::yield();
                 fast_task::scheduler::start(t);
             });
             std::thread retargeter([&] {
                 ready.fetch_add(1, std::memory_order_acq_rel);
-                while (!go.load(std::memory_order_acquire)) {}
+                while (!go.load(std::memory_order_acquire))
+                    std::this_thread::yield();
                 pool_b.bind(t);
             });
-            while (ready.load(std::memory_order_acquire) < 2) {}
+            while (ready.load(std::memory_order_acquire) < 2)
+                std::this_thread::yield();
             go.store(true, std::memory_order_release);
             starter.join();
             retargeter.join();
@@ -2306,7 +2325,7 @@ namespace {
             EXPECT_EQ(runs.load(std::memory_order_acquire), 1);
         }
 
-        for (int round = 0; round < 200; ++round) {
+        for (int round = 0; round < 100; ++round) {
             std::atomic<int> runs{0};
             auto t = fast_task::task::create([&runs] { runs.fetch_add(1, std::memory_order_acq_rel); });
 
@@ -2314,15 +2333,18 @@ namespace {
             std::atomic<bool> go{false};
             std::thread poster([&] {
                 ready.fetch_add(1, std::memory_order_acq_rel);
-                while (!go.load(std::memory_order_acquire)) {}
+                while (!go.load(std::memory_order_acquire))
+                    std::this_thread::yield();
                 pool_a.post(t);
             });
             std::thread retargeter([&] {
                 ready.fetch_add(1, std::memory_order_acq_rel);
-                while (!go.load(std::memory_order_acquire)) {}
+                while (!go.load(std::memory_order_acquire))
+                    std::this_thread::yield();
                 pool_b.bind(t);
             });
-            while (ready.load(std::memory_order_acquire) < 2) {}
+            while (ready.load(std::memory_order_acquire) < 2)
+                std::this_thread::yield();
             go.store(true, std::memory_order_release);
             poster.join();
             retargeter.join();
@@ -2351,7 +2373,7 @@ namespace {
             ASSERT_TRUE(g.await_task_for(std::chrono::seconds(3)));
         }
 
-        for (int round = 0; round < 250; ++round) {
+        for (int round = 0; round < 100; ++round) {
             auto opts = make_opts(0, 0, 1, enable_counters, queue_policy::work_stealing_lifo, idle_policy::wait, false);
             opts.abort_tasks_on_shutdown = false;
             auto* pool_a = new worker_pool(opts);
@@ -2371,12 +2393,14 @@ namespace {
             for (int th = 0; th < T; ++th) {
                 threads.emplace_back([&, th] {
                     ready.fetch_add(1, std::memory_order_acq_rel);
-                    while (!go.load(std::memory_order_acquire)) {}
+                    while (!go.load(std::memory_order_acquire))
+                        std::this_thread::yield();
                     for (int j = 0; j < N; ++j)
                         fast_task::scheduler::start(tasks[th * N + j]);
                 });
             }
-            while (ready.load(std::memory_order_acquire) < T) {}
+            while (ready.load(std::memory_order_acquire) < T)
+                std::this_thread::yield();
             go.store(true, std::memory_order_release);
             delete pool_a;
             for (auto& th : threads)

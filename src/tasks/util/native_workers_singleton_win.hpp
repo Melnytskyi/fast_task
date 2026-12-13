@@ -26,11 +26,7 @@
 #include <Windows.h>
 
 namespace fast_task::util {
-    class FT_API_LOCAL native_worker_manager {
-    public:
-        virtual void handle(void* data, class native_worker_handle* overlapped, unsigned long dwBytesTransferred) = 0;
-        virtual ~native_worker_manager() noexcept(false) = default;
-    };
+    using native_worker_callback = void (*)(void* data, class native_worker_handle* overlapped, unsigned long dwBytesTransferred);
 
     inline std::atomic<uint64_t> active_win_io_ops{0};
 
@@ -39,10 +35,10 @@ namespace fast_task::util {
 
     public:
         OVERLAPPED overlapped;
-        native_worker_manager* manager;
+        native_worker_callback callback;
 
-        native_worker_handle(native_worker_manager* manager)
-            : manager(manager) {
+        native_worker_handle(native_worker_callback callback)
+            : callback(callback) {
             SecureZeroMemory(&overlapped, sizeof(OVERLAPPED));
             active_win_io_ops.fetch_add(1, std::memory_order_acq_rel);
         }
@@ -97,9 +93,9 @@ namespace fast_task::util {
                     if (entry.lpCompletionKey == WAKEUP_KEY && entry.lpOverlapped == nullptr)
                         continue;
                     auto overlap = reinterpret_cast<native_worker_handle*>(entry.lpOverlapped);
-                    if (!overlap || !overlap->manager)
+                    if (!overlap || !overlap->callback)
                         continue;
-                    overlap->manager->handle(
+                    overlap->callback(
                         reinterpret_cast<void*>(entry.lpCompletionKey),
                         overlap,
                         entry.dwNumberOfBytesTransferred

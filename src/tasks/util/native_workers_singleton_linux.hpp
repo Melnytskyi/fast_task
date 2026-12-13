@@ -45,11 +45,7 @@ namespace fast_task::util {
     void driver_notify_io_submission() noexcept;
     void driver_notify_io_submission_no_spawn() noexcept;
 
-    class FT_API_LOCAL native_worker_manager {
-    public:
-        virtual void handle(class native_worker_handle* overlapped, int32_t res, uint32_t flags) = 0;
-        virtual ~native_worker_manager() noexcept(false) = default;
-    };
+    using native_worker_callback = void (*)(class native_worker_handle* overlapped, int32_t res, uint32_t flags);
     enum class operations : uint8_t {
         nop,
         connect,
@@ -73,7 +69,7 @@ namespace fast_task::util {
 
     class FT_API_LOCAL native_worker_handle {
         friend class native_workers_singleton;
-        native_worker_manager* manager;
+        native_worker_callback callback;
 
         struct iov_args {
             const iovec* iov;
@@ -177,8 +173,8 @@ namespace fast_task::util {
         void mark_completed() noexcept {
             io_in_flight.store(false, std::memory_order_release);
         }
-        native_worker_handle(native_worker_manager* manager)
-            : manager(manager) {
+        native_worker_handle(native_worker_callback callback)
+            : callback(callback) {
             request_data.b.buf = nullptr;
             request_data.b.buf_index = 0;
             request_data.b.len = 0;
@@ -699,7 +695,7 @@ namespace fast_task::util {
                     continue;
                 }
 
-                if (!handle->manager) {
+                if (!handle->callback) {
                     handle->mark_completed();
                     active_io_ops.fetch_sub(1, std::memory_order_release);
                     continue;
@@ -876,7 +872,7 @@ namespace fast_task::util {
                         res += static_cast<int32_t>(handle->request_data.splice_total);
                 }
 
-                handle->manager->handle(handle, res, flags);
+                handle->callback(handle, res, flags);
                 active_io_ops.fetch_sub(1, std::memory_order_release);
             }
         }
@@ -913,12 +909,12 @@ namespace fast_task::util {
         static void complete_epoll_handle(native_worker_handle* h, int32_t res, uint32_t flags) {
             if (!h)
                 return;
-            if (h->request_data.opcode == operations::async_cancel || !h->manager) {
+            if (h->request_data.opcode == operations::async_cancel || !h->callback) {
                 h->mark_completed();
                 active_io_ops.fetch_sub(1, std::memory_order_release);
                 return;
             }
-            h->manager->handle(h, res, flags);
+            h->callback(h, res, flags);
             active_io_ops.fetch_sub(1, std::memory_order_release);
         }
 

@@ -297,20 +297,31 @@ TEST(PreemptionTest, RegistersAndSimdPreservedAcrossPreemptionAndMigration) {
     ASSERT_TRUE(wait_workers(pool, 2));
 
     constexpr size_t task_count = 6;
-    constexpr uint64_t iterations = 25'000'000;
+    constexpr uint64_t chunk_iterations = 2'000'000;
 
     std::vector<compute_result> expected(task_count);
     for (size_t i = 0; i < task_count; ++i)
-        expected[i] = run_compute_workload(i + 1, iterations);
+        expected[i] = run_compute_workload(i + 1, chunk_iterations);
 
     std::vector<compute_result> actual(task_count);
     std::vector<fast_task::task> tasks;
     tasks.reserve(task_count);
+    std::atomic<bool> stop_compute{false};
+    std::atomic<size_t> int_mismatches{0};
+    std::atomic<size_t> fp_mismatches{0};
 
     for (size_t i = 0; i < task_count; ++i) {
         auto t = fast_task::task::create(
-            [&actual, i] {
-                actual[i] = run_compute_workload(i + 1, iterations);
+            [&actual, &expected, &stop_compute, &int_mismatches, &fp_mismatches, i] {
+                compute_result res{};
+                do {
+                    res = run_compute_workload(i + 1, chunk_iterations);
+                    if (res.int_acc != expected[i].int_acc)
+                        int_mismatches.fetch_add(1, std::memory_order_relaxed);
+                    if (res.fp_acc != expected[i].fp_acc)
+                        fp_mismatches.fetch_add(1, std::memory_order_relaxed);
+                } while (!stop_compute.load(std::memory_order_acquire));
+                actual[i] = res;
             },
             nullptr,
             fast_task::time_point::min(),
@@ -320,6 +331,17 @@ TEST(PreemptionTest, RegistersAndSimdPreservedAcrossPreemptionAndMigration) {
         tasks.push_back(std::move(t));
     }
 
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (std::chrono::steady_clock::now() < deadline) {
+        size_t seen = 0;
+        for (size_t i = 0; i < task_count; ++i)
+            seen += tasks[i].get_counter_interrupt();
+        if (seen >= 1u)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    stop_compute.store(true, std::memory_order_release);
+
     size_t total_interrupts = 0;
     for (size_t i = 0; i < task_count; ++i) {
         tasks[i].await_task();
@@ -327,6 +349,8 @@ TEST(PreemptionTest, RegistersAndSimdPreservedAcrossPreemptionAndMigration) {
         EXPECT_EQ(actual[i].int_acc, expected[i].int_acc) << "Integer state corrupted in task " << i;
         EXPECT_DOUBLE_EQ(actual[i].fp_acc, expected[i].fp_acc) << "FP/SIMD state corrupted in task " << i;
     }
+    EXPECT_EQ(int_mismatches.load(std::memory_order_relaxed), 0u);
+    EXPECT_EQ(fp_mismatches.load(std::memory_order_relaxed), 0u);
 
     EXPECT_GE(total_interrupts, 1u)
         << "Expected at least one preemption across 6 background compute tasks on 2 workers";

@@ -146,6 +146,7 @@ TEST(StwSlots, ConcurrentJoinAndLeaveDuringActiveStw) {
                 pool.join_pool(ctx);
                 ctx.poll(1);
                 pool.leave_pool(ctx);
+                std::this_thread::yield();
             }
         });
     }

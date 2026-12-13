@@ -1268,7 +1268,6 @@ namespace fast_task::file {
 
                 explicit atomic_async_ofstream(const std::filesystem::path& path)
                     : std::iostream(nullptr),
-                      real_path(path),
                       handle(
                           file_handle::open(
                               path.string() + ".atomic.tmp",
@@ -1277,7 +1276,8 @@ namespace fast_task::file {
                               file_flags{},
                               share_mode{true, false, false}
                           )
-                      ) {
+                      ),
+                      real_path(path) {
                     if (handle.is_open()) {
                         set_rdbuf(new async_filebuf(handle));
                         clear();

@@ -272,7 +272,7 @@ namespace fast_task {
             static constexpr bool use_heap = sizeof(T) > 1024;
 
             struct FT_API_LOCAL empty_t {};
-            [[no_unique_address]] std::conditional_t<use_heap, empty_t, T> inline_val{};
+            std::conditional_t<use_heap, empty_t, T> inline_val{};
             std::conditional_t<use_heap, T*, empty_t> heap_ptr = {};
 
             snapshot_holder() noexcept {
@@ -311,12 +311,18 @@ namespace fast_task {
                 return 0;
             } else {
                 constexpr uint32_t max_slots = counter_max_slots<StorageT, IsGlobal>();
-                exec_snapshot<max_slots> s1;
+                snapshot_holder<exec_snapshot<max_slots>> s1_h;
+                if (!s1_h)
+                    return 0;
+                auto& s1 = s1_h.get();
                 sample_exec<StorageT, IsGlobal>(base, s1);
                 if (s1.sum > threshold && s1.sum >= 0)
                     return static_cast<size_t>(s1.sum);
 
-                exec_snapshot<max_slots> s2;
+                snapshot_holder<exec_snapshot<max_slots>> s2_h;
+                if (!s2_h)
+                    return s1.sum >= 0 ? static_cast<size_t>(s1.sum) : 0;
+                auto& s2 = s2_h.get();
                 unsigned negative_stable_spins = 0;
                 constexpr unsigned max_negative_stable_spins = 64;
                 for (;;) {
@@ -1083,6 +1089,8 @@ namespace fast_task {
                         if constexpr (D == driver_mode::enabled) {
                             if (loc && driver_claimable<std::memory_order_seq_cst>(loc) && glob.driver.driver_needed())
                                 return true;
+                        } else {
+                            (void)loc;
                         }
                         if constexpr (S == worker_scale::dynamic) {
                             if (base.threads.surplus())
@@ -1449,6 +1457,8 @@ namespace fast_task {
                         if constexpr (D == driver_mode::enabled) {
                             if (loc && driver_claimable<std::memory_order_seq_cst>(loc) && glob.driver.driver_needed())
                                 return true;
+                        } else {
+                            (void)loc;
                         }
                         return false;
                     },
