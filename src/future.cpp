@@ -17,10 +17,14 @@ namespace fast_task {
 
     void future<void>::get() {
         wait();
+        if (!has_result)
+            throw std::runtime_error("Future has no result.");
     }
 
     void future<void>::take() {
         wait();
+        if (!has_result)
+            throw std::runtime_error("Future has no result.");
     }
 
     void future<void>::callback(const task& task) {

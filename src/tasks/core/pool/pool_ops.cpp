@@ -331,8 +331,13 @@ namespace fast_task {
                     if (s1.equals(s2)) {
                         if (s2.sum >= 0)
                             return static_cast<size_t>(s2.sum);
-                        if (++negative_stable_spins >= max_negative_stable_spins)
-                            return 0;
+                        if (++negative_stable_spins >= max_negative_stable_spins) {
+                            std::lock_guard<fast_task::native::spin_lock> fold_lk(base.runtime.counter_fold_lock);
+                            sample_exec<StorageT, IsGlobal>(base, s2);
+                            if (s2.sum >= 0)
+                                return static_cast<size_t>(s2.sum);
+                            return (threshold == 0) ? 1 : 0;
+                        }
                         std::this_thread::yield();
                     } else if (s2.sum > threshold && s2.sum >= 0) {
                         return static_cast<size_t>(s2.sum);
@@ -1425,7 +1430,7 @@ namespace fast_task {
                         const bool timer_due =
                             glob.timing.enabled.load(std::memory_order_acquire) &&
                             glob.timing.wheel.next_deadline() <= fast_task::clock::now();
-                        if (timer_due || io::io_reactor::has_ready_work())
+                        if (timer_due || io::io_reactor::has_ready_work() || io::io_reactor::has_active_or_pending_io())
                             glob.driver.poll(nullptr);
                         if (pool.runtime.paused.load(std::memory_order_acquire) &&
                             !pool.runtime.stop_requested.load(std::memory_order_acquire) &&
@@ -1665,7 +1670,7 @@ namespace fast_task {
                             continue;
                         }
 
-                        if (timer_due || io::io_reactor::has_ready_work())
+                        if (timer_due || io::io_reactor::has_ready_work() || io::io_reactor::has_active_or_pending_io())
                             glob.driver.poll(&loc);
 
                         if (has_runnable() || pool.work_event.current_epoch() != work_epoch) {

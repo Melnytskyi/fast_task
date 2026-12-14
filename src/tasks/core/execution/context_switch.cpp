@@ -14,13 +14,16 @@
 #include <tasks/util/light_stack.hpp>
 
 namespace fast_task {
-    void swapCtx() {
+    static void swapCtxImpl(bool from_preempt) {
         auto pre_switch_loc = get_loc();
         if (pre_switch_loc) {
             stop_timer();
             auto& task_data = get_data(pre_switch_loc->curr_task);
-            if (task_data.get_is_on_scheduler())
+            if (task_data.get_is_on_scheduler()) {
+                if (from_preempt)
+                    return;
                 throw invalid_context();
+            }
             pre_switch_loc->context_in_swap = true;
             preserve_interrupt_data();
 #ifdef FT_ENABLE_PREEMPTIVE_SCHEDULER
@@ -60,7 +63,7 @@ namespace fast_task {
                 throw;
             }
 #if defined(FT_EXCEPTION_POLICY_PRESERVE)
-            if (get_execution_data(&task_data).switch_preserve)
+            if (!from_preempt && get_execution_data(&task_data).switch_preserve)
                 std::rethrow_exception(std::move(get_execution_data(&task_data).switch_preserve));
 #endif
             restore_interrupt_data();
@@ -69,17 +72,35 @@ namespace fast_task {
 #endif
             task_data.increment_awake_check();
             get_loc()->context_in_swap = false;
-            if (task_data.get_invalid_switch_caught()) {
-                task_data.set_invalid_switch_caught(false);
-                throw invalid_switch();
+            if (!from_preempt) {
+                if (task_data.get_invalid_switch_caught()) {
+                    task_data.set_invalid_switch_caught(false);
+                    throw invalid_switch();
+                }
+                constexpr auto timeout_disabled = fast_task::time_point::min().time_since_epoch().count();
+                if (get_execution_data(&task_data).timeout != timeout_disabled)
+                    if (get_execution_data(&task_data).timeout <= fast_task::clock::now().time_since_epoch().count())
+                        throw task_cancellation();
+                timer_reinit();
             }
-            constexpr auto timeout_disabled = fast_task::time_point::min().time_since_epoch().count();
-            if (get_execution_data(&task_data).timeout != timeout_disabled)
-                if (get_execution_data(&task_data).timeout <= fast_task::clock::now().time_since_epoch().count())
-                    throw task_cancellation();
-            timer_reinit();
-        } else
+        } else {
+            if (from_preempt)
+                return;
             throw invalid_context();
+        }
+    }
+
+    void swapCtx() {
+        swapCtxImpl(false);
+    }
+
+    void swapCtxFromPreempt() noexcept {
+        try {
+            swapCtxImpl(true);
+        } catch (const boost::context::detail::forced_unwind&) {
+            std::terminate();
+        } catch (...) {
+        }
     }
 
     void swapCtxUnlock(native::spin_lock& lock) {
@@ -89,7 +110,15 @@ namespace fast_task {
             throw invalid_context();
         }
         loc->pending_unlock_spin = &lock;
-        swapCtx();
+        try {
+            swapCtx();
+        } catch (...) {
+            if (auto* cur = get_loc()) {
+                if (cur->pending_unlock_spin == &lock)
+                    cur->pending_unlock_spin = nullptr;
+            }
+            throw;
+        }
     }
 
     boost::context::continuation context_exec(boost::context::continuation&& sink) {
@@ -111,6 +140,8 @@ namespace fast_task {
         } catch (const task_cancellation& cancel) {
             forceCancelCancellation(cancel);
         } catch (const boost::context::detail::forced_unwind&) {
+            stop_timer();
+            flush_interrupt_data();
             throw;
         } catch (...) {
             get_loc()->ex_ptr = std::current_exception();
@@ -139,6 +170,8 @@ namespace fast_task {
         } catch (task_cancellation& cancel) {
             forceCancelCancellation(cancel);
         } catch (const boost::context::detail::forced_unwind&) {
+            stop_timer();
+            flush_interrupt_data();
             auto* loc = get_loc();
             uint32_t acc_pool_slot = task_object::unassigned_pool_slot;
             const bool claimed = task_obj.claim_completion_for_end(&acc_pool_slot);

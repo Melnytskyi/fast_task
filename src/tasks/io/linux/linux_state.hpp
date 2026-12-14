@@ -208,13 +208,10 @@ namespace fast_task::io {
             }
 
             virtual void submit(io_request* handle, bool allow_spawn, bool is_resubmit) = 0;
-            virtual bool await_cancel_fd(int) noexcept {
-                return false;
-            }
-            virtual bool await_cancel_fd_all(int) noexcept {
-                return false;
-            }
             virtual void cleanup_fd(int) noexcept {}
+            virtual bool is_fd_epoch_current(int, uint32_t) noexcept {
+                return true;
+            }
         };
 
         struct FT_API_LOCAL completed_file_op {
@@ -239,8 +236,9 @@ namespace fast_task::io {
 
         void file_pool_submit(linux_io_backend& base, file_pool_state& fp, io_request* handle);
         bool file_pool_try_cancel(file_pool_state& fp, io_request* target) noexcept;
-        bool file_pool_drain_completions(file_pool_state& fp, void (*complete_fn)(io_request*, int32_t, uint32_t));
-        void file_pool_shutdown(file_pool_state& fp) noexcept;
+        void file_pool_cancel_fd(file_pool_state& fp, int fd, std::vector<io_request*>& out) noexcept;
+        bool file_pool_drain_completions(file_pool_state& fp, void (*complete_fn)(io_request*, int32_t, uint32_t) noexcept) noexcept;
+        void file_pool_shutdown(file_pool_state& fp, void (*complete_fn)(io_request*, int32_t, uint32_t) noexcept) noexcept;
 
 #if FT_ENABLE_IO_URING
         linux_io_backend* try_create_uring_reactor(int wakeup_eventfd, int& out_err);

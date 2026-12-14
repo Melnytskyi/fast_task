@@ -20,6 +20,7 @@
 #include <tasks/util/interrupt.hpp>
 
 #ifdef FT_ENABLE_PREEMPTIVE_SCHEDULER
+    #include <boost/context/continuation.hpp>
     #if PLATFORM_WINDOWS
         #ifndef NOMINMAX
             #define NOMINMAX
@@ -58,6 +59,8 @@ namespace fast_task::interrupt {
         std::atomic<size_t> enabled_timers{0};
     #if PLATFORM_WINDOWS
         std::shared_ptr<struct handle> handle;
+        std::atomic<bool> in_trampoline{false};
+        std::atomic<fast_task::executors_local*> worker_loc{nullptr};
     #else
         timer_t timerid{};
         bool timer_created = false;
@@ -69,6 +72,9 @@ namespace fast_task::interrupt {
         #endif
         #if defined(__linux__) && defined(__aarch64__)
         ucontext_t* restore_ucontext = nullptr;
+        bool defer_arm = false;
+        bool has_deferred_its = false;
+        struct itimerspec deferred_its{};
         #endif
     #endif
 
@@ -178,6 +184,35 @@ namespace fast_task::interrupt {
 
     timer_handle::timer_handle() = default;
 
+    void ft_win_preempt_entry(void*) noexcept {
+        struct rearm_guard {
+            bool arm = false;
+
+            ~rearm_guard() {
+                if (arm) {
+                    try {
+                        fast_task::timer_reinit();
+                    } catch (...) {
+                    }
+                }
+            }
+        } guard;
+        try {
+            auto& t = get_timer();
+            auto cb = t.interrupt;
+            const bool should_call = (cb != nullptr && t.guard_zones.load(std::memory_order_acquire) == 0);
+            t.in_trampoline.store(false, std::memory_order_release);
+            if (cb != nullptr)
+                guard.arm = true;
+            if (should_call)
+                cb();
+        } catch (const boost::context::detail::forced_unwind&) {
+            guard.arm = false;
+            std::terminate();
+        } catch (...) {
+        }
+    }
+
     unsigned __stdcall interrupt_processor_main(void* raw) {
         auto* h = static_cast<handle*>(raw);
         while (true) {
@@ -203,15 +238,36 @@ namespace fast_task::interrupt {
                 if (fast_task::native::thread::suspend(id)) {
                     if (data->enabled_timers.load(std::memory_order_acquire) == 0) {
                         fast_task::native::thread::resume(id);
-                    } else if (data->guard_zones.load(std::memory_order_acquire) != 0) {
+                    } else if (data->guard_zones.load(std::memory_order_acquire) != 0 || data->in_trampoline.load(std::memory_order_acquire)) {
                         fast_task::native::thread::resume(id);
                         requeue = true;
                     } else {
+                        auto* loc = data->worker_loc.load(std::memory_order_acquire);
                         auto cb = data->interrupt;
-                        if (cb != nullptr)
-                            fast_task::native::thread::insert_context(id, (void (*)(void*))cb, nullptr);
+                        const bool eligible =
+                            cb != nullptr &&
+                            loc != nullptr &&
+                            loc->is_task_thread &&
+                            !loc->context_in_swap &&
+                            loc->curr_task != nullptr &&
+                            !fast_task::get_data(loc->curr_task).get_is_on_scheduler();
+                        if (!eligible) {
+                            if (cb != nullptr && loc != nullptr && loc->is_task_thread &&
+                                data->enabled_timers.load(std::memory_order_acquire) != 0) {
+                                requeue = true;
+                            }
+                        } else if (data->enabled_timers.exchange(0, std::memory_order_acq_rel) != 0) {
+                            data->in_trampoline.store(true, std::memory_order_release);
+                            if (!fast_task::native::thread::insert_context(id, &ft_win_preempt_entry, nullptr)) {
+                                data->in_trampoline.store(false, std::memory_order_release);
+                                data->enabled_timers.store(1, std::memory_order_release);
+                                requeue = true;
+                            }
+                        }
                         fast_task::native::thread::resume(id);
                     }
+                } else if (data->enabled_timers.load(std::memory_order_acquire) != 0) {
+                    requeue = true;
                 }
             }
 
@@ -261,6 +317,11 @@ namespace fast_task::interrupt {
         interrupt_unsafe_region guard;
         if (old_value)
             *old_value = timer.timer_value;
+        timer.enabled_timers.store(0, std::memory_order_release);
+        if (timer.timer_handle_ != nullptr) {
+            DeleteTimerQueueTimer(NULL, timer.timer_handle_, INVALID_HANDLE_VALUE);
+            timer.timer_handle_ = nullptr;
+        }
         if (new_value == nullptr)
             return false;
 
@@ -271,10 +332,7 @@ namespace fast_task::interrupt {
 
         timer.timer_value = *new_value;
         timer.thread_id = fast_task::native::this_thread::get_id();
-        if (timer.timer_handle_ != nullptr) {
-            DeleteTimerQueueTimer(NULL, timer.timer_handle_, INVALID_HANDLE_VALUE);
-            timer.timer_handle_ = nullptr;
-        }
+        timer.worker_loc.store(fast_task::get_loc(), std::memory_order_release);
         if (CreateTimerQueueTimer(
                 &timer.timer_handle_,
                 NULL,
@@ -292,14 +350,17 @@ namespace fast_task::interrupt {
 
     void stop_timer() {
         interrupt_unsafe_region region;
+        timer.enabled_timers.store(0, std::memory_order_release);
         if (timer.timer_handle_ != nullptr) {
             DeleteTimerQueueTimer(NULL, timer.timer_handle_, INVALID_HANDLE_VALUE);
             timer.timer_handle_ = nullptr;
         }
-        timer.enabled_timers.store(0, std::memory_order_release);
     }
 
     void uninstall_timer_handle_local() {
+        interrupt_unsafe_region region;
+        fast_task::interrupt::timer.enabled_timers.store(0, std::memory_order_release);
+        fast_task::interrupt::timer.worker_loc.store(nullptr, std::memory_order_release);
         fast_task::interrupt::stop_timer();
         if (!fast_task::interrupt::timer.handle)
             return;
@@ -326,13 +387,24 @@ void ft_linux_preempt_trampoline_sse();
 void ft_linux_preempt_trampoline_avx();
 void ft_linux_preempt_trampoline_avx512();
 
-__attribute__((used, noinline)) void ft_linux_preempt_entry() {
-    auto& t = fast_task::interrupt::get_timer();
-    auto cb = t.interrupt;
-    const bool should_call = (cb != nullptr && t.enabled_timers.exchange(0, std::memory_order_acq_rel) != 0 && t.guard_zones.load(std::memory_order_acquire) == 0);
-    t.in_trampoline.store(false, std::memory_order_release);
-    if (should_call) {
-        cb();
+__attribute__((used, noinline)) void ft_linux_preempt_entry() noexcept {
+    try {
+        auto& t = fast_task::interrupt::get_timer();
+        std::atomic_signal_fence(std::memory_order_acquire);
+        auto cb = t.interrupt;
+        const bool can_call = (cb != nullptr && t.guard_zones.load(std::memory_order_acquire) == 0);
+        const bool should_call = can_call && (t.enabled_timers.exchange(0, std::memory_order_acq_rel) != 0);
+        t.in_trampoline.store(false, std::memory_order_release);
+        std::atomic_signal_fence(std::memory_order_acq_rel);
+        if (should_call) {
+            cb();
+            fast_task::timer_reinit();
+        } else if (cb != nullptr && t.enabled_timers.load(std::memory_order_acquire) != 0) {
+            fast_task::timer_reinit();
+        }
+    } catch (const boost::context::detail::forced_unwind&) {
+        std::terminate();
+    } catch (...) {
     }
 }
 }
@@ -402,45 +474,90 @@ namespace fast_task::interrupt {
 
         void posix_restore_signal_handler([[maybe_unused]] int signum, [[maybe_unused]] siginfo_t* info, void* uctx_raw) {
             auto& t = get_timer();
+            std::atomic_signal_fence(std::memory_order_acquire);
             ucontext_t* saved = t.restore_ucontext;
             t.restore_ucontext = nullptr;
             if (saved && uctx_raw) {
                 auto* dst = static_cast<ucontext_t*>(uctx_raw);
                 copy_aarch64_mcontext(dst->uc_mcontext, saved->uc_mcontext);
             }
+            std::atomic_signal_fence(std::memory_order_release);
             t.in_trampoline.store(false, std::memory_order_release);
+            if (t.has_deferred_its && t.timer_created) {
+                t.has_deferred_its = false;
+                t.enabled_timers.store(1, std::memory_order_release);
+                timer_settime(t.timerid, 0, &t.deferred_its, nullptr);
+            }
         }
 
-        [[noreturn]] void ft_linux_aarch64_preempt_entry(ucontext_t* saved_uc) {
-            auto& t = get_timer();
-            auto cb = t.interrupt;
-            const bool should_call = (cb != nullptr && t.enabled_timers.exchange(0, std::memory_order_acq_rel) != 0 && t.guard_zones.load(std::memory_order_acquire) == 0);
-            t.in_trampoline.store(false, std::memory_order_release);
-            if (should_call) {
-                cb();
+        [[noreturn]] void ft_linux_aarch64_preempt_entry(ucontext_t* saved_uc) noexcept {
+            bool need_rearm = false;
+            try {
+                auto& t = get_timer();
+                std::atomic_signal_fence(std::memory_order_acquire);
+                auto cb = t.interrupt;
+                const bool can_call = (cb != nullptr && t.guard_zones.load(std::memory_order_acquire) == 0);
+                const bool should_call = can_call && (t.enabled_timers.exchange(0, std::memory_order_acq_rel) != 0);
+                need_rearm = should_call || (cb != nullptr && t.enabled_timers.load(std::memory_order_acquire) != 0);
+                t.in_trampoline.store(false, std::memory_order_release);
+                std::atomic_signal_fence(std::memory_order_acq_rel);
+                if (should_call)
+                    cb();
+            } catch (const boost::context::detail::forced_unwind&) {
+                std::terminate();
+            } catch (...) {
             }
             auto& cur = get_timer();
-            cur.in_trampoline.store(true, std::memory_order_relaxed);
+            cur.in_trampoline.store(true, std::memory_order_release);
             cur.restore_ucontext = saved_uc;
+            std::atomic_signal_fence(std::memory_order_acq_rel);
+            if (need_rearm) {
+                try {
+                    cur.defer_arm = true;
+                    fast_task::timer_reinit();
+                    cur.defer_arm = false;
+                } catch (...) {
+                    cur.defer_arm = false;
+                }
+            }
             syscall(SYS_tgkill, getpid(), syscall(SYS_gettid), PREEMPTION_RESTORE_SIGNAL);
             std::terminate();
         }
     }
         #endif
 
+    inline void rearm_retry_timer_in_signal(timer_handle& t) noexcept {
+        if (!t.timer_created)
+            return;
+        if (t.enabled_timers.load(std::memory_order_acquire) == 0)
+            return;
+        struct itimerspec retry_its{};
+        retry_its.it_value.tv_nsec = 1000000L; // 1 ms one-shot retry after transient block
+        timer_settime(t.timerid, 0, &retry_its, nullptr);
+    }
+
     void posix_signal_handler([[maybe_unused]] int signum, [[maybe_unused]] siginfo_t* info, void* uctx_raw) {
         auto& t = get_timer();
-        if (t.interrupt == nullptr || t.enabled_timers.load(std::memory_order_relaxed) == 0)
+        if (t.interrupt == nullptr || t.enabled_timers.load(std::memory_order_acquire) == 0)
             return;
-        if (t.in_trampoline.load(std::memory_order_relaxed))
+        if (t.in_trampoline.load(std::memory_order_acquire)) {
+            rearm_retry_timer_in_signal(t);
             return;
-        if (t.guard_zones.load(std::memory_order_relaxed) != 0)
+        }
+        if (t.guard_zones.load(std::memory_order_acquire) != 0) {
+            rearm_retry_timer_in_signal(t);
             return;
+        }
+        std::atomic_signal_fence(std::memory_order_acquire);
 
         #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
         auto* loc = fast_task::get_loc();
-        if (!loc || !loc->is_task_thread || loc->context_in_swap || !loc->curr_task)
+        if (!loc || !loc->is_task_thread || !loc->curr_task)
             return;
+        if (loc->context_in_swap) {
+            rearm_retry_timer_in_signal(t);
+            return;
+        }
         auto& task_obj = fast_task::get_data(loc->curr_task);
         if (task_obj.get_is_on_scheduler())
             return;
@@ -461,13 +578,16 @@ namespace fast_task::interrupt {
         const uintptr_t orig_rip = static_cast<uintptr_t>(uc->uc_mcontext.gregs[REG_RIP]);
 
         constexpr uintptr_t min_headroom = 8192;
-        if (orig_rsp <= stack_low + min_headroom || orig_rsp > stack_high)
+        if (orig_rsp <= stack_low + min_headroom || orig_rsp > stack_high) {
+            rearm_retry_timer_in_signal(t);
             return;
+        }
 
         const uintptr_t new_rsp = orig_rsp - 128 - sizeof(uintptr_t);
         *reinterpret_cast<uintptr_t*>(new_rsp) = orig_rip;
 
-        t.in_trampoline.store(true, std::memory_order_relaxed);
+        t.in_trampoline.store(true, std::memory_order_release);
+        std::atomic_signal_fence(std::memory_order_release);
         uc->uc_mcontext.gregs[REG_RSP] = static_cast<greg_t>(new_rsp);
         uc->uc_mcontext.gregs[REG_RIP] = reinterpret_cast<greg_t>(linux_preempt_trampoline_ptr);
             #elif defined(__aarch64__)
@@ -481,13 +601,16 @@ namespace fast_task::interrupt {
         constexpr uintptr_t min_headroom = 8192;
         if (orig_sp <= stack_low || orig_sp > stack_high ||
             safe_top <= stack_low + 1024 + sizeof(ucontext_t) + min_headroom ||
-            new_sp <= stack_low + min_headroom || new_sp >= safe_top)
+            new_sp <= stack_low + min_headroom || new_sp >= safe_top) {
+            rearm_retry_timer_in_signal(t);
             return;
+        }
 
         auto* saved_uc = reinterpret_cast<ucontext_t*>(new_sp);
         std::memcpy(saved_uc, uc, sizeof(ucontext_t));
 
-        t.in_trampoline.store(true, std::memory_order_relaxed);
+        t.in_trampoline.store(true, std::memory_order_release);
+        std::atomic_signal_fence(std::memory_order_release);
         uc->uc_mcontext.sp = static_cast<uint64_t>(new_sp);
         uc->uc_mcontext.regs[0] = static_cast<uint64_t>(new_sp);
         uc->uc_mcontext.regs[30] = 0;
@@ -574,11 +697,14 @@ namespace fast_task::interrupt {
         its.it_interval.tv_sec = new_value->it_interval.tv_sec;
         its.it_interval.tv_nsec = new_value->it_interval.tv_usec * 1000;
 
-        if (its.it_interval.tv_sec == 0 && its.it_interval.tv_nsec == 0 &&
-            (its.it_value.tv_sec != 0 || its.it_value.tv_nsec != 0)) {
-            its.it_interval.tv_nsec = 1'000'000;
-        }
         auto& t = get_timer();
+        #if defined(__linux__) && defined(__aarch64__)
+        if (t.defer_arm) {
+            t.deferred_its = its;
+            t.has_deferred_its = true;
+            return true;
+        }
+        #endif
         t.enabled_timers.store(1, std::memory_order_release);
         if (timer_settime(t.timerid, 0, &its, NULL) == -1) {
             t.enabled_timers.store(0, std::memory_order_release);
@@ -610,6 +736,8 @@ namespace fast_task::interrupt {
     }
 
     void stop_timer() {}
+
+    void uninstall_timer_handle_local() {}
 }
 
 namespace fast_task {

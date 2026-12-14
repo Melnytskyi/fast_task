@@ -34,12 +34,9 @@ namespace fast_task::io {
         explicit io_request(io_callback callback) noexcept
             : callback(callback) {
             SecureZeroMemory(&overlapped, sizeof(OVERLAPPED));
-            detail::on_io_op_started();
         }
 
-        ~io_request() {
-            detail::on_io_op_finished();
-        }
+        ~io_request() = default;
 
         io_request() = delete;
         io_request(const io_request&) = delete;
@@ -49,8 +46,19 @@ namespace fast_task::io {
     };
 
     static_assert(std::is_standard_layout_v<io_request>, "io_request must be standard-layout");
+    static_assert(offsetof(io_request, overlapped) == 0, "OVERLAPPED must be at offset 0 of io_request");
+    static_assert(sizeof(io_request) == sizeof(OVERLAPPED) + sizeof(io_callback), "io_request must contain only OVERLAPPED and io_callback");
+
+    inline void on_win_op_started() noexcept {
+        detail::on_io_op_started();
+    }
+
+    inline void on_win_op_finished() noexcept {
+        detail::on_io_op_finished();
+    }
 
     bool register_handle(HANDLE hFile, void* data);
+    void unregister_handle(HANDLE hFile) noexcept;
     bool post_work(io_request* overlapped, size_t completion_key, DWORD dwBytesTransferred = 0);
 }
 

@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <liburing.h>
@@ -19,6 +20,9 @@
 #include <poll.h>
 #include <sys/resource.h>
 #include <time.h>
+#include <unistd.h>
+#include <unordered_map>
+#include <vector>
 
 namespace fast_task::io::detail {
     namespace {
@@ -26,23 +30,52 @@ namespace fast_task::io::detail {
         constexpr uintptr_t LINKED_PREREQ_TAG = 2;
         constexpr uint32_t MAX_SPLICE_CHUNK = 65536u;
 
+        struct in_ring_entry {
+            uint8_t remaining_sqes = 1;
+            bool main_cqe_seen = false;
+            bool is_close = false;
+            int close_fd = -1;
+            int32_t main_res = 0;
+            uint32_t main_flags = 0;
+            int32_t linked_error = 0;
+            bool need_prereq_cancel = false;
+        };
+
         struct uring_reactor_state final : linux_io_backend {
             io_uring ring{};
             std::mutex cq_lock;
+            std::mutex in_ring_mtx;
+            std::unordered_map<io_request*, in_ring_entry> in_ring_requests;
             bool wake_armed = false;
             bool ring_initialized = false;
 
             ~uring_reactor_state() override {
-                if (ring_initialized) {
-                    io_uring_queue_exit(&ring);
-                    ring_initialized = false;
-                }
+                shutdown_drain();
             }
 
             bool has_ready_work() noexcept override;
             bool poll(int timeout_ms) override;
+            void shutdown_drain() noexcept override;
             void submit(io_request* handle, bool allow_spawn, bool is_resubmit) override;
         };
+
+        void complete_uring_handle_noexcept(io_request* h, int32_t res, uint32_t flags) noexcept {
+            if (!h)
+                return;
+            op_finish_guard finish_guard;
+            auto cb = linux_io_access::callback(h);
+            const auto op = linux_io_access::data(h).opcode;
+            if (op == operations::async_cancel || !cb) {
+                h->mark_completed();
+                return;
+            }
+            try {
+                completing_request_guard comp_guard(h);
+                cb(h, res, flags);
+            } catch (...) {
+                h->mark_completed();
+            }
+        }
 
         void* linked_prereq_data(io_request* h) noexcept {
             return reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(h) | LINKED_PREREQ_TAG);
@@ -53,6 +86,13 @@ namespace fast_task::io::detail {
             switch (req.opcode) {
             case operations::fast_connect:
                 return (req.b.buf && req.b.len > 0) ? 2u : 1u;
+            case operations::async_cancel:
+                if (req.cancel_target) {
+                    const auto& target_req = linux_io_access::data(static_cast<const io_request*>(req.cancel_target));
+                    if (target_req.opcode == operations::fast_connect && target_req.b.buf && target_req.b.len > 0)
+                        return 2u;
+                }
+                return 1u;
             default:
                 return 1u;
             }
@@ -90,7 +130,7 @@ namespace fast_task::io::detail {
             return true;
         }
 
-        void drain_uring(uring_reactor_state& st) {
+        void drain_uring(uring_reactor_state& st, bool draining_for_shutdown = false) {
             if (!st.ring_initialized)
                 return;
 
@@ -115,30 +155,89 @@ namespace fast_task::io::detail {
                 if (user_data == WAKEUP_USER_DATA) {
                     drain_eventfd(st.wakeup_eventfd);
                     st.wake_armed = false;
-                    arm_wakeup_on(st);
+                    if (!draining_for_shutdown && !reactor_context().stopped.load(std::memory_order_acquire))
+                        arm_wakeup_on(st);
                     continue;
                 }
 
+                io_request* handle = nullptr;
                 if ((user_data & LINKED_PREREQ_TAG) != 0) {
-                    auto* handle = reinterpret_cast<io_request*>(user_data & ~LINKED_PREREQ_TAG);
-                    if (handle && res < 0) {
-                        auto& req = linux_io_access::data(handle);
-                        if (req.linked_error == 0)
-                            req.linked_error = res;
+                    handle = reinterpret_cast<io_request*>(user_data & ~LINKED_PREREQ_TAG);
+                    if (!handle)
+                        continue;
+                    bool ready_to_complete = false;
+                    int32_t main_res = 0;
+                    uint32_t main_flags = 0;
+                    int32_t linked_err = 0;
+                    {
+                        std::lock_guard rg(st.in_ring_mtx);
+                        auto it = st.in_ring_requests.find(handle);
+                        if (it != st.in_ring_requests.end()) {
+                            if (res < 0 && it->second.linked_error == 0)
+                                it->second.linked_error = res;
+                            if (it->second.remaining_sqes > 0)
+                                --it->second.remaining_sqes;
+                            if (it->second.remaining_sqes == 0 && it->second.main_cqe_seen) {
+                                main_res = it->second.main_res;
+                                main_flags = it->second.main_flags;
+                                linked_err = it->second.linked_error;
+                                st.in_ring_requests.erase(it);
+                                ready_to_complete = true;
+                            }
+                        }
                     }
-                    continue;
+                    if (!ready_to_complete)
+                        continue;
+                    res = main_res;
+                    flags = main_flags;
+                    if (linked_err != 0)
+                        linux_io_access::data(handle).linked_error = linked_err;
+                } else {
+                    handle = reinterpret_cast<io_request*>(user_data);
+                    if (!handle)
+                        continue;
+                    bool ready_to_complete = true;
+                    int32_t linked_err = 0;
+                    {
+                        std::lock_guard rg(st.in_ring_mtx);
+                        auto it = st.in_ring_requests.find(handle);
+                        if (it != st.in_ring_requests.end()) {
+                            if (it->second.remaining_sqes > 0)
+                                --it->second.remaining_sqes;
+                            if (it->second.remaining_sqes > 0) {
+                                it->second.main_cqe_seen = true;
+                                it->second.main_res = res;
+                                it->second.main_flags = flags;
+                                ready_to_complete = false;
+                            } else {
+                                linked_err = it->second.linked_error;
+                                st.in_ring_requests.erase(it);
+                            }
+                        }
+                    }
+                    if (!ready_to_complete)
+                        continue;
+                    if (linked_err != 0)
+                        linux_io_access::data(handle).linked_error = linked_err;
                 }
-
-                auto* handle = reinterpret_cast<io_request*>(user_data);
-                if (!handle)
-                    continue;
 
                 auto& req = linux_io_access::data(handle);
                 auto cb = linux_io_access::callback(handle);
 
                 if (req.opcode == operations::async_cancel || !cb) {
-                    handle->mark_completed();
-                    on_io_op_finished();
+                    complete_uring_handle_noexcept(handle, res, flags);
+                    continue;
+                }
+
+                if (draining_for_shutdown) {
+                    if (req.opcode == operations::close) {
+                        int32_t close_res = res;
+                        if (close_res == -ECANCELED && req.fd >= 0)
+                            close_res = (::close(req.fd) == 0) ? 0 : -errno;
+                        complete_uring_handle_noexcept(handle, close_res, flags);
+                    } else {
+                        complete_uring_handle_noexcept(handle, -ECANCELED, flags);
+                    }
                     continue;
                 }
 
@@ -157,8 +256,8 @@ namespace fast_task::io::detail {
                             if (resubmit_uring(st, handle))
                                 return true;
                         } catch (...) {
-                            on_io_op_finished();
-                            throw;
+                            res = -ENOMEM;
+                            return false;
                         }
                         res = -ECANCELED;
                         return false;
@@ -294,14 +393,22 @@ namespace fast_task::io::detail {
                         res += static_cast<int32_t>(req.splice_total);
                 }
 
-                cb(handle, res, flags);
-                on_io_op_finished();
+                complete_uring_handle_noexcept(handle, res, flags);
             }
         }
 
         bool prepare_handle_sqe(uring_reactor_state& st, io_request* h) {
             if (!st.ring_initialized)
                 return false;
+
+            auto& req = linux_io_access::data(h);
+            if (req.opcode != operations::async_cancel &&
+                req.opcode != operations::close &&
+                req.opcode != operations::nop &&
+                linux_io_access::cancel_requested(h).load(std::memory_order_acquire)) {
+                complete_uring_handle_noexcept(h, -ECANCELED, 0);
+                return true;
+            }
 
             const unsigned needed = needed_sqes_for(h);
             if (io_uring_sq_space_left(&st.ring) < needed)
@@ -325,8 +432,24 @@ namespace fast_task::io::detail {
                 }
             }
 
-            auto& req = linux_io_access::data(h);
             req.linked_error = 0;
+
+            try {
+                std::lock_guard rg(st.in_ring_mtx);
+                in_ring_entry entry{};
+                entry.remaining_sqes = static_cast<uint8_t>(needed);
+                entry.is_close = (req.opcode == operations::close);
+                entry.close_fd = entry.is_close ? req.fd : -1;
+                entry.need_prereq_cancel = (req.opcode == operations::fast_connect && needed == 2u);
+                st.in_ring_requests.emplace(h, entry);
+            } catch (...) {
+                for (unsigned j = 0; j < needed; ++j) {
+                    io_uring_prep_nop(sqes[j]);
+                    io_uring_sqe_set_data(sqes[j], nullptr);
+                }
+                complete_uring_handle_noexcept(h, -ENOMEM, 0);
+                return true;
+            }
 
             switch (req.opcode) {
             case operations::nop:
@@ -421,8 +544,15 @@ namespace fast_task::io::detail {
                 io_uring_sqe_set_data(sqes[0], h);
                 break;
             case operations::async_cancel:
-                io_uring_prep_cancel(sqes[0], req.cancel_target, 0);
-                io_uring_sqe_set_data(sqes[0], h);
+                if (needed == 2u) {
+                    io_uring_prep_cancel(sqes[0], linked_prereq_data(static_cast<io_request*>(req.cancel_target)), 0);
+                    io_uring_sqe_set_data(sqes[0], linked_prereq_data(h));
+                    io_uring_prep_cancel(sqes[1], req.cancel_target, 0);
+                    io_uring_sqe_set_data(sqes[1], h);
+                } else {
+                    io_uring_prep_cancel(sqes[0], req.cancel_target, 0);
+                    io_uring_sqe_set_data(sqes[0], h);
+                }
                 break;
             case operations::read:
                 io_uring_prep_read(sqes[0], req.fd, const_cast<void*>(req.b.buf), req.b.len, req.offset);
@@ -489,13 +619,15 @@ namespace fast_task::io::detail {
         }
 
         bool uring_reactor_state::poll(int timeout_ms) {
-            if (!ring_initialized)
+            if (!ring_initialized || reactor_context().stopped.load(std::memory_order_acquire))
                 return false;
             if (!wake_armed && wakeup_eventfd >= 0)
                 arm_wakeup_on(*this);
 
             auto flush_uring_nonblocking = [&]() -> bool {
                 for (int round = 0; round < 64; ++round) {
+                    if (reactor_context().stopped.load(std::memory_order_acquire))
+                        return false;
                     build_submissions(*this);
                     const bool has_sq = io_uring_sq_ready(&ring) != 0;
                     const bool has_overflow = io_uring_cq_has_overflow(&ring);
@@ -523,6 +655,8 @@ namespace fast_task::io::detail {
             build_submissions(*this);
             if (io_uring_cq_ready(&ring) != 0 || io_uring_cq_has_overflow(&ring))
                 return flush_uring_nonblocking();
+            if (reactor_context().stopped.load(std::memory_order_acquire))
+                return false;
 
             io_uring_cqe* cqe = nullptr;
             __kernel_timespec ts{};
@@ -541,6 +675,106 @@ namespace fast_task::io::detail {
 
             drain_uring(*this);
             return flush_uring_nonblocking();
+        }
+
+        void uring_reactor_state::shutdown_drain() noexcept {
+            if (!ring_initialized)
+                return;
+            drain_uring(*this, /*draining_for_shutdown=*/true);
+
+            io_request* handles[256];
+            size_t count;
+            while ((count = queue.try_dequeue_bulk(handles, 256)) > 0) {
+                pending_submissions.fetch_sub(static_cast<uint32_t>(count), std::memory_order_acq_rel);
+                for (size_t i = 0; i < count; ++i) {
+                    const auto& req = linux_io_access::data(handles[i]);
+                    if (req.opcode == operations::close) {
+                        const int32_t close_res = (req.fd >= 0) ? ((::close(req.fd) == 0) ? 0 : -errno) : 0;
+                        complete_uring_handle_noexcept(handles[i], close_res, 0);
+                    } else {
+                        complete_uring_handle_noexcept(handles[i], -ECANCELED, 0);
+                    }
+                }
+            }
+
+            // Flush any SQEs already placed in the SQ ring before issuing cancellations.
+            if (io_uring_sq_ready(&ring) > 0)
+                io_uring_submit(&ring);
+            drain_uring(*this, /*draining_for_shutdown=*/true);
+
+            std::vector<void*> cancel_keys;
+            try {
+                std::lock_guard rg(in_ring_mtx);
+                cancel_keys.reserve(in_ring_requests.size() * 2 + 1);
+                for (const auto& [req, entry] : in_ring_requests) {
+                    if (entry.need_prereq_cancel)
+                        cancel_keys.push_back(linked_prereq_data(req));
+                    if (!entry.is_close)
+                        cancel_keys.push_back(req);
+                }
+            } catch (...) {
+            }
+            if (wake_armed)
+                cancel_keys.push_back(reinterpret_cast<void*>(WAKEUP_USER_DATA));
+
+            for (void* key : cancel_keys) {
+                io_uring_sqe* sqe = io_uring_get_sqe(&ring);
+                if (!sqe) {
+                    io_uring_submit(&ring);
+                    drain_uring(*this, /*draining_for_shutdown=*/true);
+                    sqe = io_uring_get_sqe(&ring);
+                }
+                if (!sqe)
+                    break;
+                io_uring_prep_cancel(sqe, key, 0);
+                io_uring_sqe_set_data(sqe, nullptr);
+            }
+            if (io_uring_sq_ready(&ring) > 0)
+                io_uring_submit(&ring);
+
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+            for (;;) {
+                drain_uring(*this, /*draining_for_shutdown=*/true);
+                bool empty = false;
+                {
+                    std::lock_guard rg(in_ring_mtx);
+                    empty = in_ring_requests.empty();
+                }
+                if (empty || std::chrono::steady_clock::now() >= deadline)
+                    break;
+
+                __kernel_timespec ts{};
+                ts.tv_sec = 0;
+                ts.tv_nsec = 50000000LL;
+                io_uring_cqe* cqe = nullptr;
+                const int wret = io_uring_submit_and_wait_timeout(&ring, &cqe, 1, &ts, nullptr);
+                drain_uring(*this, /*draining_for_shutdown=*/true);
+                if (wret < 0 && wret != -ETIME && wret != -EINTR && wret != -EBUSY && wret != -EAGAIN)
+                    break;
+            }
+
+            io_uring_queue_exit(&ring);
+            ring_initialized = false;
+
+            for (;;) {
+                io_request* req = nullptr;
+                in_ring_entry entry{};
+                {
+                    std::lock_guard rg(in_ring_mtx);
+                    if (in_ring_requests.empty())
+                        break;
+                    auto it = in_ring_requests.begin();
+                    req = it->first;
+                    entry = it->second;
+                    in_ring_requests.erase(it);
+                }
+                if (entry.is_close) {
+                    const int32_t close_res = (entry.close_fd >= 0) ? ((::close(entry.close_fd) == 0) ? 0 : -errno) : 0;
+                    complete_uring_handle_noexcept(req, close_res, 0);
+                } else {
+                    complete_uring_handle_noexcept(req, -ECANCELED, 0);
+                }
+            }
         }
 
         void uring_reactor_state::submit(io_request* handle, bool allow_spawn, bool is_resubmit) {

@@ -40,6 +40,7 @@ namespace fast_task {
             if (num_blocks > max_arena_blocks)
                 num_blocks = max_arena_blocks;
         }
+        static_assert(max_arena_blocks * block_size <= (1ull << 28), "arena size exceeds 16-bit page offset addressing");
         size_t arena_size = num_blocks * block_size;
 
         void* base = os_alloc(arena_size);
@@ -47,6 +48,7 @@ namespace fast_task {
             expanding_.store(false, std::memory_order_release);
             throw std::bad_alloc();
         }
+        assert((reinterpret_cast<uintptr_t>(base) & 0xFFFu) == 0 && "os_alloc must return page-aligned memory");
         auto* begin = static_cast<std::byte*>(base) + 128;
         auto* end = begin + arena_size - 128;
 

@@ -137,10 +137,10 @@ TEST(PreemptionTest, InterruptUnsafeRegionDefersPreemption) {
                 ran_inside_region.store(other_ran.load(std::memory_order_acquire), std::memory_order_release);
             }
 
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            const auto wait_other = std::chrono::steady_clock::now() + std::chrono::seconds(5);
             volatile uint64_t sink = 0;
             while (!other_ran.load(std::memory_order_acquire) &&
-                   std::chrono::steady_clock::now() < deadline) {
+                   std::chrono::steady_clock::now() < wait_other) {
                 for (int i = 0; i < 4096; ++i)
                     sink = sink + static_cast<uint64_t>(i);
             }
@@ -175,7 +175,7 @@ TEST(PreemptionTest, InterruptUnsafeRegionDefersPreemption) {
     EXPECT_FALSE(ran_inside_region.load(std::memory_order_acquire))
         << "Preemption must not fire while inside interrupt_unsafe_region";
     EXPECT_TRUE(other_ran.load(std::memory_order_acquire))
-        << "Deferred preemption must fire after leaving interrupt_unsafe_region";
+        << "Preemption must fire automatically after leaving interrupt_unsafe_region without explicit yield";
     EXPECT_GE(spinner.get_counter_interrupt(), 1u);
 
     fast_task::scheduler::shut_down();
@@ -510,6 +510,55 @@ TEST(PreemptionTest, PartB_GuardZonesBalancedAfterContendedFutexUnderPreemption)
 
     EXPECT_TRUE(preempted_other_ran.load(std::memory_order_acquire));
     EXPECT_GE(spinner.get_counter_interrupt(), 1u);
+
+    fast_task::scheduler::shut_down();
+}
+
+TEST(PreemptionTest, PreemptedExpiredTaskCancelsAtCooperativePointWithoutCrash) {
+    auto pool = fast_task::scheduler::worker_pool::create(single_worker_options(1));
+    ASSERT_TRUE(wait_workers(pool, 1));
+
+    std::atomic<bool> started{false};
+    std::atomic<bool> saw_cancellation{false};
+    std::atomic<bool> completed{false};
+
+    auto timed_task = fast_task::task::create(
+        [&] {
+            started.store(true, std::memory_order_release);
+            const auto compute_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(160);
+            volatile uint64_t sink = 0;
+            while (std::chrono::steady_clock::now() < compute_until) {
+                for (int i = 0; i < 2048; ++i)
+                    sink = sink + static_cast<uint64_t>(i);
+            }
+            try {
+                fast_task::this_task::check_cancellation();
+            } catch (const fast_task::task_cancellation&) {
+                saw_cancellation.store(true, std::memory_order_release);
+            }
+            completed.store(true, std::memory_order_release);
+        },
+        nullptr,
+        fast_task::clock::now() + std::chrono::milliseconds(40),
+        fast_task::task_priority::background
+    );
+    auto peer = fast_task::task::create(
+        [] { fast_task::this_task::yield(); },
+        nullptr,
+        fast_task::time_point::min(),
+        fast_task::task_priority::high
+    );
+
+    pool.post(timed_task);
+    while (!started.load(std::memory_order_acquire))
+        std::this_thread::yield();
+    pool.post(peer);
+
+    timed_task.await_task();
+    peer.await_task();
+
+    EXPECT_TRUE(completed.load(std::memory_order_acquire));
+    EXPECT_TRUE(saw_cancellation.load(std::memory_order_acquire));
 
     fast_task::scheduler::shut_down();
 }

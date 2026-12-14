@@ -12,7 +12,11 @@
 #include <thread>
 #include <vector>
 #ifdef __linux__
+    #include <cerrno>
+    #include <fcntl.h>
+    #include <poll.h>
     #include <time.h>
+    #include <unistd.h>
 #endif
 
 #include <helpers.hpp>
@@ -20,6 +24,10 @@
 #include <tasks/core/notify/driver.hpp>
 #include <tasks/core/pool/pool_impl.hpp>
 #include <tasks/core/runtime/runtime.hpp>
+#if defined(FT_API_STATIC) && !defined(_WIN32)
+    #include <tasks/io/io_reactor_ops.hpp>
+    #include <tasks/io/linux/linux_state.hpp>
+#endif
 
 namespace fast_task::util {
     void driver_notify_io_submission() noexcept;
@@ -966,3 +974,113 @@ TEST(DriverContext, T5_1_ConcurrentRequestWorkersRespectsMaxWorkers) {
     EXPECT_LE(static_cast<uint32_t>(st.active_workers) + st.dormant_workers, 6u);
     fast_task::scheduler::shut_down();
 }
+
+#if defined(FT_API_STATIC) && !defined(_WIN32)
+TEST(DriverContext, IoReactorIsolatedShutdownDrainAndLeaseHandshake) {
+    // Exercise the actual io_reactor::shutdown() -> backend->shutdown_drain()
+    // protocol (B-01, B-03, A-02) on an isolated io_reactor_context without
+    // shutting down the process-global glob.io reactor.
+    {
+        fast_task::io::io_reactor_context ctx;
+        int poll_pipe[2]{-1, -1};
+        int close_pipe[2]{-1, -1};
+        ASSERT_EQ(::pipe(poll_pipe), 0);
+        ASSERT_EQ(::pipe(close_pipe), 0);
+
+        struct req_result {
+            std::atomic<bool> done{false};
+            std::atomic<int32_t> res{0};
+        };
+        static req_result* s_poll_state = nullptr;
+        static req_result* s_close_state = nullptr;
+
+        req_result poll_state;
+        req_result close_state;
+        s_poll_state = &poll_state;
+        s_close_state = &close_state;
+
+        fast_task::io::io_request poll_req(+[](fast_task::io::io_request* r, int32_t res, uint32_t) {
+            r->mark_completed();
+            if (s_poll_state) {
+                s_poll_state->res.store(res, std::memory_order_release);
+                s_poll_state->done.store(true, std::memory_order_release);
+            }
+        });
+        fast_task::io::io_request close_req(+[](fast_task::io::io_request* r, int32_t res, uint32_t) {
+            r->mark_completed();
+            if (s_close_state) {
+                s_close_state->res.store(res, std::memory_order_release);
+                s_close_state->done.store(true, std::memory_order_release);
+            }
+        });
+
+        {
+            auto lease = fast_task::io::detail::acquire_backend(ctx, true);
+            ASSERT_TRUE(static_cast<bool>(lease));
+            auto* backend = static_cast<fast_task::io::detail::linux_io_backend*>(lease.get());
+
+            auto& preq = fast_task::io::detail::linux_io_access::data(&poll_req);
+            preq.opcode = fast_task::io::detail::operations::poll_add;
+            preq.fd = poll_pipe[0];
+            preq.mask = POLLIN;
+            backend->submit(&poll_req, /*allow_spawn=*/false, /*is_resubmit=*/false);
+            // Push poll_req into the active ring/epoll slot before shutdown.
+            (void)lease->poll(0);
+
+            auto& creq = fast_task::io::detail::linux_io_access::data(&close_req);
+            creq.opcode = fast_task::io::detail::operations::close;
+            creq.fd = close_pipe[0];
+            // Keep close_req in backend queue until shutdown_drain().
+            backend->submit(&close_req, /*allow_spawn=*/false, /*is_resubmit=*/false);
+        }
+
+        // Hold an active lease on another thread until stopping_bit flips.
+        std::atomic<bool> holder_acquired{false};
+        std::thread holder([&] {
+            auto lease = fast_task::io::detail::acquire_backend(ctx, false);
+            holder_acquired.store(true, std::memory_order_release);
+            while (!ctx.stopped.load(std::memory_order_acquire))
+                std::this_thread::yield();
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            lease.release();
+        });
+        while (!holder_acquired.load(std::memory_order_acquire))
+            std::this_thread::yield();
+
+        fast_task::io::io_reactor::shutdown(ctx);
+        holder.join();
+
+        EXPECT_TRUE(poll_state.done.load(std::memory_order_acquire));
+        EXPECT_EQ(poll_state.res.load(std::memory_order_acquire), -ECANCELED);
+        EXPECT_FALSE(poll_req.is_in_flight());
+
+        EXPECT_TRUE(close_state.done.load(std::memory_order_acquire));
+        EXPECT_EQ(close_state.res.load(std::memory_order_acquire), 0);
+        EXPECT_FALSE(close_req.is_in_flight());
+        errno = 0;
+        EXPECT_EQ(::fcntl(close_pipe[0], F_GETFD), -1);
+        EXPECT_EQ(errno, EBADF);
+
+        EXPECT_EQ(ctx.backend.load(std::memory_order_acquire), nullptr);
+        EXPECT_EQ(ctx.drain_state.load(std::memory_order_acquire), 1u);
+
+        s_poll_state = nullptr;
+        s_close_state = nullptr;
+        ::close(poll_pipe[0]);
+        ::close(poll_pipe[1]);
+        ::close(close_pipe[1]);
+    }
+
+    // Verify shutdown() invoked while caller holds a lease defers finalize until release (A-02).
+    {
+        fast_task::io::io_reactor_context ctx2;
+        auto lease = fast_task::io::detail::acquire_backend(ctx2, true);
+        ASSERT_TRUE(static_cast<bool>(lease));
+        fast_task::io::io_reactor::shutdown(ctx2);
+        EXPECT_EQ(ctx2.drain_state.load(std::memory_order_acquire), 0u);
+        lease.release();
+        EXPECT_EQ(ctx2.drain_state.load(std::memory_order_acquire), 1u);
+        EXPECT_EQ(ctx2.backend.load(std::memory_order_acquire), nullptr);
+    }
+}
+#endif

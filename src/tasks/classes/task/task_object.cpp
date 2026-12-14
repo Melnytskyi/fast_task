@@ -400,14 +400,16 @@ namespace fast_task {
     }
 
     task_object* task_object::use(task_object* obj) noexcept {
-        if (obj) {
-            uint32_t old_counter = obj->link_counter.fetch_add(1, std::memory_order_relaxed);
-            if (old_counter == 0) {
-                obj->link_counter.fetch_sub(1, std::memory_order_relaxed);
-                return nullptr;
+        if (!obj)
+            return nullptr;
+        uint32_t cur = obj->link_counter.load(std::memory_order_relaxed);
+        while (cur != 0) {
+            if (obj->link_counter.compare_exchange_weak(
+                    cur, cur + 1, std::memory_order_acquire, std::memory_order_relaxed)) {
+                return obj;
             }
         }
-        return obj;
+        return nullptr;
     }
 
     void task_object::free(task_object* obj) {

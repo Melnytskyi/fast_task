@@ -106,7 +106,7 @@ namespace fast_task {
         if (state.compare_exchange_strong(expected, self_id, std::memory_order_acquire, std::memory_order_relaxed))
             return;
         if ((expected & OWNER_MASK) == self_id)
-            return;
+            throw std::logic_error("Tried lock mutex twice");
         while (true) {
             futex::wait_on_address(&state, [](void* addr, void*) {
                 auto& state = *reinterpret_cast<std::atomic_size_t*>(addr);
@@ -149,7 +149,7 @@ namespace fast_task {
         if (state.compare_exchange_strong(expected, self_id, std::memory_order_acquire, std::memory_order_relaxed))
             return true;
         if ((expected & OWNER_MASK) == self_id)
-            return true;
+            return false;
         while (true) {
             if (!futex::wait_on_address_until(
                     &state,

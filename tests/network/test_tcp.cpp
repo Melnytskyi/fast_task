@@ -822,3 +822,67 @@ TEST(TcpDriverDeadlockTest, NativeCloseWithGlobalMaxWorkersZero) {
     ft::scheduler::shut_down();
     ft::scheduler::worker_pool::configure_global({});
 }
+
+TEST(TcpShutdownDrainTest, CancelFastConnectLinkedSqeAndShutdownDrain) {
+    ft::scheduler::shut_down();
+    ft::scheduler::worker_pool_options gopts;
+    gopts.start_with_worker_per_core = false;
+    gopts.fixed_workers = true;
+    gopts.min_workers = 1;
+    gopts.max_workers = 1;
+    gopts.initial_workers = 1;
+    gopts.allow_driver_polling = true;
+    ft::scheduler::worker_pool::configure_global(gopts);
+
+    {
+        auto listener = tcp_listener::bind(address("127.0.0.1", 0));
+        ASSERT_TRUE(listener.has_value());
+        const uint16_t port = listener->local_address().port();
+
+        // Repeatedly start fast_connect (linked connect+send SQEs on io_uring) and immediately cancel.
+        for (int i = 0; i < 32; ++i) {
+            std::vector<uint8_t> payload(64, static_cast<uint8_t>(i & 0xFF));
+            int32_t sent_len = static_cast<int32_t>(payload.size());
+            std::optional<tcp_socket> sock_res;
+            opaque_network_state st;
+            auto dummy = ft::task::create([] {});
+            if (!tcp_socket::enter_connect(
+                    dummy,
+                    st,
+                    sock_res,
+                    address("127.0.0.1", port),
+                    payload.data(),
+                    sent_len
+                )) {
+                st.release();
+            }
+            if (sock_res.has_value())
+                sock_res->close();
+        }
+
+        // Leave an in-flight accept and fast_connect active through scheduler::shut_down().
+        std::vector<uint8_t> final_payload(128, 0x5A);
+        int32_t final_len = static_cast<int32_t>(final_payload.size());
+        std::optional<tcp_socket> final_client;
+        std::optional<tcp_socket> final_accepted;
+        opaque_network_state accept_state;
+        opaque_network_state connect_state;
+        auto accept_task = ft::task::create([] {});
+        auto connect_task = ft::task::create([] {});
+
+        (void)listener->enter_accept(accept_task, accept_state, final_accepted);
+        (void)tcp_socket::enter_connect(
+            connect_task,
+            connect_state,
+            final_client,
+            address("127.0.0.1", port),
+            final_payload.data(),
+            final_len
+        );
+
+        ft::scheduler::shut_down();
+    }
+
+    ft::scheduler::shut_down();
+    ft::scheduler::worker_pool::configure_global({});
+}

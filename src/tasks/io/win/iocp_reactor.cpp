@@ -15,7 +15,11 @@
 #include <Windows.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <mutex>
 #include <stdexcept>
+#include <unordered_set>
 #include <vector>
 
 #include <fast_task/native/thread.hpp>
@@ -29,6 +33,9 @@ namespace fast_task::io {
         struct iocp_reactor_state final : io_backend {
             HANDLE hCompletionPort = NULL;
             std::vector<OVERLAPPED_ENTRY> entries;
+            std::atomic<uint32_t> posted_packets{0};
+            std::mutex handles_mtx;
+            std::unordered_set<HANDLE> registered_handles;
 
             iocp_reactor_state() {
                 hCompletionPort = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
@@ -40,22 +47,42 @@ namespace fast_task::io {
             }
 
             ~iocp_reactor_state() override {
-                if (hCompletionPort != NULL) {
-                    CloseHandle(hCompletionPort);
-                    hCompletionPort = NULL;
-                }
+                shutdown_drain();
             }
 
             bool has_ready_work() noexcept override {
-                return false;
+                return posted_packets.load(std::memory_order_acquire) != 0;
+            }
+
+            static void dispatch_entry_noexcept(const OVERLAPPED_ENTRY& entry) noexcept {
+                if (entry.lpCompletionKey == WAKEUP_KEY && entry.lpOverlapped == nullptr)
+                    return;
+                auto* overlap = reinterpret_cast<io_request*>(entry.lpOverlapped);
+                if (!overlap)
+                    return;
+                detail::op_finish_guard finish_guard;
+                if (!overlap->callback)
+                    return;
+                try {
+                    detail::completing_request_guard comp_guard(overlap);
+                    overlap->callback(
+                        reinterpret_cast<void*>(entry.lpCompletionKey),
+                        overlap,
+                        entry.dwNumberOfBytesTransferred
+                    );
+                } catch (...) {
+                }
             }
 
             bool poll(int timeout_ms) override {
+                if (hCompletionPort == NULL || detail::reactor_context().stopped.load(std::memory_order_acquire))
+                    return false;
                 bool processed = false;
                 DWORD wait_ms = timeout_ms < 0 ? INFINITE : static_cast<DWORD>(timeout_ms);
                 for (;;) {
                     if (detail::reactor_context().stopped.load(std::memory_order_acquire))
                         break;
+                    uint32_t post_snap = posted_packets.load(std::memory_order_acquire);
                     ULONG entries_count = 0;
                     auto status = GetQueuedCompletionStatusEx(
                         hCompletionPort,
@@ -65,26 +92,24 @@ namespace fast_task::io {
                         wait_ms,
                         false
                     );
-                    if (!status || entries_count == 0)
+                    if (!status || entries_count == 0) {
+                        if (post_snap != 0)
+                            posted_packets.compare_exchange_strong(post_snap, 0, std::memory_order_acq_rel, std::memory_order_acquire);
                         break;
-
-                    for (ULONG i = 0; i < entries_count; ++i) {
-                        auto& entry = entries[i];
-                        if (entry.lpCompletionKey == WAKEUP_KEY && entry.lpOverlapped == nullptr)
-                            continue;
-                        auto overlap = reinterpret_cast<io_request*>(entry.lpOverlapped);
-                        if (!overlap || !overlap->callback)
-                            continue;
-                        overlap->callback(
-                            reinterpret_cast<void*>(entry.lpCompletionKey),
-                            overlap,
-                            entry.dwNumberOfBytesTransferred
-                        );
-                        processed = true;
                     }
 
-                    if (entries_count < entries.size())
+                    for (ULONG i = 0; i < entries_count; ++i) {
+                        const auto& entry = entries[i];
+                        dispatch_entry_noexcept(entry);
+                        if (!(entry.lpCompletionKey == WAKEUP_KEY && entry.lpOverlapped == nullptr))
+                            processed = true;
+                    }
+
+                    if (entries_count < entries.size()) {
+                        if (post_snap != 0)
+                            posted_packets.compare_exchange_strong(post_snap, 0, std::memory_order_acq_rel, std::memory_order_acquire);
                         break;
+                    }
                     wait_ms = 0;
                 }
                 return processed;
@@ -95,12 +120,80 @@ namespace fast_task::io {
                     PostQueuedCompletionStatus(hCompletionPort, 0, WAKEUP_KEY, nullptr);
             }
 
+            void shutdown_drain() noexcept override {
+                if (hCompletionPort == NULL)
+                    return;
+
+                std::vector<HANDLE> handles;
+                {
+                    std::lock_guard<std::mutex> lk(handles_mtx);
+                    try {
+                        handles.assign(registered_handles.begin(), registered_handles.end());
+                    } catch (...) {
+                    }
+                    registered_handles.clear();
+                }
+                for (HANDLE h : handles) {
+                    if (h != NULL && h != INVALID_HANDLE_VALUE)
+                        ::CancelIoEx(h, nullptr);
+                }
+
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+                for (;;) {
+                    const uint64_t remaining = detail::reactor_context().active_ops.load(std::memory_order_acquire);
+                    DWORD timeout_ms = (remaining > 0) ? 20 : 0;
+                    ULONG entries_count = 0;
+                    auto status = GetQueuedCompletionStatusEx(
+                        hCompletionPort,
+                        entries.data(),
+                        static_cast<ULONG>(entries.size()),
+                        &entries_count,
+                        timeout_ms,
+                        false
+                    );
+                    if (status && entries_count > 0) {
+                        for (ULONG i = 0; i < entries_count; ++i)
+                            dispatch_entry_noexcept(entries[i]);
+                        continue;
+                    }
+                    if (!status && ::GetLastError() != WAIT_TIMEOUT)
+                        break;
+                    if (detail::reactor_context().active_ops.load(std::memory_order_acquire) == 0)
+                        break;
+                    if (std::chrono::steady_clock::now() >= deadline)
+                        break;
+                }
+                posted_packets.store(0, std::memory_order_release);
+                CloseHandle(hCompletionPort);
+                hCompletionPort = NULL;
+            }
+
             bool register_handle(HANDLE hFile, void* data) {
-                return CreateIoCompletionPort(hFile, hCompletionPort, reinterpret_cast<ULONG_PTR>(data), 0) != NULL;
+                if (CreateIoCompletionPort(hFile, hCompletionPort, reinterpret_cast<ULONG_PTR>(data), 0) == NULL)
+                    return false;
+                std::lock_guard<std::mutex> lk(handles_mtx);
+                registered_handles.insert(hFile);
+                return true;
+            }
+
+            void unregister_handle(HANDLE hFile) noexcept {
+                if (hFile == NULL || hFile == INVALID_HANDLE_VALUE)
+                    return;
+                std::lock_guard<std::mutex> lk(handles_mtx);
+                registered_handles.erase(hFile);
             }
 
             bool post_work(io_request* overlapped, size_t completion_key, DWORD dwBytesTransferred) {
-                return PostQueuedCompletionStatus(hCompletionPort, dwBytesTransferred, completion_key, reinterpret_cast<OVERLAPPED*>(overlapped)) != FALSE;
+                if (hCompletionPort == NULL)
+                    return false;
+                on_win_op_started();
+                posted_packets.fetch_add(1, std::memory_order_release);
+                if (!PostQueuedCompletionStatus(hCompletionPort, dwBytesTransferred, completion_key, reinterpret_cast<OVERLAPPED*>(overlapped))) {
+                    posted_packets.fetch_sub(1, std::memory_order_acq_rel);
+                    on_win_op_finished();
+                    return false;
+                }
+                return true;
             }
         };
     }
@@ -112,13 +205,20 @@ namespace fast_task::io {
     }
 
     bool register_handle(HANDLE hFile, void* data) {
-        io_backend* b = detail::ensure_reactor(detail::reactor_context());
-        return b ? static_cast<iocp_reactor_state*>(b)->register_handle(hFile, data) : false;
+        if (auto lease = detail::acquire_backend(detail::reactor_context(), true))
+            return static_cast<iocp_reactor_state*>(lease.get())->register_handle(hFile, data);
+        return false;
+    }
+
+    void unregister_handle(HANDLE hFile) noexcept {
+        if (auto lease = detail::acquire_backend(detail::reactor_context(), false))
+            static_cast<iocp_reactor_state*>(lease.get())->unregister_handle(hFile);
     }
 
     bool post_work(io_request* overlapped, size_t completion_key, DWORD dwBytesTransferred) {
-        io_backend* b = detail::ensure_reactor(detail::reactor_context());
-        return b ? static_cast<iocp_reactor_state*>(b)->post_work(overlapped, completion_key, dwBytesTransferred) : false;
+        if (auto lease = detail::acquire_backend(detail::reactor_context(), true))
+            return static_cast<iocp_reactor_state*>(lease.get())->post_work(overlapped, completion_key, dwBytesTransferred);
+        return false;
     }
 }
 

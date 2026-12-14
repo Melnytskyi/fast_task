@@ -6,7 +6,9 @@
 
 #include <fast_task/task/future.hpp>
 #include <helpers.hpp>
+#include <optional>
 #include <stdexcept>
+#include <thread>
 
 class FutureVoidTest : public SchedulerFixture {};
 
@@ -61,4 +63,45 @@ TEST_F(FutureVoidTest, TakeEqualsGet) {
     auto f = fast_task::future<void>::start([&] { ran = true; });
     f->take(); // should not throw
     EXPECT_TRUE(ran.load());
+}
+
+TEST_F(FutureVoidTest, QueuedFutureThrowsPromptlyWhenQueueDestroyed) {
+    std::optional<fast_task::queue> q(std::in_place, 1);
+    auto f_int = fast_task::future<int>::start(*q, [] { return 7; });
+    auto f_void = fast_task::future<void>::start(*q, [] {});
+
+    std::atomic<bool> int_threw{false};
+    std::atomic<bool> void_threw{false};
+    std::atomic<bool> int_done{false};
+    std::atomic<bool> void_done{false};
+
+    std::thread w1([&] {
+        try {
+            (void)f_int->get();
+        } catch (const std::exception&) {
+            int_threw.store(true, std::memory_order_release);
+        }
+        int_done.store(true, std::memory_order_release);
+    });
+    std::thread w2([&] {
+        try {
+            f_void->get();
+        } catch (const std::exception&) {
+            void_threw.store(true, std::memory_order_release);
+        }
+        void_done.store(true, std::memory_order_release);
+    });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    q.reset();
+
+    w1.join();
+    w2.join();
+
+    EXPECT_TRUE(int_done.load());
+    EXPECT_TRUE(void_done.load());
+    EXPECT_TRUE(int_threw.load());
+    EXPECT_TRUE(void_threw.load());
+    EXPECT_TRUE(f_int->is_canceled());
+    EXPECT_TRUE(f_void->is_canceled());
 }

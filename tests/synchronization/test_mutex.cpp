@@ -186,3 +186,23 @@ TEST_F(TaskMutexTest, FutexHeadWaiterTimeoutWhileSecondRemains) {
     EXPECT_FALSE(t1_acquired.load(std::memory_order_acquire));
     EXPECT_TRUE(t2_acquired.load(std::memory_order_acquire));
 }
+
+TEST_F(TaskMutexTest, DoubleLockThrowsAndTryLockUntilReturnsFalse) {
+    fast_task::mutex mtx;
+    bool threw = false;
+    bool try_res = true;
+
+    run_task([&] {
+        mtx.lock();
+        try {
+            mtx.lock();
+        } catch (const std::logic_error&) {
+            threw = true;
+        }
+        try_res = mtx.try_lock_for(std::chrono::milliseconds(5));
+        mtx.unlock();
+    });
+
+    EXPECT_TRUE(threw);
+    EXPECT_FALSE(try_res);
+}

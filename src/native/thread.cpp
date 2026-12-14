@@ -36,6 +36,9 @@ void (*thread_interrupter_asm_ptr)() = []() {
     #endif
     #include <Windows.h>
     #include <process.h>
+    #if defined(FT_INCLUDE_THREAD_INTERRUPT_CODE) && (defined(_M_ARM64) || defined(__aarch64__))
+        #include <boost/context/continuation.hpp>
+    #endif
 
 namespace fast_task::native {
 
@@ -178,7 +181,7 @@ namespace fast_task::native {
     bool thread::suspend(id id) {
         interrupt_unsafe_region region;
         HANDLE_CLOSER thread_handle(OpenThread(THREAD_SUSPEND_RESUME | THREAD_QUERY_INFORMATION, false, id._id));
-        if (SuspendThread(thread_handle.handle) == DWORD(-1))
+        if (!thread_handle.handle || SuspendThread(thread_handle.handle) == DWORD(-1))
             return false;
         return true;
     }
@@ -186,10 +189,39 @@ namespace fast_task::native {
     bool thread::resume(id id) {
         interrupt_unsafe_region region;
         HANDLE_CLOSER thread_handle(OpenThread(THREAD_SUSPEND_RESUME | THREAD_QUERY_INFORMATION, false, id._id));
-        if (ResumeThread(thread_handle.handle) == DWORD(-1))
+        if (!thread_handle.handle || ResumeThread(thread_handle.handle) == DWORD(-1))
             return false;
         return true;
     }
+
+    #if defined(FT_INCLUDE_THREAD_INTERRUPT_CODE)
+        namespace {
+            bool is_stack_range_writable(uintptr_t start, uintptr_t end) noexcept {
+                if (start == 0 || start >= end)
+                    return false;
+                uintptr_t cur = start;
+                while (cur < end) {
+                    MEMORY_BASIC_INFORMATION mbi{};
+                    if (VirtualQuery(reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi)) == 0)
+                        return false;
+                    if (mbi.State != MEM_COMMIT)
+                        return false;
+                    const DWORD prot = mbi.Protect;
+                    if ((prot & (PAGE_GUARD | PAGE_NOACCESS)) != 0)
+                        return false;
+                    const DWORD access = prot & 0xFF;
+                    if (access != PAGE_READWRITE && access != PAGE_EXECUTE_READWRITE &&
+                        access != PAGE_WRITECOPY && access != PAGE_EXECUTE_WRITECOPY)
+                        return false;
+                    const uintptr_t region_end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+                    if (region_end <= cur)
+                        return false;
+                    cur = region_end;
+                }
+                return true;
+            }
+        }
+    #endif
 
     #if defined(FT_INCLUDE_THREAD_INTERRUPT_CODE) && (defined(_M_ARM64) || defined(__aarch64__))
     namespace {
@@ -212,8 +244,14 @@ namespace fast_task::native {
         };
 
         [[noreturn]] void ft_win_arm64_preempt_trampoline(win_arm64_preempt_frame* frame) {
-            if (frame->inserted_context)
-                frame->inserted_context(frame->arg);
+            if (frame->inserted_context) {
+                try {
+                    frame->inserted_context(frame->arg);
+                } catch (const boost::context::detail::forced_unwind&) {
+                    std::terminate();
+                } catch (...) {
+                }
+            }
             // A context switch inside inserted_context may migrate this task to
             // a different OS thread; refresh X18 to the current thread's TEB
             // before NtContinue restores the interrupted register state.
@@ -230,7 +268,7 @@ namespace fast_task::native {
     #if defined(FT_INCLUDE_THREAD_INTERRUPT_CODE) && (defined(_M_X64) || defined(__x86_64__))
         interrupt_unsafe_region region;
         HANDLE_CLOSER thread_handle(OpenThread(THREAD_SUSPEND_RESUME | THREAD_QUERY_INFORMATION | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, false, id._id));
-        if (SuspendThread(thread_handle.handle) == DWORD(-1))
+        if (!thread_handle.handle || SuspendThread(thread_handle.handle) == DWORD(-1))
             return false;
 
         CONTEXT context;
@@ -239,20 +277,23 @@ namespace fast_task::native {
             ResumeThread(thread_handle.handle);
             return false;
         }
-        bool res = true;
-        try {
-            auto rsp = context.Rsp;
-            rsp -= sizeof(DWORD64);
-            *(DWORD64*)rsp = context.Rip; //return address
-            rsp -= sizeof(DWORD64);
-            *(DWORD64*)rsp = (DWORD64)inserted_context; //inserted_context
-            rsp -= sizeof(DWORD64);
-            *(DWORD64*)rsp = (DWORD64)arg; //arg
-            context.Rsp = rsp;
-            //set rip to trampoline
-            context.Rip = (DWORD64)thread_interrupter_asm_ptr;
-            res = SetThreadContext(thread_handle.handle, &context);
-        } catch (...) {
+        bool res = false;
+        const DWORD64 new_rsp = context.Rsp - 3 * sizeof(DWORD64);
+        if (new_rsp > 4096 && is_stack_range_writable(static_cast<uintptr_t>(new_rsp - 4096), static_cast<uintptr_t>(context.Rsp))) {
+            try {
+                auto rsp = context.Rsp;
+                rsp -= sizeof(DWORD64);
+                *(DWORD64*)rsp = context.Rip; //return address
+                rsp -= sizeof(DWORD64);
+                *(DWORD64*)rsp = (DWORD64)inserted_context; //inserted_context
+                rsp -= sizeof(DWORD64);
+                *(DWORD64*)rsp = (DWORD64)arg; //arg
+                context.Rsp = rsp;
+                //set rip to trampoline
+                context.Rip = (DWORD64)thread_interrupter_asm_ptr;
+                res = SetThreadContext(thread_handle.handle, &context) != 0;
+            } catch (...) {
+            }
         }
         ResumeThread(thread_handle.handle);
         return res;
@@ -271,23 +312,25 @@ namespace fast_task::native {
             return false;
         }
         bool res = false;
-        try {
-            // Skip the 16-byte Windows ARM64 red zone and copy the captured
-            // CONTEXT onto the target thread's own stack (not the interrupter's).
-            const DWORD64 new_sp = (context.Sp - 16 - sizeof(win_arm64_preempt_frame)) & ~DWORD64(15);
-            auto* frame = reinterpret_cast<win_arm64_preempt_frame*>(new_sp);
-            frame->saved_ctx = context;
-            frame->inserted_context = inserted_context;
-            frame->arg = arg;
+        const DWORD64 new_sp = (context.Sp - 16 - sizeof(win_arm64_preempt_frame)) & ~DWORD64(15);
+        if (new_sp > 4096 && is_stack_range_writable(static_cast<uintptr_t>(new_sp - 4096), static_cast<uintptr_t>(context.Sp))) {
+            try {
+                // Skip the 16-byte Windows ARM64 red zone and copy the captured
+                // CONTEXT onto the target thread's own stack (not the interrupter's).
+                auto* frame = reinterpret_cast<win_arm64_preempt_frame*>(new_sp);
+                frame->saved_ctx = context;
+                frame->inserted_context = inserted_context;
+                frame->arg = arg;
 
-            CONTEXT tramp_ctx = context;
-            tramp_ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
-            tramp_ctx.Sp = new_sp;
-            tramp_ctx.Pc = reinterpret_cast<DWORD64>(&ft_win_arm64_preempt_trampoline);
-            tramp_ctx.X0 = new_sp;
-            tramp_ctx.Lr = 0;
-            res = SetThreadContext(thread_handle.handle, &tramp_ctx) != 0;
-        } catch (...) {
+                CONTEXT tramp_ctx = context;
+                tramp_ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+                tramp_ctx.Sp = new_sp;
+                tramp_ctx.Pc = reinterpret_cast<DWORD64>(&ft_win_arm64_preempt_trampoline);
+                tramp_ctx.X0 = new_sp;
+                tramp_ctx.Lr = 0;
+                res = SetThreadContext(thread_handle.handle, &tramp_ctx) != 0;
+            } catch (...) {
+            }
         }
         ResumeThread(thread_handle.handle);
         return res;

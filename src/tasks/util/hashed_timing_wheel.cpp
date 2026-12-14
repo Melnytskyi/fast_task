@@ -5,6 +5,7 @@
 // http://www.boost.org/LICENSE_1_0.txt)
 
 #include "hashed_timing_wheel.hpp"
+#include <cassert>
 #include <limits>
 #include <new>
 
@@ -40,6 +41,7 @@ namespace fast_task {
             if (num_blocks > max_arena_blocks)
                 num_blocks = max_arena_blocks;
         }
+        static_assert(max_arena_blocks * block_size <= (1ull << 28), "arena size exceeds 16-bit page offset addressing");
         size_t arena_size = num_blocks * block_size;
         size_t alloc_size = arena_size;
 
@@ -48,6 +50,7 @@ namespace fast_task {
             expanding_.store(false, std::memory_order_release);
             throw std::bad_alloc();
         }
+        assert((reinterpret_cast<uintptr_t>(base) & 0xFFFu) == 0 && "os_alloc must return page-aligned memory");
 
         auto* a = static_cast<arena*>(base);
         a->base = static_cast<std::byte*>(base) + sizeof(arena);

@@ -32,10 +32,11 @@ namespace fast_task::io::detail {
                 }
 
                 int32_t res = 0;
-                if (linux_io_access::cancel_requested(h).load(std::memory_order_acquire)) {
+                const auto& req = linux_io_access::data(h);
+                if (linux_io_access::cancel_requested(h).load(std::memory_order_acquire) ||
+                    !base.is_fd_epoch_current(req.fd, linux_io_access::fd_epoch(h))) {
                     res = -ECANCELED;
                 } else {
-                    auto& req = linux_io_access::data(h);
                     const int fd = req.fd;
                     const uint64_t off = req.offset;
                     const uint32_t len = req.b.len;
@@ -123,7 +124,27 @@ namespace fast_task::io::detail {
         return false;
     }
 
-    bool file_pool_drain_completions(file_pool_state& fp, void (*complete_fn)(io_request*, int32_t, uint32_t)) {
+    void file_pool_cancel_fd(file_pool_state& fp, int fd, std::vector<io_request*>& out) noexcept {
+        if (fd < 0)
+            return;
+        std::lock_guard<std::mutex> lk(fp.mtx);
+        for (auto it = fp.queue.begin(); it != fp.queue.end();) {
+            io_request* req = *it;
+            if (req && linux_io_access::data(req).fd == fd) {
+                try {
+                    out.push_back(req);
+                    it = fp.queue.erase(it);
+                } catch (...) {
+                    linux_io_access::cancel_requested(req).store(true, std::memory_order_release);
+                    ++it;
+                }
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    bool file_pool_drain_completions(file_pool_state& fp, void (*complete_fn)(io_request*, int32_t, uint32_t) noexcept) noexcept {
         std::vector<completed_file_op> batch;
         {
             std::lock_guard<std::mutex> lk(fp.comp_mtx);
@@ -137,11 +158,10 @@ namespace fast_task::io::detail {
         return true;
     }
 
-    void file_pool_shutdown(file_pool_state& fp) noexcept {
+    void file_pool_shutdown(file_pool_state& fp, void (*complete_fn)(io_request*, int32_t, uint32_t) noexcept) noexcept {
         {
             std::lock_guard<std::mutex> lk(fp.mtx);
-            if (fp.started)
-                fp.stop = true;
+            fp.stop = true;
         }
         fp.cv.notify_all();
         for (auto& t : fp.threads) {
@@ -149,8 +169,29 @@ namespace fast_task::io::detail {
                 t.join();
         }
         fp.threads.clear();
-        fp.completions.clear();
-        fp.queue.clear();
+
+        if (complete_fn) {
+            std::deque<io_request*> pending;
+            {
+                std::lock_guard<std::mutex> lk(fp.mtx);
+                pending.swap(fp.queue);
+            }
+            for (io_request* h : pending)
+                complete_fn(h, -ECANCELED, 0);
+
+            std::vector<completed_file_op> leftover;
+            {
+                std::lock_guard<std::mutex> lk(fp.comp_mtx);
+                leftover.swap(fp.completions);
+                fp.ready_completions.store(0, std::memory_order_release);
+            }
+            for (const auto& item : leftover)
+                complete_fn(item.handle, item.res, 0);
+        } else {
+            fp.completions.clear();
+            fp.queue.clear();
+            fp.ready_completions.store(0, std::memory_order_release);
+        }
     }
 }
 

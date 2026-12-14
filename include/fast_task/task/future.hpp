@@ -58,6 +58,23 @@ namespace fast_task {
                     sync->signal();
             }
         };
+
+        struct queued_sync_lifetime {
+            std::shared_ptr<queued_future_sync> sync;
+
+            queued_sync_lifetime() = default;
+            explicit queued_sync_lifetime(std::shared_ptr<queued_future_sync> s) noexcept
+                : sync(std::move(s)) {}
+            queued_sync_lifetime(const queued_sync_lifetime&) = default;
+            queued_sync_lifetime(queued_sync_lifetime&&) noexcept = default;
+            queued_sync_lifetime& operator=(const queued_sync_lifetime&) = default;
+            queued_sync_lifetime& operator=(queued_sync_lifetime&&) noexcept = default;
+
+            ~queued_sync_lifetime() {
+                if (sync)
+                    sync->signal();
+            }
+        };
     }
 
     template <class T>
@@ -129,7 +146,7 @@ namespace fast_task {
             auto sync = std::make_shared<detail::queued_future_sync>();
             future_->queued_sync = sync;
             future_->task_ = task::create(
-                [fn = std::forward<FN>(fn), weak_future = std::weak_ptr<future>(future_), sync]() mutable {
+                [fn = std::forward<FN>(fn), weak_future = std::weak_ptr<future>(future_), sync, sync_life = detail::queued_sync_lifetime{sync}]() mutable {
                     detail::sync_signal_guard guard{sync};
                     try {
                         auto result = std::make_optional<T>(fn());
@@ -142,7 +159,7 @@ namespace fast_task {
                         throw;
                     }
                 },
-                [weak_future = std::weak_ptr<future>(future_), sync](const std::exception_ptr& ex) {
+                [weak_future = std::weak_ptr<future>(future_), sync, sync_life = detail::queued_sync_lifetime{sync}](const std::exception_ptr& ex) {
                     if (auto self = weak_future.lock())
                         self->ex_ptr = ex;
                     sync->signal();
@@ -351,7 +368,7 @@ namespace fast_task {
             auto sync = std::make_shared<detail::queued_future_sync>();
             future_->queued_sync = sync;
             future_->task_ = task::create(
-                [fn = std::forward<FN>(fn), weak_future = std::weak_ptr<future>(future_), sync]() mutable {
+                [fn = std::forward<FN>(fn), weak_future = std::weak_ptr<future>(future_), sync, sync_life = detail::queued_sync_lifetime{sync}]() mutable {
                     detail::sync_signal_guard guard{sync};
                     try {
                         fn();
@@ -364,7 +381,7 @@ namespace fast_task {
                         throw;
                     }
                 },
-                [weak_future = std::weak_ptr<future>(future_), sync](const std::exception_ptr& ex) {
+                [weak_future = std::weak_ptr<future>(future_), sync, sync_life = detail::queued_sync_lifetime{sync}](const std::exception_ptr& ex) {
                     if (auto self = weak_future.lock())
                         self->ex_ptr = ex;
                     sync->signal();

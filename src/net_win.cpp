@@ -7,6 +7,7 @@
 #ifdef _WIN64
     #include "net_shared.hpp"
 
+    #include <chrono>
     #include <fast_task/file.hpp>
     #include <fast_task/net.hpp>
     #include <span>
@@ -268,7 +269,8 @@ namespace fast_task::net {
         int error = 0;
         void (*on_complete)(void*) = nullptr;
         SOCKET io_sock = INVALID_SOCKET;
-        HANDLE cancel_handle = INVALID_HANDLE_VALUE;
+        std::atomic<HANDLE> cancel_handle{INVALID_HANDLE_VALUE};
+        std::atomic<uint8_t> cb_phase{0}; // 0=idle/armed, 1=callback_running, 2=dtor_cancelling, 3=done
         std::atomic<bool> completed{false};
         std::atomic<bool> cancelled{false};
 
@@ -278,22 +280,75 @@ namespace fast_task::net {
 
         void arm_cancel(HANDLE h) noexcept {
             io_sock = reinterpret_cast<SOCKET>(h);
-            cancel_handle = h;
+            cb_phase.store(0, std::memory_order_release);
+            cancel_handle.store(h, std::memory_order_release);
         }
 
-        ~native_state() {
-            if (cancel_handle != INVALID_HANDLE_VALUE && !completed.load(std::memory_order_acquire)) {
-                cancelled.store(true, std::memory_order_release);
-                ::CancelIoEx(cancel_handle, &overlapped);
-                while (!completed.load(std::memory_order_acquire)) {
-                    if (glob.driver.try_claim()) {
-                        std::unique_lock<fast_task::native::spin_lock> driver_guard(glob.driver.driver_lock, std::adopt_lock);
-                        glob.driver.poll(nullptr);
-                    } else {
-                        std::this_thread::yield();
+        void disarm_cancel() noexcept {
+            cancel_handle.store(INVALID_HANDLE_VALUE, std::memory_order_release);
+        }
+
+        void cancel_and_wait() noexcept {
+            if (completed.load(std::memory_order_acquire))
+                return;
+            HANDLE ch = cancel_handle.load(std::memory_order_acquire);
+            if (ch == INVALID_HANDLE_VALUE)
+                return;
+
+            cancelled.store(true, std::memory_order_release);
+
+            BOOL canceled_ok = FALSE;
+            DWORD cancel_err = ERROR_SUCCESS;
+            bool did_cancel_io = false;
+            uint8_t expected = 0;
+            if (cb_phase.compare_exchange_strong(expected, 2, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                ch = cancel_handle.load(std::memory_order_acquire);
+                if (ch != INVALID_HANDLE_VALUE && !completed.load(std::memory_order_acquire)) {
+                    canceled_ok = ::CancelIoEx(ch, &overlapped);
+                    cancel_err = canceled_ok ? ERROR_SUCCESS : ::GetLastError();
+                    did_cancel_io = true;
+                }
+                cb_phase.store(0, std::memory_order_release);
+            }
+
+            if (io::io_reactor::is_stopped()) {
+                io::io_reactor::wait_for_shutdown_drain(this);
+                return;
+            }
+
+            const bool terminal_cancel_err =
+                did_cancel_io && !canceled_ok && (cancel_err == ERROR_INVALID_HANDLE || cancel_err == ERROR_NOT_FOUND);
+            const auto terminal_deadline =
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(cancel_err == ERROR_INVALID_HANDLE ? 500 : 2000);
+
+            while (!completed.load(std::memory_order_acquire)) {
+                if (io::io_reactor::is_stopped()) {
+                    io::io_reactor::wait_for_shutdown_drain(this);
+                    break;
+                }
+                if (glob.driver.try_claim()) {
+                    std::unique_lock<fast_task::native::spin_lock> driver_guard(glob.driver.driver_lock, std::adopt_lock);
+                    glob.driver.poll(nullptr);
+                } else {
+                    std::this_thread::yield();
+                }
+                if (completed.load(std::memory_order_acquire))
+                    break;
+                if (terminal_cancel_err &&
+                    std::chrono::steady_clock::now() >= terminal_deadline) {
+                    uint8_t claim = 0;
+                    if (cb_phase.compare_exchange_strong(claim, 3, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                        disarm_cancel();
+                        completed.store(true, std::memory_order_release);
+                        io::on_win_op_finished();
+                        break;
                     }
                 }
             }
+        }
+
+        ~native_state() {
+            cancel_and_wait();
         }
     };
 
@@ -325,10 +380,21 @@ namespace fast_task::net {
         return std::error_code(state.error, std::system_category());
     }
 
-    static void net_iocp_callback([[maybe_unused]] void*, io::io_request* overlap, unsigned long dwBytesTransferred) {
+    static void net_iocp_callback([[maybe_unused]] void*, io::io_request* overlap, unsigned long dwBytesTransferred) noexcept {
         auto state = static_cast<native_state*>(overlap);
+        uint8_t expected = 0;
+        while (!state->cb_phase.compare_exchange_weak(expected, 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            if (expected == 2) {
+                expected = 0;
+                std::this_thread::yield();
+                continue;
+            }
+            return;
+        }
+        state->disarm_cancel();
         if (state->cancelled.load(std::memory_order_acquire)) {
             state->completed.store(true, std::memory_order_release);
+            state->cb_phase.store(3, std::memory_order_release);
             return;
         }
         if (static_cast<ULONG_PTR>(state->overlapped.Internal) == 0) {
@@ -350,20 +416,33 @@ namespace fast_task::net {
             else
                 *state->out_processed_bytes = static_cast<int32_t>(dwBytesTransferred);
         }
-        if (state->on_complete)
-            state->on_complete(static_cast<void*>(state));
+        if (state->on_complete) {
+            try {
+                state->on_complete(static_cast<void*>(state));
+            } catch (...) {
+                state->error = WSAENOBUFS;
+                if (state->out_processed_bytes)
+                    *state->out_processed_bytes = -1;
+            }
+        }
         task to_wake = std::move(state->awaiting_task);
         native_waiter* to_notify = state->waiter;
         state->completed.store(true, std::memory_order_release);
+        state->cb_phase.store(3, std::memory_order_release);
         if (to_notify)
             to_notify->notify();
-        if (to_wake)
-            transfer_task(std::move(to_wake));
+        if (to_wake) {
+            try {
+                transfer_task(std::move(to_wake));
+            } catch (...) {
+            }
+        }
     }
 
     class FT_API_LOCAL tcp_socket::manager {
         SOCKET sock = INVALID_SOCKET;
         bool ops_inited = false;
+        bool skip_iocp_on_success = false;
 
     public:
         enum class connection_method : bool {
@@ -379,7 +458,7 @@ namespace fast_task::net {
                 init_win_fns(sock);
                 HANDLE hSock = reinterpret_cast<HANDLE>(sock);
                 io::register_handle(hSock, nullptr);
-                ::SetFileCompletionNotificationModes(hSock, FILE_SKIP_COMPLETION_PORT_ON_SUCCESS | FILE_SKIP_SET_EVENT_ON_HANDLE);
+                skip_iocp_on_success = (::SetFileCompletionNotificationModes(hSock, FILE_SKIP_COMPLETION_PORT_ON_SUCCESS | FILE_SKIP_SET_EVENT_ON_HANDLE) != FALSE);
             }
         }
 
@@ -392,13 +471,19 @@ namespace fast_task::net {
         manager(manager&&) = delete;
         manager& operator=(manager&&) = delete;
 
+        bool skips_iocp_on_success() const noexcept {
+            return skip_iocp_on_success;
+        }
+
         SOCKET get_socket() const noexcept {
             return sock;
         }
 
         void close_socket() noexcept {
             if (sock != INVALID_SOCKET) {
-                ::CancelIoEx(reinterpret_cast<HANDLE>(sock), nullptr);
+                HANDLE hSock = reinterpret_cast<HANDLE>(sock);
+                ::CancelIoEx(hSock, nullptr);
+                io::unregister_handle(hSock);
                 closesocket(sock);
                 sock = INVALID_SOCKET;
             }
@@ -814,21 +899,30 @@ namespace fast_task::net {
         auto& ns = *state.use<native_state>(&net_iocp_callback);
         ns.awaiting_task = t;
         ns.waiter = waiter;
-        ns.io_sock = handle->get_socket();
+        ns.error = WSA_IO_PENDING;
+        ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
+        io::on_win_op_started();
 
         BOOL res = _DisconnectEx(handle->get_socket(), &ns.overlapped, 0, 0);
 
         if (res == TRUE) {
-            handle->close_socket();
-            return true;
-        }
-
-        int err = ::WSAGetLastError();
-        if (err == WSA_IO_PENDING) {
-            ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
+            if (handle->skips_iocp_on_success()) {
+                ns.disarm_cancel();
+                io::on_win_op_finished();
+                ns.error = 0;
+                handle->close_socket();
+                return true;
+            }
             return false;
         }
 
+        int err = ::WSAGetLastError();
+        if (err == WSA_IO_PENDING || err == ERROR_IO_PENDING) {
+            return false;
+        }
+
+        ns.disarm_cancel();
+        io::on_win_op_finished();
         handle->close_socket();
         ns.error = err;
         return true;
@@ -935,42 +1029,53 @@ namespace fast_task::net {
             return true;
         }
 
+        const bool skip_iocp = mgr->skips_iocp_on_success();
         auto& n_state = *state.use<connect_state>(&net_iocp_callback, &res, sock);
         n_state.awaiting_task = t;
+        n_state.error = WSA_IO_PENDING;
+        n_state.arm_cancel(reinterpret_cast<HANDLE>(sock));
+        {
+            tcp_socket new_sock;
+            new_sock.handle = std::move(mgr);
+            res = std::move(new_sock);
+        }
+        io::on_win_op_started();
 
         DWORD bytesSent = 0;
         if (!_ConnectEx(sock, (sockaddr*)ip_port.get_data(), (int)ip_port.data_size(), nullptr, 0, &bytesSent, &n_state.overlapped)) {
             int err = ::WSAGetLastError();
-            if (err != ERROR_IO_PENDING) {
+            if (err != ERROR_IO_PENDING && err != WSA_IO_PENDING) {
+                n_state.disarm_cancel();
+                io::on_win_op_finished();
                 res = std::nullopt;
                 n_state.error = err;
                 return true;
             }
-
-            n_state.error = WSA_IO_PENDING;
-            n_state.arm_cancel(reinterpret_cast<HANDLE>(sock));
-            tcp_socket new_sock;
-            new_sock.handle = std::move(mgr);
-            res = std::move(new_sock);
             return false;
         }
 
+        if (!skip_iocp)
+            return false;
+
+        n_state.disarm_cancel();
+        io::on_win_op_finished();
         ::setsockopt(sock, SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, NULL, 0);
         n_state.error = 0;
-        tcp_socket new_sock;
-        new_sock.handle = std::move(mgr);
-        res = std::move(new_sock);
         return true;
     }
 
     bool tcp_socket::enter_connect(const task& t, opaque_network_state& state, std::optional<tcp_socket>& res, const address& ip_port, uint8_t* data, int32_t& size, const tcp_configuration& config) {
         SOCKET sock = ::WSASocketW(AF_INET6, SOCK_STREAM, IPPROTO_TCP, NULL, 0, WSA_FLAG_OVERLAPPED);
-        if (sock == INVALID_SOCKET)
+        if (sock == INVALID_SOCKET) {
+            size = -1;
             return true;
+        }
 
         auto mgr = std::make_unique<manager>(sock, tcp_socket::manager::connection_method::connect);
-        if (!mgr->set_configuration(config))
+        if (!mgr->set_configuration(config)) {
+            size = -1;
             return true;
+        }
 
         sockaddr_in6 bind_addr{};
         bind_addr.sin6_family = AF_INET6;
@@ -978,37 +1083,46 @@ namespace fast_task::net {
         bind_addr.sin6_port = 0;
         if (::bind(sock, (SOCKADDR*)&bind_addr, sizeof(bind_addr)) == SOCKET_ERROR) {
             state.use<native_state>(nullptr)->error = ::WSAGetLastError();
+            size = -1;
             return true;
         }
 
+        const bool skip_iocp = mgr->skips_iocp_on_success();
         auto& n_state = *state.use<connect_state>(&net_iocp_callback, &res, sock);
         n_state.awaiting_task = t;
         n_state.out_processed_bytes = &size;
+        n_state.error = WSA_IO_PENDING;
+        n_state.arm_cancel(reinterpret_cast<HANDLE>(sock));
+        {
+            tcp_socket new_sock;
+            new_sock.handle = std::move(mgr);
+            res = std::move(new_sock);
+        }
+        io::on_win_op_started();
 
         DWORD bytesSent = 0;
         DWORD sendLen = (data && size > 0) ? static_cast<DWORD>(size) : 0;
         if (!_ConnectEx(sock, (sockaddr*)ip_port.get_data(), (int)ip_port.data_size(), data, sendLen, &bytesSent, &n_state.overlapped)) {
             int err = ::WSAGetLastError();
-            if (err != ERROR_IO_PENDING) {
+            if (err != ERROR_IO_PENDING && err != WSA_IO_PENDING) {
+                n_state.disarm_cancel();
+                io::on_win_op_finished();
                 res = std::nullopt;
+                size = -1;
                 n_state.error = err;
                 return true;
             }
-
-            n_state.error = WSA_IO_PENDING;
-            n_state.arm_cancel(reinterpret_cast<HANDLE>(sock));
-            tcp_socket new_sock;
-            new_sock.handle = std::move(mgr);
-            res = std::move(new_sock);
             return false;
         }
 
+        if (!skip_iocp)
+            return false;
+
+        n_state.disarm_cancel();
+        io::on_win_op_finished();
         ::setsockopt(sock, SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, NULL, 0);
         size = static_cast<int32_t>(bytesSent);
         n_state.error = 0;
-        tcp_socket new_sock;
-        new_sock.handle = std::move(mgr);
-        res = std::move(new_sock);
         return true;
     }
 
@@ -1027,27 +1141,38 @@ namespace fast_task::net {
         }
 
         auto& n_state = *state.use<recv_state>(&net_iocp_callback);
-        n_state.io_sock = handle->get_socket();
         n_state.awaiting_task = t;
         n_state.out_processed_bytes = &bytes_read;
+        n_state.error = WSA_IO_PENDING;
+        n_state.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
         n_state.buf.buf = reinterpret_cast<CHAR*>(data.data());
         n_state.buf.len = static_cast<ULONG>(data.size());
         n_state.flags = 0;
+        io::on_win_op_started();
 
-        if (::WSARecv(handle->get_socket(), &n_state.buf, 1, (PDWORD)&bytes_read, &n_state.flags, &n_state.overlapped, NULL) == SOCKET_ERROR) {
+        if (::WSARecv(handle->get_socket(), &n_state.buf, 1, NULL, &n_state.flags, &n_state.overlapped, NULL) == SOCKET_ERROR) {
             int err = ::WSAGetLastError();
             if (err != WSA_IO_PENDING) {
+                n_state.disarm_cancel();
+                io::on_win_op_finished();
                 n_state.error = err;
                 bytes_read = -1;
                 return true;
             }
-
-            n_state.error = WSA_IO_PENDING;
-            n_state.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
             return false;
         }
 
+        if (!handle->skips_iocp_on_success())
+            return false;
+
+        DWORD sync_bytes = 0;
+        DWORD result_flags = 0;
+        if (!::WSAGetOverlappedResult(handle->get_socket(), &n_state.overlapped, &sync_bytes, FALSE, &result_flags))
+            sync_bytes = static_cast<DWORD>(n_state.overlapped.InternalHigh);
+        n_state.disarm_cancel();
+        io::on_win_op_finished();
         n_state.error = 0;
+        bytes_read = static_cast<int32_t>(sync_bytes);
         return true;
     }
 
@@ -1071,6 +1196,7 @@ namespace fast_task::net {
             }
 
             ~recvv_state() {
+                cancel_and_wait();
                 if (uses_heap) {
                     delete[] bufs;
                     uses_heap = false;
@@ -1106,20 +1232,32 @@ namespace fast_task::net {
         }
 
         ns.flags = 0;
-        if (::WSARecv(handle->get_socket(), ns.bufs, buf_count, (PDWORD)&bytes_read, &ns.flags, &ns.overlapped, NULL) == SOCKET_ERROR) {
+        ns.error = WSA_IO_PENDING;
+        ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
+        io::on_win_op_started();
+        if (::WSARecv(handle->get_socket(), ns.bufs, buf_count, NULL, &ns.flags, &ns.overlapped, NULL) == SOCKET_ERROR) {
             int err = ::WSAGetLastError();
             if (err != WSA_IO_PENDING) {
+                ns.disarm_cancel();
+                io::on_win_op_finished();
                 ns.error = err;
                 bytes_read = -1;
                 return true;
             }
-
-            ns.error = WSA_IO_PENDING;
-            ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
             return false;
         }
 
+        if (!handle->skips_iocp_on_success())
+            return false;
+
+        DWORD sync_bytes = 0;
+        DWORD result_flags = 0;
+        if (!::WSAGetOverlappedResult(handle->get_socket(), &ns.overlapped, &sync_bytes, FALSE, &result_flags))
+            sync_bytes = static_cast<DWORD>(ns.overlapped.InternalHigh);
+        ns.disarm_cancel();
+        io::on_win_op_finished();
         ns.error = 0;
+        bytes_read = static_cast<int32_t>(sync_bytes);
         return true;
     }
 
@@ -1137,23 +1275,37 @@ namespace fast_task::net {
         }
 
         auto& ns = *state.use<send_state>(&net_iocp_callback);
-        ns.io_sock = handle->get_socket();
         ns.awaiting_task = t;
         ns.out_processed_bytes = &bytes_sent;
+        ns.error = WSA_IO_PENDING;
+        ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
         ns.buf.buf = (CHAR*)data.data();
         ns.buf.len = (ULONG)data.size();
+        io::on_win_op_started();
 
-        int res = ::WSASend(handle->get_socket(), &ns.buf, 1, (PDWORD)&bytes_sent, 0, &ns.overlapped, NULL);
+        int res = ::WSASend(handle->get_socket(), &ns.buf, 1, NULL, 0, &ns.overlapped, NULL);
 
-        if (res == 0)
+        if (res == 0) {
+            if (!handle->skips_iocp_on_success())
+                return false;
+            DWORD sync_bytes = 0;
+            DWORD result_flags = 0;
+            if (!::WSAGetOverlappedResult(handle->get_socket(), &ns.overlapped, &sync_bytes, FALSE, &result_flags))
+                sync_bytes = static_cast<DWORD>(ns.overlapped.InternalHigh);
+            ns.disarm_cancel();
+            io::on_win_op_finished();
+            ns.error = 0;
+            bytes_sent = static_cast<int32_t>(sync_bytes);
             return true;
+        }
 
         int err = ::WSAGetLastError();
         if (err == WSA_IO_PENDING) {
-            ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
             return false;
         }
 
+        ns.disarm_cancel();
+        io::on_win_op_finished();
         bytes_sent = -1;
         ns.error = err;
         return true;
@@ -1178,6 +1330,7 @@ namespace fast_task::net {
             }
 
             ~sendv_state() {
+                cancel_and_wait();
                 if (uses_heap) {
                     delete[] bufs;
                     uses_heap = false;
@@ -1212,17 +1365,33 @@ namespace fast_task::net {
             }
         }
 
-        int res = ::WSASend(handle->get_socket(), ns.bufs, buf_count, (PDWORD)&bytes_sent, 0, &ns.overlapped, NULL);
+        ns.error = WSA_IO_PENDING;
+        ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
+        io::on_win_op_started();
 
-        if (res == 0)
+        int res = ::WSASend(handle->get_socket(), ns.bufs, buf_count, NULL, 0, &ns.overlapped, NULL);
+
+        if (res == 0) {
+            if (!handle->skips_iocp_on_success())
+                return false;
+            DWORD sync_bytes = 0;
+            DWORD result_flags = 0;
+            if (!::WSAGetOverlappedResult(handle->get_socket(), &ns.overlapped, &sync_bytes, FALSE, &result_flags))
+                sync_bytes = static_cast<DWORD>(ns.overlapped.InternalHigh);
+            ns.disarm_cancel();
+            io::on_win_op_finished();
+            ns.error = 0;
+            bytes_sent = static_cast<int32_t>(sync_bytes);
             return true;
+        }
 
         int err = ::WSAGetLastError();
         if (err == WSA_IO_PENDING) {
-            ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
             return false;
         }
 
+        ns.disarm_cancel();
+        io::on_win_op_finished();
         bytes_sent = -1;
         ns.error = err;
         return true;
@@ -1244,6 +1413,7 @@ namespace fast_task::net {
         }
 
         ~transmit_file_state() {
+            cancel_and_wait();
             if (close_file_on_complete && file_handle != INVALID_HANDLE_VALUE) {
                 ::CloseHandle(file_handle);
                 file_handle = INVALID_HANDLE_VALUE;
@@ -1280,10 +1450,18 @@ namespace fast_task::net {
 
         ns.overlapped.Offset = static_cast<DWORD>(offset & 0xFFFFFFFF);
         ns.overlapped.OffsetHigh = static_cast<DWORD>((offset >> 32) & 0xFFFFFFFF);
+        ns.error = WSA_IO_PENDING;
+        ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
+        io::on_win_op_started();
 
         BOOL res = _TransmitFile(handle->get_socket_for_ops(), ns.file_handle, data_len, chunks_size, &ns.overlapped, NULL, 0);
 
         if (res == TRUE) {
+            if (!handle->skips_iocp_on_success())
+                return false;
+            ns.disarm_cancel();
+            io::on_win_op_finished();
+            ns.error = 0;
             if (data_len == 0) {
                 LARGE_INTEGER fsz{};
                 if (::GetFileSizeEx(ns.file_handle, &fsz) && static_cast<uint64_t>(fsz.QuadPart) > offset)
@@ -1297,10 +1475,11 @@ namespace fast_task::net {
         }
         int err = ::WSAGetLastError();
         if (err == ERROR_IO_PENDING || err == WSA_IO_PENDING) {
-            ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
             return false;
         }
 
+        ns.disarm_cancel();
+        io::on_win_op_finished();
         bytes_sent = -1;
         ns.error = err;
         return true;
@@ -1323,10 +1502,18 @@ namespace fast_task::net {
 
         ns.overlapped.Offset = static_cast<DWORD>(offset & 0xFFFFFFFF);
         ns.overlapped.OffsetHigh = static_cast<DWORD>((offset >> 32) & 0xFFFFFFFF);
+        ns.error = WSA_IO_PENDING;
+        ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
+        io::on_win_op_started();
 
         BOOL res = _TransmitFile(handle->get_socket_for_ops(), ns.file_handle, data_len, chunks_size, &ns.overlapped, NULL, 0);
 
         if (res == TRUE) {
+            if (!handle->skips_iocp_on_success())
+                return false;
+            ns.disarm_cancel();
+            io::on_win_op_finished();
+            ns.error = 0;
             if (data_len == 0) {
                 LARGE_INTEGER fsz{};
                 if (::GetFileSizeEx(ns.file_handle, &fsz) && static_cast<uint64_t>(fsz.QuadPart) > offset)
@@ -1340,10 +1527,11 @@ namespace fast_task::net {
         }
         int err = ::WSAGetLastError();
         if (err == ERROR_IO_PENDING || err == WSA_IO_PENDING) {
-            ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
             return false;
         }
 
+        ns.disarm_cancel();
+        io::on_win_op_finished();
         bytes_sent = -1;
         ns.error = err;
         return true;
@@ -1395,19 +1583,34 @@ namespace fast_task::net {
 
         ns.overlapped.Offset = static_cast<DWORD>(offset & 0xFFFFFFFF);
         ns.overlapped.OffsetHigh = static_cast<DWORD>((offset >> 32) & 0xFFFFFFFF);
+        ns.error = WSA_IO_PENDING;
+        ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
+        io::on_win_op_started();
 
         BOOL res = _TransmitFile(handle->get_socket(), ns.file_handle, data_len, chunks_size, &ns.overlapped, (ns.tfb.HeadLength || ns.tfb.TailLength) ? &ns.tfb : NULL, 0);
 
         if (res == TRUE) {
-            bytes_sent = static_cast<int32_t>(data_len) + static_cast<int32_t>(prefix.size()) + static_cast<int32_t>(postfix.size());
+            if (!handle->skips_iocp_on_success())
+                return false;
+            ns.disarm_cancel();
+            io::on_win_op_finished();
+            ns.error = 0;
+            uint64_t file_bytes = data_len;
+            if (data_len == 0) {
+                LARGE_INTEGER fsz{};
+                if (::GetFileSizeEx(ns.file_handle, &fsz) && static_cast<uint64_t>(fsz.QuadPart) > offset)
+                    file_bytes = static_cast<uint64_t>(fsz.QuadPart) - offset;
+            }
+            bytes_sent = static_cast<int32_t>(file_bytes + prefix.size() + postfix.size());
             return true;
         }
         int err = ::WSAGetLastError();
         if (err == ERROR_IO_PENDING || err == WSA_IO_PENDING) {
-            ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
             return false;
         }
 
+        ns.disarm_cancel();
+        io::on_win_op_finished();
         bytes_sent = -1;
         ns.error = err;
         return true;
@@ -1442,19 +1645,34 @@ namespace fast_task::net {
 
         ns.overlapped.Offset = static_cast<DWORD>(offset & 0xFFFFFFFF);
         ns.overlapped.OffsetHigh = static_cast<DWORD>((offset >> 32) & 0xFFFFFFFF);
+        ns.error = WSA_IO_PENDING;
+        ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
+        io::on_win_op_started();
 
         BOOL res = _TransmitFile(handle->get_socket(), ns.file_handle, data_len, chunks_size, &ns.overlapped, (ns.tfb.HeadLength || ns.tfb.TailLength) ? &ns.tfb : NULL, 0);
 
         if (res == TRUE) {
-            bytes_sent = static_cast<int32_t>(data_len) + static_cast<int32_t>(prefix.size()) + static_cast<int32_t>(postfix.size());
+            if (!handle->skips_iocp_on_success())
+                return false;
+            ns.disarm_cancel();
+            io::on_win_op_finished();
+            ns.error = 0;
+            uint64_t file_bytes = data_len;
+            if (data_len == 0) {
+                LARGE_INTEGER fsz{};
+                if (::GetFileSizeEx(ns.file_handle, &fsz) && static_cast<uint64_t>(fsz.QuadPart) > offset)
+                    file_bytes = static_cast<uint64_t>(fsz.QuadPart) - offset;
+            }
+            bytes_sent = static_cast<int32_t>(file_bytes + prefix.size() + postfix.size());
             return true;
         }
         int err = ::WSAGetLastError();
         if (err == ERROR_IO_PENDING || err == WSA_IO_PENDING) {
-            ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
             return false;
         }
 
+        ns.disarm_cancel();
+        io::on_win_op_finished();
         bytes_sent = -1;
         ns.error = err;
         return true;
@@ -1515,6 +1733,7 @@ namespace fast_task::net {
 
     class FT_API_LOCAL tcp_listener::manager {
         SOCKET sock = INVALID_SOCKET;
+        bool skip_iocp_on_success = false;
 
     public:
         manager(SOCKET s) : sock(s) {
@@ -1522,7 +1741,7 @@ namespace fast_task::net {
                 init_win_fns(sock);
                 HANDLE hSock = reinterpret_cast<HANDLE>(sock);
                 io::register_handle(hSock, nullptr);
-                ::SetFileCompletionNotificationModes(hSock, FILE_SKIP_COMPLETION_PORT_ON_SUCCESS | FILE_SKIP_SET_EVENT_ON_HANDLE);
+                skip_iocp_on_success = (::SetFileCompletionNotificationModes(hSock, FILE_SKIP_COMPLETION_PORT_ON_SUCCESS | FILE_SKIP_SET_EVENT_ON_HANDLE) != FALSE);
             }
         }
 
@@ -1535,13 +1754,19 @@ namespace fast_task::net {
         manager(manager&&) = delete;
         manager& operator=(manager&&) = delete;
 
+        bool skips_iocp_on_success() const noexcept {
+            return skip_iocp_on_success;
+        }
+
         SOCKET get_socket() const noexcept {
             return sock;
         }
 
         void close_socket() noexcept {
             if (sock != INVALID_SOCKET) {
-                ::CancelIoEx(reinterpret_cast<HANDLE>(sock), nullptr);
+                HANDLE hSock = reinterpret_cast<HANDLE>(sock);
+                ::CancelIoEx(hSock, nullptr);
+                io::unregister_handle(hSock);
                 closesocket(sock);
                 sock = INVALID_SOCKET;
             }
@@ -1600,6 +1825,14 @@ namespace fast_task::net {
 
         accept_state(io::io_callback cb, SOCKET ls) : native_state(cb), listen_socket(ls) {
             io_sock = ls;
+        }
+
+        ~accept_state() {
+            cancel_and_wait();
+            if (accept_socket != INVALID_SOCKET) {
+                closesocket(accept_socket);
+                accept_socket = INVALID_SOCKET;
+            }
         }
     };
 
@@ -1718,11 +1951,21 @@ namespace fast_task::net {
         ns.on_complete = [](void* base) {
             auto s = static_cast<accept_state*>(base);
             if (s->error == 0 && s->out_socket) {
-                ::setsockopt(s->accept_socket, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT, (char*)&s->listen_socket, sizeof(s->listen_socket));
-                tcp_socket new_sock;
-                new_sock.handle = std::make_unique<tcp_socket::manager>(s->accept_socket, tcp_socket::manager::connection_method::accept);
-                *s->out_socket = std::move(new_sock);
-                s->accept_socket = INVALID_SOCKET;
+                try {
+                    ::setsockopt(s->accept_socket, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT, (char*)&s->listen_socket, sizeof(s->listen_socket));
+                    tcp_socket new_sock;
+                    new_sock.handle = std::make_unique<tcp_socket::manager>(s->accept_socket, tcp_socket::manager::connection_method::accept);
+                    *s->out_socket = std::move(new_sock);
+                    s->accept_socket = INVALID_SOCKET;
+                } catch (...) {
+                    if (s->accept_socket != INVALID_SOCKET) {
+                        closesocket(s->accept_socket);
+                        s->accept_socket = INVALID_SOCKET;
+                    }
+                    s->error = WSAENOBUFS;
+                    if (s->out_socket)
+                        *s->out_socket = std::nullopt;
+                }
             } else {
                 if (s->accept_socket != INVALID_SOCKET) {
                     closesocket(s->accept_socket);
@@ -1733,19 +1976,28 @@ namespace fast_task::net {
             }
         };
 
+        ns.error = WSA_IO_PENDING;
+        ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
+        io::on_win_op_started();
+
         DWORD bytes_received = 0;
         if (!_AcceptEx(handle->get_socket(), accept_sock, ns.addr_buf, 0, accept_addr_buf_len, accept_addr_buf_len, &bytes_received, &ns.overlapped)) {
             int err = ::WSAGetLastError();
-            if (err != ERROR_IO_PENDING) {
+            if (err != ERROR_IO_PENDING && err != WSA_IO_PENDING) {
+                ns.disarm_cancel();
+                io::on_win_op_finished();
                 closesocket(accept_sock);
                 ns.accept_socket = INVALID_SOCKET;
                 res = std::nullopt;
                 ns.error = err;
                 return true;
             }
-            ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
             return false;
         }
+        if (!handle->skips_iocp_on_success())
+            return false;
+        ns.disarm_cancel();
+        io::on_win_op_finished();
         ns.error = 0;
         ns.on_complete(static_cast<void*>(&ns));
         return true;
@@ -1833,7 +2085,9 @@ namespace fast_task::net {
 
         void close_socket() {
             if (sock != INVALID_SOCKET) {
-                ::CancelIoEx(reinterpret_cast<HANDLE>(sock), nullptr);
+                HANDLE hSock = reinterpret_cast<HANDLE>(sock);
+                ::CancelIoEx(hSock, nullptr);
+                io::unregister_handle(hSock);
                 closesocket(sock);
                 sock = INVALID_SOCKET;
             }
@@ -1932,6 +2186,7 @@ namespace fast_task::net {
         }
 
         ~udp_recvv_state() {
+            cancel_and_wait();
             delete[] bufs;
             bufs = nullptr;
         }
@@ -1959,6 +2214,7 @@ namespace fast_task::net {
         }
 
         ~udp_sendv_state() {
+            cancel_and_wait();
             delete[] bufs;
             bufs = nullptr;
         }
@@ -2175,16 +2431,20 @@ namespace fast_task::net {
         }
         auto& ns = *state.use<udp_recv_state>(handle.get(), &sender, &bytes_read, data.data(), static_cast<uint32_t>(data.size()));
         ns.awaiting_task = t;
+        ns.error = WSA_IO_PENDING;
+        ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
+        io::on_win_op_started();
         if (WSARecvFrom(handle->get_socket(), &ns.buf, 1, nullptr, &ns.flags, reinterpret_cast<sockaddr*>(&ns.sender_addr), &ns.sender_len, &ns.overlapped, nullptr) == SOCKET_ERROR) {
             int err = ::WSAGetLastError();
             if (err != WSA_IO_PENDING) {
+                ns.disarm_cancel();
+                io::on_win_op_finished();
                 ns.error = err;
                 ns.awaiting_task.reset();
                 bytes_read = 0;
                 return true;
             }
         }
-        ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
         return false;
     }
 
@@ -2196,16 +2456,20 @@ namespace fast_task::net {
         }
         auto& ns = *state.use<udp_send_state>(handle.get(), &bytes_sent, data.data(), static_cast<uint32_t>(data.size()), &to);
         ns.awaiting_task = t;
+        ns.error = WSA_IO_PENDING;
+        ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
+        io::on_win_op_started();
         if (WSASendTo(handle->get_socket(), &ns.buf, 1, nullptr, 0, reinterpret_cast<sockaddr*>(&ns.dest_addr), (int)address::data_size(), &ns.overlapped, nullptr) == SOCKET_ERROR) {
             int err = ::WSAGetLastError();
             if (err != WSA_IO_PENDING) {
+                ns.disarm_cancel();
+                io::on_win_op_finished();
                 ns.error = err;
                 ns.awaiting_task.reset();
                 bytes_sent = 0;
                 return true;
             }
         }
-        ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
         return false;
     }
 
@@ -2226,9 +2490,14 @@ namespace fast_task::net {
             }
         }
         ns.awaiting_task = t;
+        ns.error = WSA_IO_PENDING;
+        ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
+        io::on_win_op_started();
         if (WSARecvFrom(handle->get_socket(), ns.bufs, count, nullptr, &ns.flags, reinterpret_cast<sockaddr*>(&ns.sender_addr), &ns.sender_len, &ns.overlapped, nullptr) == SOCKET_ERROR) {
             int err = ::WSAGetLastError();
             if (err != WSA_IO_PENDING) {
+                ns.disarm_cancel();
+                io::on_win_op_finished();
                 ns.error = err;
                 delete[] ns.bufs;
                 ns.bufs = nullptr;
@@ -2237,7 +2506,6 @@ namespace fast_task::net {
                 return true;
             }
         }
-        ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
         return false;
     }
 
@@ -2258,9 +2526,14 @@ namespace fast_task::net {
             }
         }
         ns.awaiting_task = t;
+        ns.error = WSA_IO_PENDING;
+        ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
+        io::on_win_op_started();
         if (WSASendTo(handle->get_socket(), ns.bufs, count, nullptr, 0, reinterpret_cast<sockaddr*>(&ns.dest_addr), (int)address::data_size(), &ns.overlapped, nullptr) == SOCKET_ERROR) {
             int err = ::WSAGetLastError();
             if (err != WSA_IO_PENDING) {
+                ns.disarm_cancel();
+                io::on_win_op_finished();
                 ns.error = err;
                 delete[] ns.bufs;
                 ns.bufs = nullptr;
@@ -2269,7 +2542,6 @@ namespace fast_task::net {
                 return true;
             }
         }
-        ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
         return false;
     }
 
@@ -2427,16 +2699,20 @@ namespace fast_task::net {
         }
         auto& ns = *state.use<udp_recv_state>(handle.get(), nullptr, &bytes_read, data.data(), static_cast<uint32_t>(data.size()));
         ns.awaiting_task = t;
+        ns.error = WSA_IO_PENDING;
+        ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
+        io::on_win_op_started();
         if (WSARecv(handle->get_socket(), &ns.buf, 1, nullptr, &ns.flags, &ns.overlapped, nullptr) == SOCKET_ERROR) {
             int err = ::WSAGetLastError();
             if (err != WSA_IO_PENDING) {
+                ns.disarm_cancel();
+                io::on_win_op_finished();
                 ns.error = err;
                 ns.awaiting_task.reset();
                 bytes_read = 0;
                 return true;
             }
         }
-        ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
         return false;
     }
 
@@ -2448,16 +2724,20 @@ namespace fast_task::net {
         }
         auto& ns = *state.use<udp_send_state>(handle.get(), &bytes_sent, data.data(), static_cast<uint32_t>(data.size()));
         ns.awaiting_task = t;
+        ns.error = WSA_IO_PENDING;
+        ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
+        io::on_win_op_started();
         if (WSASend(handle->get_socket(), &ns.buf, 1, nullptr, 0, &ns.overlapped, nullptr) == SOCKET_ERROR) {
             int err = ::WSAGetLastError();
             if (err != WSA_IO_PENDING) {
+                ns.disarm_cancel();
+                io::on_win_op_finished();
                 ns.error = err;
                 ns.awaiting_task.reset();
                 bytes_sent = 0;
                 return true;
             }
         }
-        ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
         return false;
     }
 
@@ -2478,9 +2758,14 @@ namespace fast_task::net {
             }
         }
         ns.awaiting_task = t;
+        ns.error = WSA_IO_PENDING;
+        ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
+        io::on_win_op_started();
         if (WSARecv(handle->get_socket(), ns.bufs, count, nullptr, &ns.flags, &ns.overlapped, nullptr) == SOCKET_ERROR) {
             int err = ::WSAGetLastError();
             if (err != WSA_IO_PENDING) {
+                ns.disarm_cancel();
+                io::on_win_op_finished();
                 ns.error = err;
                 delete[] ns.bufs;
                 ns.bufs = nullptr;
@@ -2489,7 +2774,6 @@ namespace fast_task::net {
                 return true;
             }
         }
-        ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
         return false;
     }
 
@@ -2510,9 +2794,14 @@ namespace fast_task::net {
             }
         }
         ns.awaiting_task = t;
+        ns.error = WSA_IO_PENDING;
+        ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
+        io::on_win_op_started();
         if (WSASend(handle->get_socket(), ns.bufs, count, nullptr, 0, &ns.overlapped, nullptr) == SOCKET_ERROR) {
             int err = ::WSAGetLastError();
             if (err != WSA_IO_PENDING) {
+                ns.disarm_cancel();
+                io::on_win_op_finished();
                 ns.error = err;
                 delete[] ns.bufs;
                 ns.bufs = nullptr;
@@ -2521,7 +2810,6 @@ namespace fast_task::net {
                 return true;
             }
         }
-        ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
         return false;
     }
 

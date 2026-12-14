@@ -48,11 +48,11 @@ namespace fast_task::io {
             };
 
             void submit_request(io_request* handle, bool allow_spawn = true, bool is_resubmit = false) {
-                io_backend* b = ensure_reactor(reactor_context());
-                if (!b) {
+                auto lease = acquire_backend(reactor_context(), true);
+                if (!lease) {
                     throw std::system_error(ECANCELED, std::generic_category(), "native IO backend is shut down");
                 }
-                static_cast<linux_io_backend*>(b)->submit(handle, allow_spawn, is_resubmit);
+                static_cast<linux_io_backend*>(lease.get())->submit(handle, allow_spawn, is_resubmit);
             }
         }
 
@@ -327,30 +327,11 @@ namespace fast_task::io {
         detail::submit_request(cancel_req, /*allow_spawn=*/false);
     }
 
-    bool await_cancel_fd(int fd) {
-        auto& ctx = detail::reactor_context();
-        if (ctx.stopped.load(std::memory_order_acquire))
-            return false;
-        io_backend* b = ctx.backend.load(std::memory_order_acquire);
-        return b ? static_cast<detail::linux_io_backend*>(b)->await_cancel_fd(fd) : false;
-    }
-
-    bool await_cancel_fd_all(int fd) {
-        auto& ctx = detail::reactor_context();
-        if (ctx.stopped.load(std::memory_order_acquire))
-            return false;
-        io_backend* b = ctx.backend.load(std::memory_order_acquire);
-        return b ? static_cast<detail::linux_io_backend*>(b)->await_cancel_fd_all(fd) : false;
-    }
-
     void cleanup_fd(int fd) {
         if (fd < 0)
             return;
-        auto& ctx = detail::reactor_context();
-        if (ctx.stopped.load(std::memory_order_acquire))
-            return;
-        if (io_backend* b = ctx.backend.load(std::memory_order_acquire))
-            static_cast<detail::linux_io_backend*>(b)->cleanup_fd(fd);
+        if (auto lease = detail::acquire_backend(detail::reactor_context(), false))
+            static_cast<detail::linux_io_backend*>(lease.get())->cleanup_fd(fd);
     }
 }
 

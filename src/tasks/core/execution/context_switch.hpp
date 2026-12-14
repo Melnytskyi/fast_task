@@ -22,6 +22,7 @@ namespace fast_task {
     std::chrono::nanoseconds FT_API_LOCAL init_quantum(task_priority priority);
 
     void FT_API_LOCAL swapCtx();
+    void FT_API_LOCAL swapCtxFromPreempt() noexcept;
     void FT_API_LOCAL swapCtxUnlock(native::spin_lock& lock);
     boost::context::continuation FT_API_LOCAL context_exec(boost::context::continuation&& sink);
     boost::context::continuation FT_API_LOCAL context_ex_handle(boost::context::continuation&& sink);

@@ -303,3 +303,33 @@ TEST_F(FileAsyncTest, CancelAndConcurrentReadWrite) {
         f.close();
     });
 }
+
+TEST_F(FileAsyncTest, CloseAndReusePathDoesNotCorruptSubsequentFile) {
+    const std::filesystem::path second_path = tmp_path.string() + "_reused";
+    std::filesystem::remove(second_path);
+
+    run_task([&] {
+        {
+            auto f1 = ff::file_handle::open(tmp_path, ff::open_mode::read_write, ff::on_open_action::always_new);
+            ASSERT_TRUE(f1.is_open());
+            const std::vector<uint8_t> data1(4096, static_cast<uint8_t>('A'));
+            auto fut = f1.fut_write_at(0, data1.data(), static_cast<uint32_t>(data1.size()));
+            f1.close();
+            try {
+                fut->wait();
+            } catch (const std::exception&) {
+            }
+        }
+        {
+            auto f2 = ff::file_handle::open(second_path, ff::open_mode::read_write, ff::on_open_action::always_new);
+            ASSERT_TRUE(f2.is_open());
+            const std::vector<uint8_t> data2(4096, static_cast<uint8_t>('B'));
+            f2.fut_write_at(0, data2.data(), static_cast<uint32_t>(data2.size()))->get();
+            auto read_back = f2.fut_read_at(0, static_cast<uint32_t>(data2.size()))->get();
+            EXPECT_EQ(read_back, data2);
+            f2.close();
+        }
+    });
+
+    std::filesystem::remove(second_path);
+}

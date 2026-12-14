@@ -24,6 +24,7 @@ namespace fast_task::interrupt {
     bool FT_API_LOCAL timer_callback(void (*interrupter)());
     bool FT_API_LOCAL setitimer(const struct itimerval* new_value, struct itimerval* old_value);
     void FT_API_LOCAL stop_timer();
+    void FT_API_LOCAL uninstall_timer_handle_local();
 }
 
 #endif

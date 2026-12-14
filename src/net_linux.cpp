@@ -4,7 +4,7 @@
 // (See accompanying file LICENSE or copy at
 // http://www.boost.org/LICENSE_1_0.txt)
 
-#ifndef _WIN64
+#ifndef _WIN32
     #include <unistd.h>
     #define SOCKET int
     #define INVALID_SOCKET (-1)
@@ -267,17 +267,40 @@ namespace fast_task::net {
         void cancel_and_wait() noexcept {
             if (is_in_flight()) {
                 cancelled_by_dtor.store(true, std::memory_order_release);
+                request_cancel();
                 io::io_request cancel_req(nullptr);
-                try {
+                auto submit_cancel = [&]() {
                     auto* loc = get_loc();
                     if (loc && loc->is_task_thread)
                         io::post_cancel_handle(&cancel_req, this);
                     else
                         io::post_cancel_handle_no_spawn(&cancel_req, this);
+                };
+                try {
+                    submit_cancel();
                 } catch (...) {
+                    if (io::io_reactor::is_stopped())
+                        io::io_reactor::wait_for_shutdown_drain(this);
                     return;
                 }
+                int retry_count = 0;
                 while (is_in_flight() || cancel_req.is_in_flight()) {
+                    if (io::io_reactor::is_stopped()) {
+                        io::io_reactor::wait_for_shutdown_drain(this);
+                        break;
+                    }
+                    if (retry_count < 32 && is_in_flight() && !cancel_req.is_in_flight()) {
+                        if (retry_count++ > 0)
+                            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                        try {
+                            submit_cancel();
+                        } catch (...) {
+                            if (io::io_reactor::is_stopped()) {
+                                io::io_reactor::wait_for_shutdown_drain(this);
+                                break;
+                            }
+                        }
+                    }
                     if (glob.driver.driver_lock.try_lock()) {
                         std::unique_lock<fast_task::native::spin_lock> dguard(glob.driver.driver_lock, std::adopt_lock);
                         io::io_reactor::poll_all(1);
@@ -327,7 +350,7 @@ namespace fast_task::net {
 
     namespace {
         template <bool RequireTaskForOutBytes>
-        void net_iocp_callback(io::io_request* overlap, int32_t res, uint32_t) {
+        void net_iocp_callback(io::io_request* overlap, int32_t res, uint32_t) noexcept {
             auto state = static_cast<native_state*>(overlap);
             if (state->cancelled_by_dtor.load(std::memory_order_acquire)) {
                 if (state->is_accept() && res >= 0)
@@ -344,8 +367,18 @@ namespace fast_task::net {
                 if (state->out_processed_bytes)
                     *state->out_processed_bytes = res > -1 ? res : -1;
             }
-            if (state->on_complete)
-                state->on_complete(static_cast<void*>(state));
+            if (state->on_complete) {
+                try {
+                    state->on_complete(static_cast<void*>(state));
+                } catch (...) {
+                    state->error = ENOMEM;
+                    res = -ENOMEM;
+                    if constexpr (!RequireTaskForOutBytes) {
+                        if (state->out_processed_bytes)
+                            *state->out_processed_bytes = -1;
+                    }
+                }
+            }
             task to_wake = std::move(state->awaiting_task);
             auto* w = state->waiter;
             if constexpr (RequireTaskForOutBytes) {
@@ -354,7 +387,10 @@ namespace fast_task::net {
             }
             state->mark_completed();
             if (to_wake) {
-                transfer_task(std::move(to_wake));
+                try {
+                    transfer_task(std::move(to_wake));
+                } catch (...) {
+                }
             } else if (w) {
                 w->notify();
             }
@@ -2176,11 +2212,13 @@ namespace fast_task::net {
             sock_poll_handle(resolve_impl*, ares_socket_t f)
                 : io::io_request(&iocp_callback), fd(f), events(0), is_active(false), next(nullptr) {}
 
-            static void iocp_callback(io::io_request* h, int32_t res, uint32_t flags) {
+            static void iocp_callback(io::io_request* h, int32_t res, uint32_t flags) noexcept {
                 auto* ph = static_cast<sock_poll_handle*>(h);
                 std::shared_ptr<resolve_impl> keep_alive = std::move(ph->owner);
                 if (keep_alive)
                     keep_alive->handle(h, res, flags);
+                else
+                    ph->mark_completed();
             }
         };
 
@@ -2225,20 +2263,34 @@ namespace fast_task::net {
                     }
                     for (auto* ph = active_polls; ph; ph = ph->next) {
                         ph->events = 0;
-                        if (ph->is_active)
+                        ph->request_cancel();
+                        if (ph->is_active || ph->is_in_flight())
                             to_cancel.push_back(ph);
                     }
                 }
             }
             for (auto* ph : to_cancel) {
                 io::io_request cancel_req(nullptr);
-                try {
+                auto submit_cancel = [&]() {
                     auto* loc = get_loc();
                     if (loc && loc->is_task_thread)
                         io::post_cancel_handle(&cancel_req, ph);
                     else
                         io::post_cancel_handle_no_spawn(&cancel_req, ph);
-                    while (cancel_req.is_in_flight()) {
+                };
+                try {
+                    submit_cancel();
+                    int retry_count = 0;
+                    while (ph->is_in_flight() || cancel_req.is_in_flight()) {
+                        if (io::io_reactor::is_stopped()) {
+                            io::io_reactor::wait_for_shutdown_drain(ph);
+                            break;
+                        }
+                        if (retry_count < 32 && ph->is_in_flight() && !cancel_req.is_in_flight()) {
+                            if (retry_count++ > 0)
+                                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                            submit_cancel();
+                        }
                         if (glob.driver.driver_lock.try_lock()) {
                             std::unique_lock<fast_task::native::spin_lock> dguard(glob.driver.driver_lock, std::adopt_lock);
                             io::io_reactor::poll_all(1);
@@ -2250,15 +2302,17 @@ namespace fast_task::net {
                         }
                     }
                 } catch (...) {
+                    if (io::io_reactor::is_stopped())
+                        io::io_reactor::wait_for_shutdown_drain(ph);
                 }
             }
         }
 
-        void handle(io::io_request* h, int32_t res, uint32_t) {
+        void handle(io::io_request* h, int32_t res, uint32_t) noexcept {
             auto* ph = static_cast<sock_poll_handle*>(h);
 
             task to_resume;
-            {
+            try {
                 std::lock_guard<std::recursive_mutex> lk(mut);
                 ph->is_active = false;
                 ph->mark_completed();
@@ -2301,10 +2355,30 @@ namespace fast_task::net {
                     if (!ph->is_active && ph->events != 0)
                         add_poll(ph);
                 }
+            } catch (...) {
+                try {
+                    std::lock_guard<std::recursive_mutex> lk(mut);
+                    in_ares_call = false;
+                    ph->is_active = false;
+                    ph->mark_completed();
+                    done = true;
+                    if (out_error)
+                        *out_error = ENOMEM;
+                    to_resume = std::move(awaiting_task);
+                    out_single = nullptr;
+                    out_multi = nullptr;
+                    out_error = nullptr;
+                } catch (...) {
+                    ph->mark_completed();
+                }
             }
 
-            if (to_resume)
-                transfer_task(std::move(to_resume));
+            if (to_resume) {
+                try {
+                    transfer_task(std::move(to_resume));
+                } catch (...) {
+                }
+            }
         }
     };
 

@@ -17,14 +17,22 @@ namespace fast_task::io {
     struct io_backend;
 
     struct FT_API_LOCAL io_reactor_context {
+        static constexpr uint32_t stopping_bit = 1u << 31;
+
         std::atomic<io_backend*> backend{nullptr};
         std::atomic<uint64_t> active_ops{0};
+        std::atomic<uint32_t> lifecycle{0};
         std::atomic<bool> stopped{false};
+        std::atomic<uint32_t> drain_state{0};
+        std::atomic<bool> finalize_on_last_lease{false};
+        std::atomic<bool> finalize_claimed{false};
         std::once_flag init_once;
     };
 
     class FT_API_LOCAL io_reactor {
     public:
+        static bool is_stopped() noexcept;
+        static bool wait_for_shutdown_drain(const void* handle = nullptr) noexcept;
         static bool has_active_or_pending_io() noexcept;
         static bool has_ready_work() noexcept;
         static bool poll_all(int timeout_ms);

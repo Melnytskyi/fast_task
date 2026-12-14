@@ -1,9 +1,13 @@
 
 add_library(fast_task_dependencies INTERFACE)
+find_package(Threads REQUIRED)
+target_link_libraries(fast_task_dependencies INTERFACE Threads::Threads)
 #cpptrace
+set(FAST_TASK_CPPTRACE_BUNDLED OFF)
 if(FAST_TASK_ENABLE_DEBUG_API)
     find_package(cpptrace CONFIG)
     if(NOT cpptrace_FOUND)
+        set(FAST_TASK_CPPTRACE_BUNDLED ON)
         FetchContent_Declare(
             cpptrace
             GIT_REPOSITORY https://github.com/jeremy-rifkin/cpptrace.git
@@ -15,12 +19,14 @@ if(FAST_TASK_ENABLE_DEBUG_API)
 endif()
 
 #BOOST::context
+set(FAST_TASK_BOOST_BUNDLED OFF)
 set(BOOST_INCLUDE_LIBRARIES context)
 if(WIN32 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|arm64|aarch64)$")
     set(BOOST_CONTEXT_IMPLEMENTATION "winfib" CACHE STRING "Boost.Context implementation" FORCE)
 endif()
 find_package(Boost CONFIG COMPONENTS context)
 if(NOT Boost_FOUND)
+    set(FAST_TASK_BOOST_BUNDLED ON)
     cmake_policy(PUSH)
     if(POLICY CMP0135)
         cmake_policy(SET CMP0135 NEW)
@@ -66,39 +72,75 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 
     #liburing
     if(FAST_TASK_ENABLE_IO_URING)
-        find_package(PkgConfig REQUIRED)
-        pkg_check_modules(LIBURING IMPORTED_TARGET liburing)
+        find_package(PkgConfig QUIET)
+        if(PkgConfig_FOUND)
+            pkg_check_modules(LIBURING IMPORTED_TARGET liburing)
+        endif()
         if(LIBURING_FOUND)
             target_include_directories(fast_task_dependencies INTERFACE ${LIBURING_INCLUDE_DIRS})
             target_link_libraries(fast_task_dependencies INTERFACE PkgConfig::LIBURING)
+            set(FAST_TASK_LIBURING_LINK_TYPE "pkg_config")
         else()
-            include(ExternalProject)
-            ExternalProject_Add(
-                liburing
-                GIT_REPOSITORY https://github.com/axboe/liburing.git
-                GIT_TAG        liburing-2.13
-                CONFIGURE_COMMAND <SOURCE_DIR>/configure
-                BUILD_COMMAND make -C <SOURCE_DIR> src/liburing.a
-                INSTALL_COMMAND ""
-                BUILD_IN_SOURCE 1
-            )
-            ExternalProject_Get_Property(liburing SOURCE_DIR)
-            target_include_directories(fast_task_dependencies INTERFACE ${SOURCE_DIR}/src/include)
-            add_dependencies(fast_task_dependencies liburing)
-            target_link_libraries(fast_task_dependencies INTERFACE ${SOURCE_DIR}/src/liburing.a)
+            find_path(LIBURING_INCLUDE_DIR NAMES liburing.h)
+            find_library(LIBURING_LIBRARY NAMES uring liburing)
+            if(LIBURING_INCLUDE_DIR AND LIBURING_LIBRARY)
+                add_library(fast_task_liburing UNKNOWN IMPORTED)
+                set_target_properties(fast_task_liburing PROPERTIES
+                    IMPORTED_LOCATION "${LIBURING_LIBRARY}"
+                    INTERFACE_INCLUDE_DIRECTORIES "${LIBURING_INCLUDE_DIR}"
+                )
+                target_include_directories(fast_task_dependencies INTERFACE "${LIBURING_INCLUDE_DIR}")
+                target_link_libraries(fast_task_dependencies INTERFACE fast_task_liburing)
+                set(FAST_TASK_LIBURING_LINK_TYPE "system")
+            else()
+                include(ExternalProject)
+                set(_ft_liburing_archive "${CMAKE_CURRENT_BINARY_DIR}/liburing-prefix/src/liburing/src/liburing.a")
+                ExternalProject_Add(
+                    liburing
+                    GIT_REPOSITORY https://github.com/axboe/liburing.git
+                    GIT_TAG        liburing-2.13
+                    CONFIGURE_COMMAND <SOURCE_DIR>/configure
+                    BUILD_COMMAND make -C <SOURCE_DIR> src/liburing.a
+                    INSTALL_COMMAND ""
+                    BUILD_IN_SOURCE 1
+                    BUILD_BYPRODUCTS "${_ft_liburing_archive}"
+                )
+                ExternalProject_Get_Property(liburing SOURCE_DIR)
+                file(MAKE_DIRECTORY "${SOURCE_DIR}/src/include")
+                add_library(fast_task_liburing STATIC IMPORTED)
+                set_target_properties(fast_task_liburing PROPERTIES
+                    IMPORTED_LOCATION "${SOURCE_DIR}/src/liburing.a"
+                    INTERFACE_INCLUDE_DIRECTORIES "${SOURCE_DIR}/src/include"
+                )
+                add_dependencies(fast_task_liburing liburing)
+                target_include_directories(fast_task_dependencies INTERFACE "${SOURCE_DIR}/src/include")
+                add_dependencies(fast_task_dependencies liburing)
+                target_link_libraries(fast_task_dependencies INTERFACE fast_task_liburing)
+                set(FAST_TASK_LIBURING_LINK_TYPE "external")
+                set(FAST_TASK_LIBURING_ARCHIVE "${SOURCE_DIR}/src/liburing.a")
+            endif()
         endif()
     endif()
 
         
     #c-ares
+    set(FAST_TASK_CARES_BUNDLED OFF)
     find_package(c-ares CONFIG)
     if(NOT c-ares_FOUND)
+        set(FAST_TASK_CARES_BUNDLED ON)
+        set(CARES_STATIC ON CACHE BOOL "" FORCE)
+        set(CARES_SHARED OFF CACHE BOOL "" FORCE)
+        set(CARES_INSTALL OFF CACHE BOOL "" FORCE)
+        set(CARES_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
         FetchContent_Declare(
             c_ares
             GIT_REPOSITORY https://github.com/c-ares/c-ares.git
             GIT_TAG        v1.34.5
         )
         FetchContent_MakeAvailable(c_ares)
+        if(TARGET c-ares AND NOT FAST_TASK_STATIC)
+            set_target_properties(c-ares PROPERTIES POSITION_INDEPENDENT_CODE ON)
+        endif()
     endif()
     target_link_libraries(fast_task_dependencies INTERFACE c-ares::cares)
     target_include_directories(fast_task_dependencies INTERFACE ${c-ares_INCLUDE_DIRS})

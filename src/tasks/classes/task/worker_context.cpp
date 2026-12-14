@@ -14,6 +14,7 @@
 #include <tasks/core/runtime/debug_objects.hpp>
 #include <tasks/core/runtime/runtime.hpp>
 #include <tasks/util/cpu_topology.hpp>
+#include <tasks/util/interrupt.hpp>
 #include <tasks/io/io_reactor.hpp>
 
 namespace fast_task::scheduler {
@@ -143,7 +144,7 @@ namespace fast_task::scheduler {
     void worker_context_impl::leave(bool count_live, bool count_active) noexcept {
         if (!joined)
             return;
-        stop_timer();
+        interrupt::uninstall_timer_handle_local();
         joined = false;
         const bool was_spawned = spawned;
         spawned = false;

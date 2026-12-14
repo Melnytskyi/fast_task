@@ -363,3 +363,33 @@ TEST(TaskObjectLockAndWake, NotifyCancelVsExecuteTaskRaceStress) {
     EXPECT_TRUE(pool.wait_idle(fast_task::clock::now() + std::chrono::seconds(5)));
     fast_task::scheduler::shut_down();
 }
+
+TEST(TaskObjectLockAndWake, UseRejectsZeroLinkCountWithoutResurrection) {
+#ifdef FT_API_STATIC
+    fast_task::task_object zero_obj{};
+    zero_obj.link_counter.store(0, std::memory_order_relaxed);
+    EXPECT_EQ(fast_task::task_object::use(&zero_obj), nullptr);
+    EXPECT_EQ(zero_obj.link_counter.load(std::memory_order_relaxed), 0u);
+    EXPECT_EQ(fast_task::task_object::use(nullptr), nullptr);
+#endif
+
+    auto pool = worker_pool::create(make_pool_opts(4));
+    for (int r = 0; r < 200; ++r) {
+        auto t = fast_task::task::create([] {});
+        std::vector<std::thread> copiers;
+        copiers.reserve(4);
+        for (int i = 0; i < 4; ++i) {
+            copiers.emplace_back([t]() mutable {
+                auto c1 = t;
+                auto c2 = c1;
+                (void)c2;
+            });
+        }
+        pool.post(t);
+        for (auto& th : copiers)
+            th.join();
+        ASSERT_TRUE(t.await_task_until(fast_task::clock::now() + std::chrono::seconds(5)));
+    }
+    EXPECT_TRUE(pool.wait_idle(fast_task::clock::now() + std::chrono::seconds(5)));
+    fast_task::scheduler::shut_down();
+}

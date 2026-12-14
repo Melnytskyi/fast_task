@@ -73,12 +73,20 @@ namespace fast_task::file {
         bool in_flight = false;
         bool destroy_on_complete = false;
 
-        static void iocp_callback(class io::io_request* overlapped, int32_t res, uint32_t) {
+        static void iocp_callback(class io::io_request* overlapped, int32_t res, uint32_t) noexcept {
             auto file = static_cast<File_*>(overlapped);
-            if (res <= 0)
-                file->error_filter(-res);
-            else
-                file->operation_fullifed(res);
+            try {
+                if (res <= 0)
+                    file->error_filter(-res);
+                else
+                    file->operation_fullifed(res);
+            } catch (...) {
+                file->mark_completed();
+                try {
+                    file->exception(io_errors::no_enough_memory);
+                } catch (...) {
+                }
+            }
         }
 
         File_(file_manager* manager, int handle, const char* buffer, uint32_t buffer_size, uint64_t offset)
@@ -160,35 +168,7 @@ namespace fast_task::file {
                 should_cancel = !fullifed && (!awaiter || !get_data(awaiter).is_ended());
             }
             if (should_cancel) {
-                if (io::await_cancel_fd_all(handle)) {
-                    bool was_in_flight = false;
-                    bool should_delete = false;
-                    file_manager* mgr = fm;
-                    const bool read_short = is_read && !required_full;
-                    {
-                        fast_task::unique_lock lock(mut);
-                        if (fullifed)
-                            return;
-                        was_in_flight = in_flight;
-                        in_flight = false;
-                        should_delete = destroy_on_complete;
-                        old_awaiter = std::move(awaiter);
-                        if (old_awaiter && !read_short)
-                            old_awaiter.access_dummy([&](auto data) { ((completion_struct*)data)->error = io_errors::operation_canceled; });
-                        fullifed = true;
-                        mark_completed();
-                        awaiters.notify_all();
-                    }
-                    if (should_delete)
-                        delete this;
-                    if (was_in_flight && mgr)
-                        file_manager_end_op(mgr);
-                    if (old_awaiter)
-                        old_awaiter.end_dummy([](auto) {});
-                    old_awaiter = nullptr;
-                } else {
-                    request_cancel();
-                }
+                request_cancel();
             }
         }
 
@@ -545,12 +525,16 @@ namespace fast_task::file {
         ~file_manager() {
             if (_handle != -1) {
                 if (pending_ops.load(std::memory_order_acquire) > 0)
-                    io::await_cancel_fd_all(_handle);
+                    io::cleanup_fd(_handle);
                 auto* loc = get_loc();
                 const bool in_stackless_coro = loc && loc->is_task_thread && loc->curr_task &&
                                                get_data(loc->curr_task).get_is_on_scheduler();
                 if (in_stackless_coro) {
                     while (pending_ops.load(std::memory_order_acquire) > 0) {
+                        if (io::io_reactor::is_stopped()) {
+                            if (io::io_reactor::wait_for_shutdown_drain() || pending_ops.load(std::memory_order_acquire) == 0)
+                                break;
+                        }
                         if (glob.driver.driver_lock.try_lock()) {
                             std::unique_lock<fast_task::native::spin_lock> dguard(glob.driver.driver_lock, std::adopt_lock);
                             if (pending_ops.load(std::memory_order_acquire) > 0)
@@ -564,8 +548,16 @@ namespace fast_task::file {
                     }
                 } else {
                     fast_task::unique_lock lock(pending_mut);
-                    while (pending_ops.load(std::memory_order_acquire) > 0)
-                        pending_cv.wait(lock);
+                    while (pending_ops.load(std::memory_order_acquire) > 0) {
+                        if (io::io_reactor::is_stopped()) {
+                            lock.unlock();
+                            const bool drained = io::io_reactor::wait_for_shutdown_drain();
+                            lock.lock();
+                            if (drained || pending_ops.load(std::memory_order_acquire) == 0)
+                                break;
+                        }
+                        pending_cv.wait_for(lock, std::chrono::milliseconds(10));
+                    }
                 }
                 close(_handle);
                 _handle = -1;

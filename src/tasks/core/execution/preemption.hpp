@@ -10,7 +10,7 @@
 namespace fast_task {
 #ifdef FT_ENABLE_PREEMPTIVE_SCHEDULER
     void FT_API_LOCAL timer_reinit();
-    void FT_API_LOCAL interruptTask();
+    void FT_API_LOCAL interruptTask() noexcept;
     void FT_API_LOCAL set_interruptTask();
     void FT_API_LOCAL stop_timer();
     void FT_API_LOCAL preserve_interrupt_data();
@@ -19,7 +19,7 @@ namespace fast_task {
 #else
     inline void timer_reinit() {}
 
-    inline void interruptTask() {}
+    inline void interruptTask() noexcept {}
 
     inline void set_interruptTask() {}
 

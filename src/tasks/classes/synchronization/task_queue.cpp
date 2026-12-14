@@ -12,6 +12,7 @@
 #include <fast_task/task.hpp>
 #include <tasks/core/execution/executors_local.hpp>
 #include <tasks/core/execution/task_access.hpp>
+#include <tasks/core/execution/task_accounting.hpp>
 #include <tasks/core/runtime/debug_objects.hpp>
 #include <tasks/core/runtime/runtime.hpp>
 #include <tasks/util/cpu_relax.hpp>
@@ -325,6 +326,25 @@ namespace fast_task {
                 handle->wait_futex.store(0, std::memory_order_release);
                 handle->end_of_queue.notify_all();
                 futex::wake_on_address(&handle->wait_futex, SIZE_MAX);
+            }
+            for (auto& t : unstarted) {
+                auto& td = get_data(t);
+                td.set_cancellation_requested(true);
+                if (td.vtable && td.vtable->on_destruct) {
+                    const uint64_t prev_ctrl = td.control.fetch_or(
+                        static_cast<uint64_t>(task_object::state_f::is_destructed),
+                        std::memory_order_acq_rel
+                    );
+                    if ((prev_ctrl & static_cast<uint64_t>(task_object::state_f::is_destructed)) == 0)
+                        td.vtable->on_destruct(td.user_data());
+                }
+                uint32_t acc_pool_slot = task_object::unassigned_pool_slot;
+                const bool claimed = td.claim_completion_for_end(&acc_pool_slot);
+                if (claimed && acc_pool_slot != task_object::unassigned_pool_slot)
+                    task_mark_completed(td, nullptr, acc_pool_slot, false);
+                td.publish_ended_and_notify(false, true);
+                if (claimed && acc_pool_slot != task_object::unassigned_pool_slot)
+                    task_notify_completed(nullptr, acc_pool_slot);
             }
             unstarted.clear();
             delete handle;

@@ -189,10 +189,10 @@ namespace fast_task {
             if (!loc.owner_pool)
                 return;
             if (loc.counter_slot) {
-                loc.counter_slot->in_run_delta.store(++loc.local_in_run, std::memory_order_relaxed);
+                loc.counter_slot->in_run_delta.store(++loc.local_in_run, std::memory_order_release);
             } else {
                 loc.owner_pool->runtime.external_shards[external_shard_index()]
-                    .in_run_delta.fetch_add(1, std::memory_order_relaxed);
+                    .in_run_delta.fetch_add(1, std::memory_order_acq_rel);
             }
         }
     }

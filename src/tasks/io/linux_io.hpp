@@ -86,8 +86,6 @@ namespace fast_task::io {
     void post_poll_add(io_request* handle, int fd, short events);
     void post_cancel_handle(io_request* cancel_req, io_request* target);
     void post_cancel_handle_no_spawn(io_request* cancel_req, io_request* target);
-    bool await_cancel_fd(int fd);
-    bool await_cancel_fd_all(int fd);
     void cleanup_fd(int fd);
 }
 

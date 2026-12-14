@@ -62,12 +62,19 @@ namespace fast_task::file {
         bool in_flight = false;
         bool destroy_on_complete = false;
 
-        static void iocp_callback([[maybe_unused]] void*, io::io_request* overlapped, unsigned long dwBytesTransferred) {
+        static void iocp_callback([[maybe_unused]] void*, io::io_request* overlapped, unsigned long dwBytesTransferred) noexcept {
             auto file = static_cast<File_*>(overlapped);
-            if (file->overlapped.Internal)
-                file->status_filter((DWORD)file->overlapped.Internal, dwBytesTransferred);
-            else
-                file->operation_fullifed(dwBytesTransferred);
+            try {
+                if (file->overlapped.Internal)
+                    file->status_filter((DWORD)file->overlapped.Internal, dwBytesTransferred);
+                else
+                    file->operation_fullifed(dwBytesTransferred);
+            } catch (...) {
+                try {
+                    file->exception(io_errors::no_enough_memory);
+                } catch (...) {
+                }
+            }
         }
 
         File_(bool buffer_alloc, file_manager* manager, void* handle, char* buffer, uint32_t buffer_size, uint64_t offset)
@@ -162,7 +169,7 @@ namespace fast_task::file {
                     fast_task::unique_lock lock(mut);
                     if (fullifed)
                         return;
-                    if (in_flight && cancel_err == ERROR_NOT_FOUND)
+                    if (in_flight && cancel_err != ERROR_INVALID_HANDLE)
                         return;
                     was_in_flight = in_flight;
                     in_flight = false;
@@ -175,8 +182,11 @@ namespace fast_task::file {
                 }
                 if (should_delete)
                     delete this;
-                if (was_in_flight && mgr)
-                    file_manager_end_op(mgr);
+                if (was_in_flight) {
+                    io::on_win_op_finished();
+                    if (mgr)
+                        file_manager_end_op(mgr);
+                }
                 if (old_awaiter)
                     old_awaiter.end_dummy([](auto) {});
                 old_awaiter = nullptr;
@@ -260,8 +270,14 @@ namespace fast_task::file {
                     uint64_t new_offset = offset + fullifed_bytes;
                     overlapped.Offset = new_offset & 0xFFFFFFFF;
                     overlapped.OffsetHigh = (new_offset >> 32) & 0xFFFFFFFF;
-                    if (!ReadFile(handle, buffer + fullifed_bytes, buffer_size - fullifed_bytes, nullptr, &overlapped))
-                        error_filter(GetLastError(), 0);
+                    io::on_win_op_started();
+                    if (!ReadFile(handle, buffer + fullifed_bytes, buffer_size - fullifed_bytes, nullptr, &overlapped)) {
+                        const DWORD err = GetLastError();
+                        if (err != ERROR_IO_PENDING) {
+                            io::on_win_op_finished();
+                            error_filter(err, 0);
+                        }
+                    }
                 } else
                     now_fullifed();
             }
@@ -274,8 +290,14 @@ namespace fast_task::file {
                     uint64_t new_offset = (offset == static_cast<uint64_t>(-1)) ? static_cast<uint64_t>(-1) : (offset + fullifed_bytes);
                     overlapped.Offset = new_offset & 0xFFFFFFFF;
                     overlapped.OffsetHigh = (new_offset >> 32) & 0xFFFFFFFF;
-                    if (!WriteFile(handle, buffer + fullifed_bytes, buffer_size - fullifed_bytes, nullptr, &overlapped))
-                        error_filter(GetLastError(), 0);
+                    io::on_win_op_started();
+                    if (!WriteFile(handle, buffer + fullifed_bytes, buffer_size - fullifed_bytes, nullptr, &overlapped)) {
+                        const DWORD err = GetLastError();
+                        if (err != ERROR_IO_PENDING) {
+                            io::on_win_op_finished();
+                            error_filter(err, 0);
+                        }
+                    }
                 } else
                     now_fullifed();
             } else
@@ -307,6 +329,7 @@ namespace fast_task::file {
             if (fm)
                 file_manager_begin_op(fm);
             auto abort_in_flight = [&]() {
+                io::on_win_op_finished();
                 {
                     fast_task::lock_guard lock(mut);
                     in_flight = false;
@@ -315,6 +338,7 @@ namespace fast_task::file {
                     file_manager_end_op(fm);
             };
             if (is_read) {
+                io::on_win_op_started();
                 if (!ReadFile(handle, buffer, buffer_size, NULL, &overlapped)) {
                     auto err = GetLastError();
                     switch (err) {
@@ -322,6 +346,7 @@ namespace fast_task::file {
                         return;
                     case ERROR_HANDLE_EOF:
                         if (!required_full) {
+                            io::on_win_op_finished();
                             now_fullifed();
                             return;
                         }
@@ -347,6 +372,7 @@ namespace fast_task::file {
                     }
                 }
             } else {
+                io::on_win_op_started();
                 if (!WriteFile(handle, buffer, buffer_size, NULL, &overlapped)) {
                     auto err = GetLastError();
                     switch (err) {
@@ -596,9 +622,18 @@ namespace fast_task::file {
                 if (pending_ops.load(std::memory_order_acquire) > 0) {
                     CancelIoEx(_handle, nullptr);
                     fast_task::unique_lock lock(pending_mut);
-                    while (pending_ops.load(std::memory_order_acquire) > 0)
-                        pending_cv.wait(lock);
+                    while (pending_ops.load(std::memory_order_acquire) > 0) {
+                        if (io::io_reactor::is_stopped()) {
+                            lock.unlock();
+                            const bool drained = io::io_reactor::wait_for_shutdown_drain();
+                            lock.lock();
+                            if (drained || pending_ops.load(std::memory_order_acquire) == 0)
+                                break;
+                        }
+                        pending_cv.wait_for(lock, std::chrono::milliseconds(10));
+                    }
                 }
+                io::unregister_handle(_handle);
                 CloseHandle(_handle);
                 _handle = nullptr;
             }

@@ -67,7 +67,7 @@ namespace fast_task {
         std::atomic<int64_t> retired_in_run{0};
         std::atomic<uint64_t> retired_completed{0};
         std::atomic<uint64_t> fold_seq{0};
-        fast_task::native::spin_lock counter_fold_lock;
+        mutable fast_task::native::spin_lock counter_fold_lock;
 
         alignas(64) std::array<external_counter_shard, 4> external_shards{};
 

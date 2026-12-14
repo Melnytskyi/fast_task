@@ -9,6 +9,7 @@
 #include <fast_task/task/scheduler.hpp>
 #include <tasks/core/execution/executors_local.hpp>
 #include <tasks/core/execution/task_accounting.hpp>
+#include <tasks/core/notify/pool_wake.hpp>
 #include <tasks/core/pool/pool_table.hpp>
 #include <tasks/core/pool/router.hpp>
 #include <tasks/core/runtime/runtime.hpp>
@@ -421,8 +422,12 @@ namespace fast_task {
                 if (!loc->local_tasks.empty() || pool->global_queue_nonempty.load(std::memory_order_relaxed))
                     enqueue_loc = nullptr;
                 pool->ops.queue.enqueue(*pool, enqueue_loc, task.release());
-                if (!pool->is_global)
-                    pool->ops.post_hook(*pool);
+                if (!pool->is_global) {
+                    if (pool->closing.load(std::memory_order_acquire))
+                        wake_control(*pool);
+                    else
+                        pool->ops.post_hook(*pool);
+                }
                 return;
             }
         }
