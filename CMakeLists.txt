@@ -1,6 +1,7 @@
-cmake_minimum_required(VERSION 3.20..4.3.3)
+cmake_minimum_required(VERSION 3.20)
 
-project(fast_task VERSION 0.1.0 LANGUAGES CXX)
+include(cmake/version.cmake)
+project(fast_task VERSION ${FAST_TASK_VERSION} LANGUAGES CXX)
 
 include(GenerateExportHeader)
 include(FetchContent)
@@ -10,6 +11,46 @@ include(CMakePackageConfigHelpers)
 include(cmake/Options.cmake)
 include(cmake/CompilerOptions.cmake)
 include(cmake/Dependencies.cmake)
+
+set(FT_DEBUG_API_ENABLED ${FAST_TASK_ENABLE_DEBUG_API})
+if(FAST_TASK_INCLUDE_THREAD_INTERRUPT_CODE OR FAST_TASK_ENABLE_PREEMPTIVE_SCHEDULER)
+  set(FT_INCLUDE_THREAD_INTERRUPT_CODE ON)
+else()
+  set(FT_INCLUDE_THREAD_INTERRUPT_CODE OFF)
+endif()
+set(FT_ENABLE_ABORT_IF_ALREADY_STARTED ${FAST_TASK_ENABLE_ABORT_IF_ALREADY_STARTED})
+set(FT_ENABLE_ABORT_IF_NEVER_STARTED ${FAST_TASK_ENABLE_ABORT_IF_NEVER_STARTED})
+set(FT_ENABLE_PREEMPTIVE_SCHEDULER ${FAST_TASK_ENABLE_PREEMPTIVE_SCHEDULER})
+set(FT_EXCEPTION_POLICY_CHECK OFF)
+set(FT_EXCEPTION_POLICY_PRESERVE OFF)
+if(FAST_TASK_EXCEPTION_POLICY STREQUAL "CHECK")
+  set(FT_EXCEPTION_POLICY_CHECK ON)
+elseif(FAST_TASK_EXCEPTION_POLICY STREQUAL "PRESERVE")
+  set(FT_EXCEPTION_POLICY_PRESERVE ON)
+endif()
+set(FT_HAS_HIRES_TIMER OFF)
+if(FAST_TASK_TIMER_PRECISION STREQUAL "1us")
+  set(FT_CFG_TIMER_PRECISION 1)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR WIN32 OR APPLE)
+    set(FT_HAS_HIRES_TIMER ON)
+  endif()
+elseif(FAST_TASK_TIMER_PRECISION STREQUAL "10ms")
+  set(FT_CFG_TIMER_PRECISION 10000)
+else()
+  set(FT_CFG_TIMER_PRECISION 1000)
+endif()
+
+set(FAST_TASK_GENERATED_INCLUDE_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated_include")
+configure_file(
+  "${CMAKE_CURRENT_SOURCE_DIR}/cmake/version.hpp.in"
+  "${FAST_TASK_GENERATED_INCLUDE_DIR}/fast_task/version.hpp"
+  @ONLY
+)
+configure_file(
+  "${CMAKE_CURRENT_SOURCE_DIR}/cmake/config.hpp.in"
+  "${FAST_TASK_GENERATED_INCLUDE_DIR}/fast_task/config.hpp"
+  @ONLY
+)
 
 add_subdirectory(src)
 
@@ -82,7 +123,7 @@ if(FAST_TASK_STATIC)
       if(FAST_TASK_LIBURING_LINK_TYPE STREQUAL "pkg_config")
         target_link_libraries(fast_task PRIVATE $<INSTALL_INTERFACE:PkgConfig::LIBURING>)
       elseif(FAST_TASK_LIBURING_LINK_TYPE STREQUAL "system")
-        target_link_libraries(fast_task PRIVATE $<INSTALL_INTERFACE:${LIBURING_LIBRARY}>)
+        target_link_libraries(fast_task PRIVATE $<INSTALL_INTERFACE:fast_task_liburing>)
       elseif(FAST_TASK_LIBURING_LINK_TYPE STREQUAL "external" AND DEFINED FAST_TASK_LIBURING_ARCHIVE)
         install(FILES "${FAST_TASK_LIBURING_ARCHIVE}" DESTINATION ${CMAKE_INSTALL_LIBDIR} RENAME libfast_task_uring.a)
         target_link_libraries(fast_task PRIVATE $<INSTALL_INTERFACE:$<INSTALL_PREFIX>/${CMAKE_INSTALL_LIBDIR}/libfast_task_uring.a>)
@@ -99,6 +140,7 @@ else()
 endif()
 target_include_directories(fast_task PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<BUILD_INTERFACE:${FAST_TASK_GENERATED_INCLUDE_DIR}>
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 target_include_directories(fast_task PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
@@ -124,6 +166,12 @@ install(FILES
   DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
 )
 
+install(FILES
+  "${FAST_TASK_GENERATED_INCLUDE_DIR}/fast_task/version.hpp"
+  "${FAST_TASK_GENERATED_INCLUDE_DIR}/fast_task/config.hpp"
+  DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/fast_task
+)
+
 install(EXPORT fast_taskTargets
   FILE fast_taskTargets.cmake
   NAMESPACE fast_task::
@@ -136,10 +184,10 @@ configure_package_config_file(
   INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/fast_task
 )
 
-write_basic_package_version_file(
+configure_file(
+  "${CMAKE_CURRENT_SOURCE_DIR}/cmake/fast_taskConfigVersion.cmake.in"
   "${CMAKE_CURRENT_BINARY_DIR}/fast_taskConfigVersion.cmake"
-  VERSION ${PROJECT_VERSION}
-  COMPATIBILITY SameMajorVersion
+  @ONLY
 )
 
 install(FILES

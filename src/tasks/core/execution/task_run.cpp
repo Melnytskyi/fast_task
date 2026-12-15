@@ -12,6 +12,7 @@
 #include <tasks/core/pool/pool.hpp>
 #include <tasks/core/pool/router.hpp>
 #include <tasks/core/runtime/debug_objects.hpp>
+#include <tasks/util/cpu_relax.hpp>
 #include <tasks/util/interrupt.hpp>
 #include <tasks/util/light_stack.hpp>
 
@@ -103,6 +104,8 @@ namespace fast_task {
                     ov->callback(data);
                 else if (data->vtable && data->vtable->on_start)
                     data->vtable->on_start(data->user_data());
+            } else if (auto* ov = data->on_start_override.exchange(nullptr, std::memory_order_acq_rel)) {
+                ov->on_destruct(ov);
             }
             complete_and_account<C>(loc, data, false, false, &run_guard);
         } catch (const task_cancellation& cancel) {
@@ -336,9 +339,11 @@ namespace fast_task {
             {
                 uint64_t cur = data->control.load(std::memory_order_acquire);
                 for (;;) {
-                    if (task_object::extract_status(cur) == task_object::status_e::ended)
+                    const auto st = task_object::extract_status(cur);
+                    if (st == task_object::status_e::ended || st == task_object::status_e::cancelling)
                         goto end_task;
-                    uint64_t next = task_object::with_status(cur, task_object::status_e::running);
+                    uint64_t next = task_object::with_status(cur, task_object::status_e::running) |
+                                    static_cast<uint64_t>(task_object::state_f::has_started);
                     if (mode != task_object::execution_mode::stackless_callback)
                         next &= ~static_cast<uint64_t>(task_object::state_f::resume_requested);
                     if (data->control.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire))
@@ -379,8 +384,10 @@ namespace fast_task {
                     bool re_enqueue = false;
                     uint64_t cur = data->control.load(std::memory_order_acquire);
                     for (;;) {
-                        if (task_object::extract_status(cur) == task_object::status_e::ended) {
-                            mark_completed_and_account<C>(loc, data);
+                        const auto st = task_object::extract_status(cur);
+                        if (st == task_object::status_e::ended || st == task_object::status_e::cancelling) {
+                            if (st == task_object::status_e::ended)
+                                mark_completed_and_account<C>(loc, data);
                             re_enqueue = false;
                             break;
                         }
@@ -429,17 +436,19 @@ namespace fast_task {
         {
             task_object& finished = get_data(loc.curr_task);
             uint64_t cur = finished.control.load(std::memory_order_acquire);
+            unsigned mig_spins = 0;
             for (;;) {
-                if (task_object::extract_status(cur) == task_object::status_e::ended) {
+                const auto st = task_object::extract_status(cur);
+                if (st == task_object::status_e::ended || st == task_object::status_e::cancelling) {
                     end_of_life = true;
                     do_yield_transfer = false;
                     do_invalid_transfer = false;
-                    if ((cur & static_cast<uint64_t>(task_object::state_f::completed)) != 0) {
+                    if (st == task_object::status_e::cancelling || (cur & static_cast<uint64_t>(task_object::state_f::completed)) != 0) {
                         should_decrement = false;
                         break;
                     }
                     if ((cur & task_object::ctrl_pool_migrating_bit) != 0) {
-                        cpu_relax();
+                        spin_backoff(mig_spins);
                         cur = finished.control.load(std::memory_order_acquire);
                         continue;
                     }
@@ -494,6 +503,8 @@ namespace fast_task {
         }
         loc.yield_request = false;
         if (end_of_life) {
+            if (auto* ov = get_data(loc.curr_task).on_start_override.exchange(nullptr, std::memory_order_acq_rel))
+                ov->on_destruct(ov);
             if (should_decrement) {
                 if constexpr (C == counter_mode::enabled) {
                     task_mark_completed(get_data(loc.curr_task), &loc, acc_pool_slot);

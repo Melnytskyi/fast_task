@@ -34,7 +34,7 @@ function(add_ft_test TARGET_NAME SOURCE_FILE)
         set_property(TARGET ${TARGET_NAME} PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELWITHDEBINFO TRUE)
     endif()
     set_target_properties(${TARGET_NAME} PROPERTIES
-        CXX_STANDARD 23
+        CXX_STANDARD 20
         CXX_EXTENSIONS OFF
     )
     if(MSVC)

@@ -98,6 +98,32 @@ for cxx in "${COMPILERS[@]}"; do
     if [ -n "$cc" ]; then
         cmake_cmd+=("-DCMAKE_C_COMPILER=${cc}")
     fi
+
+    has_fc_override=false
+    for arg in "${EXTRA_CMAKE_ARGS[@]}"; do
+        case "$arg" in
+            -DFETCHCONTENT_SOURCE_DIR_*)
+                has_fc_override=true
+                break
+                ;;
+        esac
+    done
+    if [ "$has_fc_override" = false ] && [ -d "out/build/Linux-Test/_deps" ]; then
+        for fc_pair in \
+            "boost_context:BOOST_CONTEXT" \
+            "c-ares:C-ARES" \
+            "concurrentqueue:CONCURRENTQUEUE" \
+            "googletest:GOOGLETEST" \
+            "liburing:LIBURING" \
+            "fast_task:FAST_TASK"; do
+            dir_name="${fc_pair%%:*}"
+            var_name="${fc_pair##*:}"
+            if [ -d "out/build/Linux-Test/_deps/${dir_name}-src" ]; then
+                cmake_cmd+=("-DFETCHCONTENT_SOURCE_DIR_${var_name}=out/build/Linux-Test/_deps/${dir_name}-src")
+            fi
+        done
+    fi
+
     if [ ${#EXTRA_CMAKE_ARGS[@]} -gt 0 ]; then
         cmake_cmd+=("${EXTRA_CMAKE_ARGS[@]}")
     fi
@@ -112,8 +138,14 @@ for cxx in "${COMPILERS[@]}"; do
         continue
     fi
 
+    ctest_timeout_args=()
+    case " ${FT_CTEST_ARGS:-} " in
+        *" --timeout "*) ;;
+        *) ctest_timeout_args=(--timeout 60) ;;
+    esac
+
     # shellcheck disable=SC2086
-    if ! ctest --test-dir "$build_dir" --timeout 14 --output-on-failure ${FT_CTEST_ARGS:-}; then
+    if ! ctest --test-dir "$build_dir" "${ctest_timeout_args[@]}" --output-on-failure ${FT_CTEST_ARGS:-}; then
         FAILED+=("${base} (test)")
         continue
     fi

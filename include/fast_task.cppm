@@ -15,6 +15,11 @@ export module fast_task;
 
 
 export namespace fast_task {
+    using ::fast_task::abi_version;
+    using ::fast_task::log_callback_t;
+    using ::fast_task::log_level;
+    using ::fast_task::reset_log_callback;
+    using ::fast_task::set_log_callback;
     using ::fast_task::clock;
     using ::fast_task::deadline_after;
     using ::fast_task::duration;

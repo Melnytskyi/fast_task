@@ -56,7 +56,7 @@ TEST_F(FutureBasicTest, WaitUntilSuccess) {
 }
 
 TEST_F(FutureBasicTest, HasException) {
-    auto f = fast_task::future<int>::start([] -> int {
+    auto f = fast_task::future<int>::start([]() -> int {
         throw std::runtime_error("boom");
     });
     f->wait_no_except();
@@ -64,7 +64,7 @@ TEST_F(FutureBasicTest, HasException) {
 }
 
 TEST_F(FutureBasicTest, GetRethrowsException) {
-    auto f = fast_task::future<int>::start([] -> int {
+    auto f = fast_task::future<int>::start([]() -> int {
         throw std::runtime_error("future_error");
     });
     EXPECT_THROW(f->get(), std::runtime_error);

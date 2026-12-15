@@ -266,9 +266,10 @@ namespace fast_task {
 
     bool task_object::claim_completion_for_end(uint32_t* out_pool_slot) noexcept {
         uint64_t cur = control.load(std::memory_order_acquire);
+        unsigned mig_spins = 0;
         for (;;) {
             if ((cur & ctrl_pool_migrating_bit) != 0) {
-                cpu_relax();
+                spin_backoff(mig_spins);
                 cur = control.load(std::memory_order_acquire);
                 continue;
             }

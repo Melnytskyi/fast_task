@@ -18,7 +18,7 @@ TEST_F(CancelableFutureTest, StartAndGet) {
 
 TEST_F(CancelableFutureTest, CancelStopsTask) {
     std::atomic<bool> started{false};
-    auto f = fast_task::future<int>::start([&] -> int {
+    auto f = fast_task::future<int>::start([&]() -> int {
         started = true;
         try {
             fast_task::this_task::sleep_for(std::chrono::seconds(5));
@@ -43,7 +43,7 @@ TEST_F(CancelableFutureTest, MakeReady) {
 }
 
 TEST_F(CancelableFutureTest, HasException) {
-    auto f = fast_task::future<int>::start([] -> int {
+    auto f = fast_task::future<int>::start([]() -> int {
         throw std::runtime_error("cfuture_error");
     });
     f->wait_no_except();

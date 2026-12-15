@@ -15,17 +15,7 @@
 
 namespace {
     using namespace std::chrono_literals;
-
-    template <class Pred>
-    bool eventually(Pred&& pred, std::chrono::milliseconds limit = 5000ms) {
-        const auto deadline = fast_task::clock::now() + limit;
-        while (!pred()) {
-            if (fast_task::clock::now() >= deadline)
-                return false;
-            std::this_thread::sleep_for(1ms);
-        }
-        return true;
-    }
+    using fast_task::test_sync::eventually;
 }
 
 TEST(SchedulerEvent, NotifyOneWakesWaiter) {
@@ -235,6 +225,9 @@ TEST(SchedulerEvent, CascadeReleasesSecondSleeper) {
     std::thread a(consumer);
     std::thread b(consumer);
     ASSERT_TRUE(eventually([&] { return ev.line().sleepers() == 2; }));
+    // Give both sleepers a brief window past line 76 (`if (pred() || epoch != token)`)
+    // into `native_futex_wait_until` before arming `units = 2`.
+    std::this_thread::sleep_for(10ms);
 
     units.store(2, std::memory_order_release);
     EXPECT_TRUE(ev.notify_one());

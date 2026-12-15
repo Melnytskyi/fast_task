@@ -174,8 +174,12 @@ namespace fast_task::io {
                 return req->callback;
             }
 
-            static std::atomic<bool>& io_in_flight(io_request* req) noexcept {
-                return req->io_in_flight;
+            static void mark_in_flight(io_request* req) noexcept {
+                req->mark_in_flight();
+            }
+
+            static void clear_in_flight(io_request* req) noexcept {
+                req->mark_completed();
             }
 
             static std::atomic<bool>& cancel_requested(io_request* req) noexcept {
@@ -224,6 +228,7 @@ namespace fast_task::io {
             std::condition_variable cv;
             std::deque<io_request*> queue;
             std::vector<fast_task::native::thread> threads;
+            bool starting = false;
             bool started = false;
             bool stop = false;
 

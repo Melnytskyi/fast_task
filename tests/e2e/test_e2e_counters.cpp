@@ -116,17 +116,17 @@ TEST(E2ECounters, DisabledWaitIdleReturnsFalseWhileBlockedAndTrueAfterUnblock) {
     // In counter-disabled mode, an active executing task keeps burst `busy == 1`
     // so wait_idle() returns false until the burst finishes.
     std::atomic<bool> release{false};
-    std::atomic<bool> started{false};
+    fast_task::manual_reset_event started;
     std::atomic<bool> finished{false};
 
     pool.post(fast_task::task::create([&] {
-        started.store(true, std::memory_order_release);
+        started.set();
         while (!release.load(std::memory_order_acquire))
             std::this_thread::yield();
         finished.store(true, std::memory_order_release);
     }));
 
-    EXPECT_TRUE(eventually([&started] { return started.load(std::memory_order_acquire); }));
+    EXPECT_TRUE(started.wait_for(std::chrono::seconds(5)));
     EXPECT_FALSE(pool.wait_idle(fast_task::deadline_after(std::chrono::milliseconds(30))));
     EXPECT_FALSE(finished.load(std::memory_order_acquire));
 
@@ -276,10 +276,10 @@ TEST(E2ECounters, EnabledTracksExecutingInRunAndCompletedLinearizably) {
     EXPECT_TRUE(wait_workers(pool, 1));
     ASSERT_TRUE(pool.stats().counters_enabled);
 
-    std::atomic<bool> in_body{false};
+    fast_task::manual_reset_event in_body_ev;
     std::atomic<bool> release{false};
     auto gated = fast_task::task::create([&] {
-        in_body.store(true, std::memory_order_release);
+        in_body_ev.set();
         while (!release.load(std::memory_order_acquire))
             std::this_thread::yield();
     });
@@ -290,7 +290,7 @@ TEST(E2ECounters, EnabledTracksExecutingInRunAndCompletedLinearizably) {
     EXPECT_EQ(pool.stats().completed_tasks, 0u);
 
     pool.post(gated);
-    EXPECT_TRUE(eventually([&in_body] { return in_body.load(std::memory_order_acquire); }));
+    EXPECT_TRUE(in_body_ev.wait_for(std::chrono::seconds(5)));
     EXPECT_TRUE(eventually([&pool] {
         const auto st = pool.stats();
         return st.executing_tasks == 1u && st.in_run_tasks == 1u && st.completed_tasks == 0u;
@@ -310,13 +310,13 @@ TEST(E2ECounters, EnabledBlockedTaskKeepsExecutingButReleasesInRun) {
     EXPECT_TRUE(wait_workers(pool, 1));
 
     fast_task::manual_reset_event gate;
-    std::atomic<bool> entered{false};
+    fast_task::manual_reset_event entered;
     pool.post(fast_task::task::create([&] {
-        entered.store(true, std::memory_order_release);
+        entered.set();
         gate.wait();
     }));
 
-    EXPECT_TRUE(eventually([&entered] { return entered.load(std::memory_order_acquire); }));
+    EXPECT_TRUE(entered.wait_for(std::chrono::seconds(5)));
     EXPECT_TRUE(eventually([&pool] {
         const auto st = pool.stats();
         return st.executing_tasks == 1u && st.in_run_tasks == 0u && st.completed_tasks == 0u;
@@ -513,14 +513,14 @@ TEST(E2ECounters, DisabledWaitIdleWithPastDeadlineWhileTaskBlockedReturnsFalse) 
     EXPECT_TRUE(wait_workers(pool, 1));
 
     std::atomic<bool> release{false};
-    std::atomic<bool> started{false};
+    fast_task::manual_reset_event started;
     pool.post(fast_task::task::create([&] {
-        started.store(true, std::memory_order_release);
+        started.set();
         while (!release.load(std::memory_order_acquire))
             std::this_thread::yield();
     }));
 
-    EXPECT_TRUE(eventually([&started] { return started.load(std::memory_order_acquire); }));
+    EXPECT_TRUE(started.wait_for(std::chrono::seconds(5)));
     EXPECT_FALSE(pool.wait_idle(fast_task::clock::now() - std::chrono::milliseconds(10)));
 
     release.store(true, std::memory_order_release);
@@ -865,4 +865,26 @@ TEST(E2ECounters, EnabledConcurrentProducersWithDynamicResizing) {
                st.in_run_tasks == 0u &&
                st.completed_tasks == static_cast<uint64_t>(per_producer * 2);
     }));
+}
+
+TEST(E2ECounters, DisabledQuiescenceDetectsConcurrentPoolTransitions) {
+    auto p1 = worker_pool::create(make_disabled_opts(2, true));
+    auto p2 = worker_pool::create(make_disabled_opts(2, true));
+    EXPECT_TRUE(wait_workers(p1, 2));
+    EXPECT_TRUE(wait_workers(p2, 2));
+
+    std::atomic<int> done{0};
+    constexpr int kPairs = 80;
+    for (int i = 0; i < kPairs; ++i) {
+        p1.post(fast_task::task::create([&p2, &done] {
+            p2.post(fast_task::task::create([&done] {
+                fast_task::this_task::yield();
+                done.fetch_add(1, std::memory_order_relaxed);
+            }));
+        }));
+    }
+
+    EXPECT_TRUE(wait_idle_for(p1));
+    EXPECT_TRUE(wait_idle_for(p2));
+    EXPECT_EQ(done.load(std::memory_order_acquire), kPairs);
 }

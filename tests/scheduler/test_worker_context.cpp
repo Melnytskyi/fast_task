@@ -244,29 +244,16 @@ TEST(WorkerContext, PreventThreadNamingStillRunsTasks) {
     fast_task::scheduler::shut_down();
 }
 
-namespace {
-    template <class Pred>
-    bool eventual(Pred&& pred, std::chrono::milliseconds limit = std::chrono::seconds(5)) {
-        const auto deadline = fast_task::clock::now() + limit;
-        while (!pred()) {
-            if (fast_task::clock::now() >= deadline)
-                return false;
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        return true;
-    }
-}
-
 TEST(WorkerContext, WakeWhileDriverParked) {
     ensure_global_workers(1);
 
     std::this_thread::sleep_for(std::chrono::milliseconds(150));
 
-    std::atomic<bool> ran{false};
+    fast_task::manual_reset_event ran;
     const auto start = fast_task::clock::now();
-    fast_task::task::create([&] { ran.store(true); }).start();
+    fast_task::task::create([&] { ran.set(); }).start();
 
-    const bool executed = eventual([&] { return ran.load(); });
+    const bool executed = ran.wait_for(std::chrono::seconds(5));
     const auto elapsed = fast_task::clock::now() - start;
 
     EXPECT_TRUE(executed) << "parked driver was never woken";
@@ -280,14 +267,14 @@ TEST(WorkerContext, TimerFiresWhileDriverParked) {
 
     std::this_thread::sleep_for(std::chrono::milliseconds(150));
 
-    std::atomic<bool> ran{false};
+    fast_task::manual_reset_event ran;
     const auto start = fast_task::clock::now();
     fast_task::scheduler::schedule(
-        fast_task::task::create([&] { ran.store(true); }),
+        fast_task::task::create([&] { ran.set(); }),
         std::chrono::milliseconds(150)
     );
 
-    const bool executed = eventual([&] { return ran.load(); });
+    const bool executed = ran.wait_for(std::chrono::seconds(5));
     const auto elapsed = fast_task::clock::now() - start;
 
     EXPECT_TRUE(executed) << "timer was armed but nothing drove the wheel";
@@ -298,28 +285,27 @@ TEST(WorkerContext, TimerFiresWhileDriverParked) {
 }
 
 TEST(WorkerContext, ShutDownWakesIdlePollAll) {
-    std::atomic<bool> registered{false};
-    std::atomic<bool> returned{false};
+    fast_task::manual_reset_event registered;
+    fast_task::manual_reset_event returned;
     std::thread worker([&] {
         joined_global context;
-        registered.store(true, std::memory_order_release);
+        registered.set();
         context->poll_all();
-        returned.store(true);
+        returned.set();
     });
 
-    while (!registered.load(std::memory_order_acquire))
-        std::this_thread::yield();
+    ASSERT_TRUE(registered.wait_for(std::chrono::seconds(5)));
     std::this_thread::sleep_for(std::chrono::milliseconds(150));
-    ASSERT_FALSE(returned.load());
+    ASSERT_FALSE(returned.is_set());
 
     const auto start = fast_task::clock::now();
     fast_task::scheduler::shut_down();
 
-    const bool woke = eventual([&] { return returned.load(); });
+    const bool woke = returned.wait_for(std::chrono::seconds(5));
     const auto elapsed = fast_task::clock::now() - start;
 
     EXPECT_TRUE(woke) << "control-plane wake did not reach the parked worker";
     EXPECT_LT(elapsed, std::chrono::seconds(1));
 
-    worker.join();
+    ASSERT_TRUE(fast_task::test_sync::bounded_join(worker, returned, std::chrono::seconds(5), "ShutDownWakesIdlePollAll worker"));
 }

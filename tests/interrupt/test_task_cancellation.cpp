@@ -123,3 +123,66 @@ TEST_F(TaskCancellationTest, AwaitNotifyCancelReturnsWhenCancelled) {
     t.await_task();
     EXPECT_TRUE(passed.load());
 }
+
+TEST_F(TaskCancellationTest, UnstartedScheduledTaskEndsWithoutRunningBody) {
+    fast_task::scheduler::worker_pool_options opts;
+    opts.min_workers = 1;
+    opts.max_workers = 1;
+    opts.initial_workers = 1;
+    opts.fixed_workers = true;
+    fast_task::scheduler::worker_pool pool(opts);
+
+    pool.pause();
+    std::atomic<bool> body_ran{false};
+    auto destroyed = std::make_shared<std::atomic<bool>>(false);
+    struct DestroyProbe {
+        std::shared_ptr<std::atomic<bool>> flag;
+        ~DestroyProbe() {
+            if (flag)
+                flag->store(true, std::memory_order_release);
+        }
+    };
+    auto t = fast_task::task::create([&body_ran, probe = std::make_shared<DestroyProbe>(DestroyProbe{destroyed})]() {
+        (void)probe;
+        body_ran.store(true, std::memory_order_release);
+    });
+    pool.bind(t);
+    fast_task::scheduler::start(t);
+
+    t.notify_cancel();
+    EXPECT_TRUE(t.await_task_until(fast_task::deadline_after(std::chrono::seconds(2))));
+    EXPECT_TRUE(t.is_ended());
+    EXPECT_TRUE(t.is_cancellation_requested());
+    EXPECT_FALSE(body_ran.load(std::memory_order_acquire));
+    EXPECT_TRUE(destroyed->load(std::memory_order_acquire));
+
+    pool.resume();
+    EXPECT_TRUE(pool.wait_idle(fast_task::deadline_after(std::chrono::seconds(5))));
+}
+
+TEST_F(TaskCancellationTest, UnstartedScheduledCoroutineCancelsCleanlyWithoutFrameUaf) {
+    fast_task::scheduler::worker_pool_options opts;
+    opts.min_workers = 1;
+    opts.max_workers = 1;
+    opts.initial_workers = 1;
+    opts.fixed_workers = true;
+    fast_task::scheduler::worker_pool pool(opts);
+
+    pool.pause();
+    std::atomic<bool> body_ran{false};
+    auto coro = [&body_ran]() -> fast_task::task_coro<int> {
+        body_ran.store(true, std::memory_order_release);
+        co_return 7;
+    }();
+    auto t = coro.get_task();
+    pool.bind(t);
+    fast_task::scheduler::start(t);
+
+    t.notify_cancel();
+    EXPECT_TRUE(t.await_task_until(fast_task::deadline_after(std::chrono::seconds(2))));
+    EXPECT_THROW((void)coro.sync_get(), fast_task::no_return_value);
+    EXPECT_FALSE(body_ran.load(std::memory_order_acquire));
+
+    pool.resume();
+    EXPECT_TRUE(pool.wait_idle(fast_task::deadline_after(std::chrono::seconds(5))));
+}

@@ -886,3 +886,47 @@ TEST(TcpShutdownDrainTest, CancelFastConnectLinkedSqeAndShutdownDrain) {
     ft::scheduler::shut_down();
     ft::scheduler::worker_pool::configure_global({});
 }
+
+#if !defined(_WIN32)
+TEST(TcpShutdownDrainTest, ProcessExitRunsIoReactorShutdownDrainWithLiveOps) {
+    ASSERT_EXIT(
+        {
+            ft::scheduler::shut_down();
+            ft::scheduler::worker_pool_options gopts;
+            gopts.start_with_worker_per_core = false;
+            gopts.fixed_workers = true;
+            gopts.min_workers = 1;
+            gopts.max_workers = 1;
+            gopts.initial_workers = 1;
+            gopts.allow_driver_polling = true;
+            ft::scheduler::worker_pool::configure_global(gopts);
+
+            // Keep live accept/connect handles active until std::exit -> ~scheduler_runtime().
+            static auto listener = tcp_listener::bind(address("127.0.0.1", 0));
+            if (!listener.has_value())
+                std::exit(2);
+            const uint16_t port = listener->local_address().port();
+            static std::vector<uint8_t> payload(64, 0x3C);
+            static int32_t sent_len = static_cast<int32_t>(payload.size());
+            static std::optional<tcp_socket> sock_res;
+            static std::optional<tcp_socket> accepted_res;
+            static opaque_network_state accept_state;
+            static opaque_network_state connect_state;
+            static auto accept_task = ft::task::create([] {});
+            static auto connect_task = ft::task::create([] {});
+            (void)listener->enter_accept(accept_task, accept_state, accepted_res);
+            (void)tcp_socket::enter_connect(
+                connect_task,
+                connect_state,
+                sock_res,
+                address("127.0.0.1", port),
+                payload.data(),
+                sent_len
+            );
+            std::exit(0);
+        },
+        ::testing::ExitedWithCode(0),
+        ""
+    );
+}
+#endif

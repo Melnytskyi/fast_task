@@ -106,7 +106,7 @@ TEST_F(FileAsyncTest, FutureAppend) {
 TEST_F(FileAsyncTest, AsyncWriteAndRead) {
     const std::string expected = "io_operation test";
     using namespace fast_task;
-    auto test = [&] -> fast_task::task_coro<std::string> {
+    auto test = [&]() -> fast_task::task_coro<std::string> {
         auto f = ff::file_handle::open(tmp_path, ff::open_mode::read_write, ff::on_open_action::always_new);
 
         co_await f.async_write(reinterpret_cast<const uint8_t*>(expected.data()), static_cast<uint32_t>(expected.size()));
@@ -123,7 +123,7 @@ TEST_F(FileAsyncTest, AsyncWriteAndRead) {
 
 TEST_F(FileAsyncTest, AsyncWriteAt) {
     using namespace fast_task;
-    auto test = [&] -> fast_task::task_coro<std::vector<uint8_t>> {
+    auto test = [&]() -> fast_task::task_coro<std::vector<uint8_t>> {
         auto f = ff::file_handle::open(tmp_path, ff::open_mode::read_write, ff::on_open_action::always_new);
 
         const uint8_t zeros[8]{};

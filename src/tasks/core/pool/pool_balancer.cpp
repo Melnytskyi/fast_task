@@ -107,13 +107,21 @@ namespace fast_task {
         }
 
         const uint64_t completions = pool.ops.counters.completed(pool);
-        if (window.last_ns == 0 || now - window.last_ns > balance_max_window_ns) {
+        if (window.last_ns == 0) {
             restart_window(window, now, completions);
             return;
         }
+        uint64_t elapsed_ns = now - window.last_ns;
+        if (elapsed_ns > balance_max_window_ns) {
+            if (completions == window.last_completions) {
+                restart_window(window, now, completions);
+                return;
+            }
+            elapsed_ns = balance_max_window_ns;
+        }
 
         const worker_limits limits = limits_of(pool);
-        const double seconds = static_cast<double>(now - window.last_ns) / 1e9;
+        const double seconds = static_cast<double>(elapsed_ns) / 1e9;
         const uint32_t completions_delta = static_cast<uint32_t>(completions - window.last_completions);
 
         uint32_t wanted = limits.target;

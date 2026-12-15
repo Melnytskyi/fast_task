@@ -25,6 +25,7 @@
 #include <fast_task/native/thread.hpp>
 #include <tasks/io/io_reactor_ops.hpp>
 #include <tasks/io/win_io.hpp>
+#include <tasks/util/log.hpp>
 
 namespace fast_task::io {
     namespace {
@@ -60,27 +61,32 @@ namespace fast_task::io {
                 auto* overlap = reinterpret_cast<io_request*>(entry.lpOverlapped);
                 if (!overlap)
                     return;
+                detail::completing_request_guard comp_guard(overlap);
                 detail::op_finish_guard finish_guard;
                 if (!overlap->callback)
                     return;
                 try {
-                    detail::completing_request_guard comp_guard(overlap);
                     overlap->callback(
                         reinterpret_cast<void*>(entry.lpCompletionKey),
                         overlap,
                         entry.dwNumberOfBytesTransferred
                     );
                 } catch (...) {
+                    fast_task::detail::log_printf(
+                        fast_task::log_level::error,
+                        "io/iocp",
+                        "unhandled exception in IOCP completion callback"
+                    );
                 }
             }
 
-            bool poll(int timeout_ms) override {
-                if (hCompletionPort == NULL || detail::reactor_context().stopped.load(std::memory_order_acquire))
+            bool poll_impl(int timeout_ms, bool allow_when_stopped) {
+                if (hCompletionPort == NULL || (!allow_when_stopped && detail::reactor_context().stopped.load(std::memory_order_acquire)))
                     return false;
                 bool processed = false;
                 DWORD wait_ms = timeout_ms < 0 ? INFINITE : static_cast<DWORD>(timeout_ms);
                 for (;;) {
-                    if (detail::reactor_context().stopped.load(std::memory_order_acquire))
+                    if (!allow_when_stopped && detail::reactor_context().stopped.load(std::memory_order_acquire))
                         break;
                     uint32_t post_snap = posted_packets.load(std::memory_order_acquire);
                     ULONG entries_count = 0;
@@ -115,6 +121,14 @@ namespace fast_task::io {
                 return processed;
             }
 
+            bool poll(int timeout_ms) override {
+                return poll_impl(timeout_ms, false);
+            }
+
+            bool poll_one_for_cancel() noexcept override {
+                return poll_impl(1, true);
+            }
+
             void wake() noexcept override {
                 if (hCompletionPort != NULL)
                     PostQueuedCompletionStatus(hCompletionPort, 0, WAKEUP_KEY, nullptr);
@@ -138,7 +152,8 @@ namespace fast_task::io {
                         ::CancelIoEx(h, nullptr);
                 }
 
-                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+                auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+                bool retried_cancel = false;
                 for (;;) {
                     const uint64_t remaining = detail::reactor_context().active_ops.load(std::memory_order_acquire);
                     DWORD timeout_ms = (remaining > 0) ? 20 : 0;
@@ -154,14 +169,30 @@ namespace fast_task::io {
                     if (status && entries_count > 0) {
                         for (ULONG i = 0; i < entries_count; ++i)
                             dispatch_entry_noexcept(entries[i]);
+                        deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
                         continue;
                     }
                     if (!status && ::GetLastError() != WAIT_TIMEOUT)
                         break;
-                    if (detail::reactor_context().active_ops.load(std::memory_order_acquire) == 0)
+                    if (detail::reactor_context().active_ops.load(std::memory_order_acquire) == 0 &&
+                        detail::reactor_context().active_callbacks.load(std::memory_order_acquire) == 0)
                         break;
-                    if (std::chrono::steady_clock::now() >= deadline)
+                    if (!retried_cancel) {
+                        retried_cancel = true;
+                        for (HANDLE h : handles) {
+                            if (h != NULL && h != INVALID_HANDLE_VALUE)
+                                ::CancelIoEx(h, nullptr);
+                        }
+                    }
+                    if (std::chrono::steady_clock::now() >= deadline) {
+                        fast_task::detail::log_printf(
+                            fast_task::log_level::warning,
+                            "io/iocp",
+                            "shutdown_drain timed out with %llu active ops remaining",
+                            static_cast<unsigned long long>(detail::reactor_context().active_ops.load(std::memory_order_acquire))
+                        );
                         break;
+                    }
                 }
                 posted_packets.store(0, std::memory_order_release);
                 CloseHandle(hCompletionPort);

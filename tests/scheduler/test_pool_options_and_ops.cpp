@@ -16,16 +16,7 @@
 #include <fast_task/interrupt.hpp>
 
 namespace {
-    template <class Pred>
-    bool eventually(Pred&& pred, std::chrono::milliseconds limit = std::chrono::seconds(5)) {
-        const auto deadline = fast_task::clock::now() + limit;
-        while (fast_task::clock::now() < deadline) {
-            if (pred())
-                return true;
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        return pred();
-    }
+    using fast_task::test_sync::eventually;
 
     fast_task::scheduler::worker_pool_options fixed_options(uint16_t workers) {
         fast_task::scheduler::worker_pool_options opts;
@@ -777,7 +768,7 @@ TEST(PoolOptionsAndOps, DormantBorrowVsHomePostWakeCascade) {
                    lst.borrowed_out == 0 && b1.stats().borrowed_in == 0;
         })) << "lender/borrower did not settle before round=" << round;
 
-        std::atomic<bool> blocker_ready{false};
+        fast_task::manual_reset_event blocker_ready;
         std::atomic<bool> go{false};
         std::atomic<bool> b1_extra{false};
         std::atomic<bool> b1_done{false};
@@ -785,7 +776,7 @@ TEST(PoolOptionsAndOps, DormantBorrowVsHomePostWakeCascade) {
 
         b1.post(fast_task::task::create([&] {
             fast_task::interrupt_unsafe_region no_preempt;
-            blocker_ready.store(true, std::memory_order_release);
+            blocker_ready.set();
             const auto sync_deadline = fast_task::clock::now() + std::chrono::seconds(1);
             while (!go.load(std::memory_order_acquire) && fast_task::clock::now() < sync_deadline)
                 std::this_thread::yield();
@@ -800,9 +791,7 @@ TEST(PoolOptionsAndOps, DormantBorrowVsHomePostWakeCascade) {
             b1_done.store(true, std::memory_order_release);
         }));
 
-        ASSERT_TRUE(eventually([&] {
-            return blocker_ready.load(std::memory_order_acquire);
-        }, std::chrono::seconds(2)));
+        ASSERT_TRUE(blocker_ready.wait_for(std::chrono::seconds(2)));
 
         go.store(true, std::memory_order_release);
         lender.post(fast_task::task::create([&] {

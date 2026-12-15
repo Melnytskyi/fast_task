@@ -11,28 +11,38 @@
 
 #include <fast_task/shared.hpp>
 #include <tasks/core/pool/pool.hpp>
+#include <tasks/core/runtime/wait_word.hpp>
 
 namespace fast_task {
     struct FT_API_LOCAL pool_ref {
         worker_pool_storage* ptr = nullptr;
         std::atomic<uint32_t>* ref_counter = nullptr;
+        wait_word* drain_wait = nullptr;
 
         pool_ref() noexcept = default;
-        explicit pool_ref(worker_pool_storage* p, std::atomic<uint32_t>* rc = nullptr) noexcept
-            : ptr(p), ref_counter(p != nullptr ? rc : nullptr) {}
+        explicit pool_ref(
+            worker_pool_storage* p,
+            std::atomic<uint32_t>* rc = nullptr,
+            wait_word* dw = nullptr
+        ) noexcept
+            : ptr(p), ref_counter(p != nullptr ? rc : nullptr), drain_wait(p != nullptr ? dw : nullptr) {}
         pool_ref(const pool_ref&) = delete;
         pool_ref& operator=(const pool_ref&) = delete;
-        pool_ref(pool_ref&& other) noexcept : ptr(other.ptr), ref_counter(other.ref_counter) {
+        pool_ref(pool_ref&& other) noexcept
+            : ptr(other.ptr), ref_counter(other.ref_counter), drain_wait(other.drain_wait) {
             other.ptr = nullptr;
             other.ref_counter = nullptr;
+            other.drain_wait = nullptr;
         }
         pool_ref& operator=(pool_ref&& other) noexcept {
             if (this != &other) {
                 reset();
                 ptr = other.ptr;
                 ref_counter = other.ref_counter;
+                drain_wait = other.drain_wait;
                 other.ptr = nullptr;
                 other.ref_counter = nullptr;
+                other.drain_wait = nullptr;
             }
             return *this;
         }
@@ -42,10 +52,14 @@ namespace fast_task {
 
         void reset() noexcept {
             if (ptr) {
-                if (ref_counter)
-                    ref_counter->fetch_sub(1, std::memory_order_release);
+                if (ref_counter) {
+                    const uint32_t prev = ref_counter->fetch_sub(1, std::memory_order_acq_rel);
+                    if ((prev & 0x80000000u) != 0 && (prev & 0x7FFFFFFFu) == 1u && drain_wait)
+                        drain_wait->bump();
+                }
                 ptr = nullptr;
                 ref_counter = nullptr;
+                drain_wait = nullptr;
             }
         }
 

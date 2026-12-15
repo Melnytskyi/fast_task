@@ -21,10 +21,12 @@
     #include <filesystem>
 
     #include <fast_task/file.hpp>
+    #include <fast_task/interrupt.hpp>
     #include <fast_task/task.hpp>
     #include <fast_task/task/future.hpp>
     #include <tasks/core/execution/executors_local.hpp>
     #include <tasks/core/execution/task_access.hpp>
+    #include <tasks/core/notify/driver.hpp>
     #include <tasks/core/runtime/runtime.hpp>
     #include <tasks/io/io_reactor.hpp>
     #include <tasks/io/linux_io.hpp>
@@ -35,8 +37,55 @@ namespace fast_task::file {
     class File_;
     class file_manager;
 
-    static void file_manager_begin_op(file_manager* fm) noexcept;
-    static void file_manager_end_op(file_manager* fm) noexcept;
+    struct FT_API_LOCAL file_pending_state {
+        int handle = -1;
+        bool delete_on_close = false;
+        std::filesystem::path delete_path;
+        std::atomic<size_t> pending_ops{0};
+        mutex pending_mut;
+        condition_variable pending_cv;
+        bool close_requested = false;
+
+        void begin_op() noexcept {
+            pending_ops.fetch_add(1, std::memory_order_acq_rel);
+        }
+
+        void close_handle_locked() noexcept {
+            if (handle != -1) {
+                close(handle);
+                handle = -1;
+                if (delete_on_close && !delete_path.empty())
+                    ::unlink(delete_path.c_str());
+            }
+        }
+
+        void end_op() noexcept {
+            fast_task::lock_guard lock(pending_mut);
+            if (pending_ops.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                if (close_requested)
+                    close_handle_locked();
+                pending_cv.notify_all();
+            }
+        }
+
+        void request_close() noexcept {
+            fast_task::lock_guard lock(pending_mut);
+            close_requested = true;
+            if (pending_ops.load(std::memory_order_acquire) == 0)
+                close_handle_locked();
+        }
+
+        ~file_pending_state() noexcept {
+            if (handle != -1) {
+                close(handle);
+                handle = -1;
+                if (delete_on_close && !delete_path.empty())
+                    ::unlink(delete_path.c_str());
+            }
+        }
+    };
+
+    static std::shared_ptr<file_pending_state> file_manager_pending_state(file_manager* fm) noexcept;
 
     struct FT_API_LOCAL completion_struct {
         File_* handle = nullptr;
@@ -66,7 +115,7 @@ namespace fast_task::file {
     class FT_API_LOCAL File_ : public io::io_request {
         condition_variable awaiters;
         mutex mut;
-        file_manager* fm = nullptr;
+        std::shared_ptr<file_pending_state> pending_state;
         int handle;
         char* buffer = nullptr;
         bool fullifed = false;
@@ -90,19 +139,19 @@ namespace fast_task::file {
         }
 
         File_(file_manager* manager, int handle, const char* buffer, uint32_t buffer_size, uint64_t offset)
-            : io::io_request(&iocp_callback), fm(manager), handle(handle), buffer_size(buffer_size), offset(offset), is_read(false), required_full(true), buffer_alloc(true) {
+            : io::io_request(&iocp_callback), pending_state(file_manager_pending_state(manager)), handle(handle), buffer_size(buffer_size), offset(offset), is_read(false), required_full(true), buffer_alloc(true) {
             this->buffer = new char[buffer_size];
             if (buffer_size > 0)
                 memcpy(this->buffer, buffer, buffer_size);
         }
 
         File_(file_manager* manager, int handle, uint32_t buffer_size, uint64_t offset, bool required_full = true)
-            : io::io_request(&iocp_callback), fm(manager), handle(handle), buffer_size(buffer_size), offset(offset), is_read(true), required_full(required_full), buffer_alloc(true) {
+            : io::io_request(&iocp_callback), pending_state(file_manager_pending_state(manager)), handle(handle), buffer_size(buffer_size), offset(offset), is_read(true), required_full(required_full), buffer_alloc(true) {
             this->buffer = new char[buffer_size];
         }
 
         File_(bool buffer_alloc, file_manager* manager, int handle, char* buffer, uint32_t buffer_size, uint64_t offset)
-            : io::io_request(&iocp_callback), fm(manager), handle(handle), buffer_size(buffer_size), offset(offset), is_read(false), required_full(true), buffer_alloc(buffer_alloc) {
+            : io::io_request(&iocp_callback), pending_state(file_manager_pending_state(manager)), handle(handle), buffer_size(buffer_size), offset(offset), is_read(false), required_full(true), buffer_alloc(buffer_alloc) {
             if (buffer_alloc) {
                 this->buffer = new char[buffer_size];
                 if (buffer_size > 0)
@@ -112,7 +161,7 @@ namespace fast_task::file {
         }
 
         File_(file_manager* manager, int handle, char* buffer, uint32_t buffer_size, uint64_t offset, bool required_full)
-            : io::io_request(&iocp_callback), fm(manager), handle(handle), buffer_size(buffer_size), offset(offset), is_read(true), required_full(required_full), buffer_alloc(false) {
+            : io::io_request(&iocp_callback), pending_state(file_manager_pending_state(manager)), handle(handle), buffer_size(buffer_size), offset(offset), is_read(true), required_full(required_full), buffer_alloc(false) {
             this->buffer = buffer;
         }
 
@@ -161,7 +210,6 @@ namespace fast_task::file {
         }
 
         void cancel() {
-            task old_awaiter;
             bool should_cancel = false;
             {
                 fast_task::lock_guard lock(mut);
@@ -181,7 +229,7 @@ namespace fast_task::file {
         void now_fullifed() {
             bool was_in_flight = false;
             bool should_delete = false;
-            file_manager* mgr = fm;
+            auto state = pending_state;
             char* buf_ptr = buffer;
             uint32_t bytes = fullifed_bytes;
             const bool read_op = is_read;
@@ -204,8 +252,8 @@ namespace fast_task::file {
             }
             if (should_delete)
                 delete this;
-            if (was_in_flight && mgr)
-                file_manager_end_op(mgr);
+            if (was_in_flight && state)
+                state->end_op();
             if (old_awaiter)
                 old_awaiter.end_dummy([](auto) {});
             old_awaiter = nullptr;
@@ -214,7 +262,7 @@ namespace fast_task::file {
         void exception(io_errors e) {
             bool was_in_flight = false;
             bool should_delete = false;
-            file_manager* mgr = fm;
+            auto state = pending_state;
             char* buf_ptr = buffer;
             uint32_t bytes = fullifed_bytes;
             task old_awaiter;
@@ -237,8 +285,8 @@ namespace fast_task::file {
             }
             if (should_delete)
                 delete this;
-            if (was_in_flight && mgr)
-                file_manager_end_op(mgr);
+            if (was_in_flight && state)
+                state->end_op();
             if (old_awaiter)
                 old_awaiter.end_dummy([](auto) {});
             old_awaiter = nullptr;
@@ -303,8 +351,9 @@ namespace fast_task::file {
                 fast_task::lock_guard lock(mut);
                 in_flight = true;
             }
-            if (fm)
-                file_manager_begin_op(fm);
+            auto state = pending_state;
+            if (state)
+                state->begin_op();
             try {
                 if (is_read)
                     io::post_read(this, handle, buffer, buffer_size, offset);
@@ -315,8 +364,8 @@ namespace fast_task::file {
                     fast_task::lock_guard lock(mut);
                     in_flight = false;
                 }
-                if (fm)
-                    file_manager_end_op(fm);
+                if (state)
+                    state->end_op();
                 throw;
             }
         }
@@ -394,9 +443,7 @@ namespace fast_task::file {
         uint64_t write_pointer = 0;
         uint64_t read_pointer = 0;
         pointer_mode _pointer_mode;
-        std::atomic<size_t> pending_ops{0};
-        mutex pending_mut;
-        condition_variable pending_cv;
+        std::shared_ptr<file_pending_state> pending_state = std::make_shared<file_pending_state>();
         std::filesystem::path delete_path;
         friend class File_;
 
@@ -414,14 +461,8 @@ namespace fast_task::file {
     public:
         std::optional<mutex> mimic_non_async;
 
-        void begin_op() noexcept {
-            pending_ops.fetch_add(1, std::memory_order_acq_rel);
-        }
-
-        void end_op() noexcept {
-            fast_task::lock_guard lock(pending_mut);
-            if (pending_ops.fetch_sub(1, std::memory_order_acq_rel) == 1)
-                pending_cv.notify_all();
+        const std::shared_ptr<file_pending_state>& get_pending_state() const noexcept {
+            return pending_state;
         }
 
         static std::variant<file_manager*, std::string> open(const std::filesystem::path& path, open_mode open, on_open_action action, [[maybe_unused]] share_mode share, file_flags flags, pointer_mode _pointer_mode) {
@@ -519,50 +560,88 @@ namespace fast_task::file {
             }
             if (flags.at_end)
                 ptr->seek_pos(0, pointer_offset::end);
+            ptr->pending_state->handle = ptr->_handle;
+            ptr->pending_state->delete_on_close = (ptr->uflags & user_flags::FILE_FLAG_DELETE_ON_CLOSE) != 0;
+            ptr->pending_state->delete_path = ptr->delete_path;
             return ptr.release();
         }
 
         ~file_manager() {
             if (_handle != -1) {
-                if (pending_ops.load(std::memory_order_acquire) > 0)
+                if (pending_state->pending_ops.load(std::memory_order_acquire) > 0)
                     io::cleanup_fd(_handle);
                 auto* loc = get_loc();
                 const bool in_stackless_coro = loc && loc->is_task_thread && loc->curr_task &&
                                                get_data(loc->curr_task).get_is_on_scheduler();
-                if (in_stackless_coro) {
-                    while (pending_ops.load(std::memory_order_acquire) > 0) {
-                        if (io::io_reactor::is_stopped()) {
-                            if (io::io_reactor::wait_for_shutdown_drain() || pending_ops.load(std::memory_order_acquire) == 0)
-                                break;
-                        }
-                        if (glob.driver.driver_lock.try_lock()) {
-                            std::unique_lock<fast_task::native::spin_lock> dguard(glob.driver.driver_lock, std::adopt_lock);
-                            if (pending_ops.load(std::memory_order_acquire) > 0)
-                                io::io_reactor::poll_all(1);
-                            dguard.unlock();
-                            if (glob.driver.driver_needed())
-                                glob.driver.wake_existing_driver_no_spawn();
+                auto pump_for_drain = [&]() {
+                    if (io::io_reactor::is_stopped()) {
+                        if (io::io_reactor::wait_for_shutdown_drain() ||
+                            io::io_reactor::is_shutdown_drained())
+                            return true;
+                        if (glob.driver.owns_driver_lock()) {
+                            interrupt_unsafe_region ir;
+                            (void)io::io_reactor::poll_for_cancel();
+                        } else if (glob.driver.try_claim()) {
+                            driver_context::lock_guard dguard(glob.driver, std::adopt_lock);
+                            interrupt_unsafe_region ir;
+                            (void)io::io_reactor::poll_for_cancel();
                         } else {
                             std::this_thread::yield();
                         }
+                        return io::io_reactor::is_shutdown_drained();
+                    }
+                    if (glob.driver.owns_driver_lock()) {
+                        interrupt_unsafe_region ir;
+                        if (pending_state->pending_ops.load(std::memory_order_acquire) > 0)
+                            io::io_reactor::poll_all(1);
+                    } else if (glob.driver.try_claim()) {
+                        {
+                            driver_context::lock_guard dguard(glob.driver, std::adopt_lock);
+                            interrupt_unsafe_region ir;
+                            if (pending_state->pending_ops.load(std::memory_order_acquire) > 0)
+                                io::io_reactor::poll_all(1);
+                        }
+                        if (glob.driver.driver_needed())
+                            glob.driver.wake_existing_driver_no_spawn();
+                    } else {
+                        std::this_thread::yield();
+                    }
+                    return false;
+                };
+                if (in_stackless_coro) {
+                    while (pending_state->pending_ops.load(std::memory_order_acquire) > 0) {
+                        if (pump_for_drain())
+                            break;
                     }
                 } else {
-                    fast_task::unique_lock lock(pending_mut);
-                    while (pending_ops.load(std::memory_order_acquire) > 0) {
+                    fast_task::unique_lock lock(pending_state->pending_mut);
+                    while (pending_state->pending_ops.load(std::memory_order_acquire) > 0) {
                         if (io::io_reactor::is_stopped()) {
                             lock.unlock();
-                            const bool drained = io::io_reactor::wait_for_shutdown_drain();
+                            const bool drained = io::io_reactor::wait_for_shutdown_drain() ||
+                                                 io::io_reactor::is_shutdown_drained();
+                            if (!drained) {
+                                if (glob.driver.owns_driver_lock()) {
+                                    interrupt_unsafe_region ir;
+                                    (void)io::io_reactor::poll_for_cancel();
+                                } else if (glob.driver.try_claim()) {
+                                    driver_context::lock_guard dguard(glob.driver, std::adopt_lock);
+                                    interrupt_unsafe_region ir;
+                                    (void)io::io_reactor::poll_for_cancel();
+                                } else {
+                                    std::this_thread::yield();
+                                }
+                            }
                             lock.lock();
-                            if (drained || pending_ops.load(std::memory_order_acquire) == 0)
+                            if (drained || io::io_reactor::is_shutdown_drained())
                                 break;
+                            continue;
                         }
-                        pending_cv.wait_for(lock, std::chrono::milliseconds(10));
+                        pending_state->pending_cv.wait(lock);
                     }
                 }
-                close(_handle);
+                pending_state->request_close();
                 _handle = -1;
-                if ((uflags & user_flags::FILE_FLAG_DELETE_ON_CLOSE) && !delete_path.empty())
-                    ::unlink(delete_path.c_str());
             }
         }
 
@@ -998,12 +1077,8 @@ namespace fast_task::file {
         }
     };
 
-    static void file_manager_begin_op(file_manager* fm) noexcept {
-        fm->begin_op();
-    }
-
-    static void file_manager_end_op(file_manager* fm) noexcept {
-        fm->end_op();
+    static std::shared_ptr<file_pending_state> file_manager_pending_state(file_manager* fm) noexcept {
+        return fm ? fm->get_pending_state() : nullptr;
     }
 
     int file_handle::internal_get_handle() const noexcept {

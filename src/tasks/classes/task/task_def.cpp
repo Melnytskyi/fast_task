@@ -15,6 +15,7 @@
 #include <tasks/core/pool/router.hpp>
 #include <tasks/core/runtime/runtime.hpp>
 #include <tasks/core/runtime/thread_identity.hpp>
+#include <tasks/util/cpu_relax.hpp>
 
 namespace fast_task {
     namespace {
@@ -256,26 +257,19 @@ namespace fast_task {
         }
 
         bool was_created = false;
-        uint64_t cur_cd = cd.control.load(std::memory_order_acquire);
-        for (;;) {
-            const auto st = task_object::extract_status(cur_cd);
-            if (st == task_object::status_e::running || st == task_object::status_e::ended) {
-                cd.on_start_override.store(nullptr, std::memory_order_release);
-                delete res;
-                throw std::runtime_error("Task is running or completed and cannot be registered");
-            }
-            if (st == task_object::status_e::scheduled) {
-                cd.on_start_override.store(nullptr, std::memory_order_release);
-                delete res;
-                throw std::runtime_error("Task is already in the scheduler queue");
-            }
-            was_created = (st == task_object::status_e::created);
-            const uint64_t next_cd = task_object::with_status(cur_cd, task_object::status_e::scheduled);
-            if (cd.control.compare_exchange_weak(cur_cd, next_cd, std::memory_order_acq_rel, std::memory_order_acquire))
-                break;
+        switch (task_schedule_for_wait(cd, was_created)) {
+        case task_schedule_state::running_or_ended:
+            cd.on_start_override.store(nullptr, std::memory_order_release);
+            delete res;
+            throw std::runtime_error("Task is running or completed and cannot be registered");
+        case task_schedule_state::already_scheduled:
+            cd.on_start_override.store(nullptr, std::memory_order_release);
+            delete res;
+            throw std::runtime_error("Task is already in the scheduler queue");
+        case task_schedule_state::scheduled:
+        case task_schedule_state::cancelled:
+            break;
         }
-        if (was_created)
-            task_mark_created(cd);
 
         bool already_ended = obj->is_ended();
         if (!already_ended) {
@@ -294,7 +288,7 @@ namespace fast_task {
             }
         }
         if (already_ended)
-            route_task(task(cbtask), nullptr, was_created);
+            route_task(task(cbtask), true);
     }
 
     void task::notify_cancel() const {
@@ -304,10 +298,43 @@ namespace fast_task {
             obj->vtable->on_cancel(obj->user_data());
 
         bool should_transfer = false;
+        bool should_end_unstarted = false;
         uint64_t cur = obj->control.load(std::memory_order_acquire);
+        unsigned mig_spins = 0;
         for (;;) {
+            const auto st = task_object::extract_status(cur);
+            if (st == task_object::status_e::ended ||
+                st == task_object::status_e::cancelling ||
+                st == task_object::status_e::released) {
+                if ((cur & static_cast<uint64_t>(task_object::state_f::cancellation_requested)) != 0)
+                    break;
+                const uint64_t next = cur | static_cast<uint64_t>(task_object::state_f::cancellation_requested);
+                if (obj->control.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire))
+                    break;
+                continue;
+            }
+
+            if (st == task_object::status_e::scheduled &&
+                (cur & static_cast<uint64_t>(task_object::state_f::has_started)) == 0 &&
+                obj->vtable && obj->vtable->on_start) {
+                if ((cur & task_object::ctrl_pool_migrating_bit) != 0) {
+                    spin_backoff(mig_spins);
+                    cur = obj->control.load(std::memory_order_acquire);
+                    continue;
+                }
+                uint64_t next = task_object::with_status(cur, task_object::status_e::cancelling) |
+                                static_cast<uint64_t>(task_object::state_f::cancellation_requested);
+                if (obj->get_is_restartable())
+                    next |= static_cast<uint64_t>(task_object::state_f::is_aborted);
+                if (obj->control.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                    should_end_unstarted = true;
+                    break;
+                }
+                continue;
+            }
+
             uint64_t next = cur | static_cast<uint64_t>(task_object::state_f::cancellation_requested);
-            const bool can_wake = (task_object::extract_status(cur) == task_object::status_e::suspended) &&
+            const bool can_wake = (st == task_object::status_e::suspended) &&
                                   ((cur & static_cast<uint64_t>(task_object::state_f::time_end | task_object::state_f::awaked)) == 0);
             if (can_wake)
                 next |= static_cast<uint64_t>(task_object::state_f::time_end | task_object::state_f::awaked);
@@ -319,6 +346,10 @@ namespace fast_task {
                 should_transfer = can_wake;
                 break;
             }
+        }
+        if (should_end_unstarted) {
+            task_finalize_cancelled_unstarted(*obj);
+            return;
         }
         if (should_transfer)
             fast_task::transfer_task(task(*this));

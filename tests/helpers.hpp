@@ -13,6 +13,7 @@
 #include <gtest/gtest.h>
 #include <memory>
 #include <stdexcept>
+#include <sync_helpers.hpp>
 #include <thread>
 
 // ---------------------------------------------------------------------------
@@ -26,8 +27,11 @@ inline void ensure_global_workers(size_t n) {
     const auto st = pool.stats();
     if (st.target_workers < n)
         pool.add_workers(static_cast<uint16_t>(n - st.target_workers));
-    while (pool.stats().active_workers < n)
-        std::this_thread::yield();
+    ASSERT_TRUE(fast_task::test_sync::wait_until_with_diagnostics(
+        [&pool, n] { return pool.stats().active_workers >= n; },
+        std::chrono::seconds(10),
+        "global pool active workers"
+    ));
 }
 
 // ---------------------------------------------------------------------------

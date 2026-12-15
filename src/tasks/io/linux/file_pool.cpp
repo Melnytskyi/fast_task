@@ -85,7 +85,9 @@ namespace fast_task::io::detail {
 
     void file_pool_submit(linux_io_backend& base, file_pool_state& fp, io_request* handle) {
         {
-            std::lock_guard<std::mutex> lk(fp.mtx);
+            std::unique_lock<std::mutex> lk(fp.mtx);
+            while (fp.starting)
+                fp.cv.wait(lk);
             if (fp.stop)
                 throw std::system_error(ECANCELED, std::generic_category(), "file IO pool stopped");
             if (!fp.started) {
@@ -94,7 +96,7 @@ namespace fast_task::io::detail {
                     2u,
                     4u
                 );
-                fp.started = true;
+                fp.starting = true;
                 try {
                     fp.threads.reserve(nthreads);
                     for (unsigned i = 0; i < nthreads; ++i) {
@@ -102,8 +104,23 @@ namespace fast_task::io::detail {
                             file_pool_worker_loop(base, fp);
                         });
                     }
+                    fp.started = true;
+                    fp.starting = false;
+                    fp.cv.notify_all();
                 } catch (...) {
                     fp.stop = true;
+                    std::vector<fast_task::native::thread> started_threads;
+                    started_threads.swap(fp.threads);
+                    fp.started = false;
+                    lk.unlock();
+                    fp.cv.notify_all();
+                    for (auto& t : started_threads) {
+                        if (t.joinable())
+                            t.join();
+                    }
+                    lk.lock();
+                    fp.stop = false;
+                    fp.starting = false;
                     fp.cv.notify_all();
                     throw;
                 }

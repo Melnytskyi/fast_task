@@ -494,3 +494,42 @@ TEST_F(NetAsyncTest, TcpConcurrentRecvAndSendSameSocket) {
         server_sock->close();
     });
 }
+
+TEST_F(NetAsyncTest, EnterResolveCancelStateDoesNotHangOrUaf) {
+    run_task([] {
+        for (int i = 0; i < 4; ++i) {
+            address res;
+            opaque_network_state st;
+            auto waiter_task = ft::task::create([] {});
+            (void)address::enter_resolve(waiter_task, st, res, "example.invalid", "80");
+            // Destroying opaque_network_state cancels any active c-ares poll handles synchronously.
+        }
+    });
+}
+
+TEST_F(NetAsyncTest, CancelledAsyncRecvAndAcceptDrainCleanlyAcrossMultipleIterations) {
+    run_task([&] {
+        auto listener = tcp_listener::bind(address("127.0.0.1", 0));
+        ASSERT_TRUE(listener.has_value());
+        uint16_t port = listener->local_address().port();
+
+        for (int iter = 0; iter < 8; ++iter) {
+            auto c_res = tcp_socket::connect(address("127.0.0.1", port));
+            ASSERT_TRUE(c_res.has_value());
+            auto client = std::move(*c_res);
+            auto s_res = listener->accept();
+            ASSERT_TRUE(s_res.has_value());
+            auto server = std::move(*s_res);
+
+            std::array<uint8_t, 64> buf{};
+            auto recv_coro = [](tcp_socket* s, std::span<uint8_t> b) -> ft::task_coro<int32_t> {
+                co_return co_await s->async_recv(b);
+            }(&client, buf);
+            ft::scheduler::start(recv_coro.get_task());
+            ft::this_task::sleep_for(std::chrono::milliseconds(2));
+            server.close();
+            client.close();
+            recv_coro->await_task();
+        }
+    });
+}

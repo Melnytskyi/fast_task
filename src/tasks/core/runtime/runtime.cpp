@@ -71,7 +71,9 @@ namespace fast_task {
         }
 
         void leave_alloc_release() noexcept {
-            alloc_globals_state.fetch_sub(1, std::memory_order_release);
+            const uint32_t prev = alloc_globals_state.fetch_sub(1, std::memory_order_acq_rel);
+            if ((prev & ALLOC_GLOBALS_DEAD_BIT) != 0 && (prev & ~ALLOC_GLOBALS_DEAD_BIT) == 1u)
+                native_futex_wake(&alloc_globals_state, UINT32_MAX);
         }
     }
 
@@ -106,8 +108,6 @@ namespace fast_task {
     pool_manager::pool_manager() noexcept {
         for (auto& slot : slots)
             slot.store(nullptr, std::memory_order_relaxed);
-        for (auto& d : slot_draining)
-            d.store(false, std::memory_order_relaxed);
     }
 
     scheduler_runtime::scheduler_runtime() {
@@ -127,9 +127,11 @@ namespace fast_task {
             scheduler::shut_down();
         io::io_reactor::shutdown(io);
         allocators_local_t::drain_all();
-        alloc_globals_state.fetch_or(ALLOC_GLOBALS_DEAD_BIT, std::memory_order_acq_rel);
-        while ((alloc_globals_state.load(std::memory_order_acquire) & ~ALLOC_GLOBALS_DEAD_BIT) != 0)
-            cpu_relax();
+        uint32_t alloc_cur = alloc_globals_state.fetch_or(ALLOC_GLOBALS_DEAD_BIT, std::memory_order_acq_rel) | ALLOC_GLOBALS_DEAD_BIT;
+        while ((alloc_cur & ~ALLOC_GLOBALS_DEAD_BIT) != 0) {
+            native_futex_wait(&alloc_globals_state, alloc_cur);
+            alloc_cur = alloc_globals_state.load(std::memory_order_acquire);
+        }
         alloc_globals_alive = false;
 
         driver.unregister_driver_pool(global_pool_index);

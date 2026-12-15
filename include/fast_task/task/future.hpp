@@ -19,64 +19,6 @@
         #include "../coroutine/core.hpp"
     #endif
 namespace fast_task {
-    namespace detail {
-        struct queued_future_sync {
-            fast_task::mutex mtx;
-            fast_task::condition_variable cv;
-            bool done = false;
-
-            void signal() {
-                {
-                    fast_task::lock_guard<fast_task::mutex> lk(mtx);
-                    done = true;
-                }
-                cv.notify_all();
-            }
-
-            void wait() {
-                fast_task::unique_lock<fast_task::mutex> lk(mtx);
-                while (!done)
-                    cv.wait(lk);
-            }
-
-            bool wait_until(fast_task::time_point tp) {
-                fast_task::unique_lock<fast_task::mutex> lk(mtx);
-                while (!done) {
-                    if (!cv.wait_until(lk, tp))
-                        return done;
-                }
-                return true;
-            }
-        };
-
-        struct sync_signal_guard {
-            std::shared_ptr<queued_future_sync> sync;
-            bool armed = true;
-
-            ~sync_signal_guard() {
-                if (armed && sync)
-                    sync->signal();
-            }
-        };
-
-        struct queued_sync_lifetime {
-            std::shared_ptr<queued_future_sync> sync;
-
-            queued_sync_lifetime() = default;
-            explicit queued_sync_lifetime(std::shared_ptr<queued_future_sync> s) noexcept
-                : sync(std::move(s)) {}
-            queued_sync_lifetime(const queued_sync_lifetime&) = default;
-            queued_sync_lifetime(queued_sync_lifetime&&) noexcept = default;
-            queued_sync_lifetime& operator=(const queued_sync_lifetime&) = default;
-            queued_sync_lifetime& operator=(queued_sync_lifetime&&) noexcept = default;
-
-            ~queued_sync_lifetime() {
-                if (sync)
-                    sync->signal();
-            }
-        };
-    }
-
     template <class T>
     class future : public std::enable_shared_from_this<future<T>> {
         template <class U>
@@ -85,25 +27,6 @@ namespace fast_task {
         task task_;
         std::optional<T> result;
         std::exception_ptr ex_ptr;
-        std::shared_ptr<detail::queued_future_sync> queued_sync;
-
-        void wait_impl() {
-            if (task_.is_ended())
-                return;
-            if (queued_sync)
-                queued_sync->wait();
-            task_.await_task();
-        }
-
-        bool wait_until_impl(fast_task::time_point time) {
-            if (task_.is_ended())
-                return true;
-            if (queued_sync) {
-                if (!queued_sync->wait_until(time))
-                    return false;
-            }
-            return task_.await_task_until(time);
-        }
 
     public:
         future() = default;
@@ -143,26 +66,15 @@ namespace fast_task {
             requires std::is_same_v<std::invoke_result_t<FN>, T>
         {
             std::shared_ptr<future> future_ = std::make_shared<future>();
-            auto sync = std::make_shared<detail::queued_future_sync>();
-            future_->queued_sync = sync;
             future_->task_ = task::create(
-                [fn = std::forward<FN>(fn), weak_future = std::weak_ptr<future>(future_), sync, sync_life = detail::queued_sync_lifetime{sync}]() mutable {
-                    detail::sync_signal_guard guard{sync};
-                    try {
-                        auto result = std::make_optional<T>(fn());
-                        if (auto self = weak_future.lock())
-                            self->result.emplace(std::move(*result));
-                    } catch (const task_cancellation&) {
-                        throw;
-                    } catch (...) {
-                        guard.armed = false;
-                        throw;
-                    }
+                [fn = std::forward<FN>(fn), weak_future = std::weak_ptr<future>(future_)]() mutable {
+                    auto result = std::make_optional<T>(fn());
+                    if (auto self = weak_future.lock())
+                        self->result.emplace(std::move(*result));
                 },
-                [weak_future = std::weak_ptr<future>(future_), sync, sync_life = detail::queued_sync_lifetime{sync}](const std::exception_ptr& ex) {
+                [weak_future = std::weak_ptr<future>(future_)](const std::exception_ptr& ex) {
                     if (auto self = weak_future.lock())
                         self->ex_ptr = ex;
-                    sync->signal();
                 }
             );
             if (pool)
@@ -194,7 +106,7 @@ namespace fast_task {
         }
 
         T get() {
-            wait_impl();
+            task_.await_task();
             if (ex_ptr)
                 std::rethrow_exception(ex_ptr);
             if (task_.is_cancellation_requested())
@@ -205,7 +117,7 @@ namespace fast_task {
         }
 
         T take() {
-            wait_impl();
+            task_.await_task();
             if (ex_ptr)
                 std::rethrow_exception(ex_ptr);
             if (task_.is_cancellation_requested())
@@ -248,7 +160,7 @@ namespace fast_task {
         }
 
         void wait() {
-            wait_impl();
+            task_.await_task();
             if (ex_ptr)
                 std::rethrow_exception(ex_ptr);
             if (task_.is_cancellation_requested())
@@ -261,7 +173,7 @@ namespace fast_task {
         }
 
         bool wait_until(fast_task::time_point time) {
-            if (!wait_until_impl(time))
+            if (!task_.await_task_until(time))
                 return false;
             if (ex_ptr)
                 std::rethrow_exception(ex_ptr);
@@ -271,7 +183,7 @@ namespace fast_task {
         }
 
         void wait_no_except() {
-            wait_impl();
+            task_.await_task();
         }
 
         template <class Dur_resolution, class Dur_type>
@@ -280,7 +192,7 @@ namespace fast_task {
         }
 
         bool wait_until_no_except(fast_task::time_point time) {
-            return wait_until_impl(time);
+            return task_.await_task_until(time);
         }
 
         bool has_exception() const {
@@ -293,8 +205,6 @@ namespace fast_task {
 
         void cancel() {
             task_.await_notify_cancel();
-            if (queued_sync)
-                queued_sync->signal();
         }
 
         bool enter_wait(const task& t, enter_state& state) {
@@ -314,25 +224,6 @@ namespace fast_task {
         task task_;
         std::exception_ptr ex_ptr;
         bool has_result = false;
-        std::shared_ptr<detail::queued_future_sync> queued_sync;
-
-        void wait_impl() {
-            if (task_.is_ended())
-                return;
-            if (queued_sync)
-                queued_sync->wait();
-            task_.await_task();
-        }
-
-        bool wait_until_impl(fast_task::time_point time) {
-            if (task_.is_ended())
-                return true;
-            if (queued_sync) {
-                if (!queued_sync->wait_until(time))
-                    return false;
-            }
-            return task_.await_task_until(time);
-        }
 
     public:
         future() = default;
@@ -365,26 +256,15 @@ namespace fast_task {
             requires std::is_same_v<std::invoke_result_t<FN>, void>
         {
             std::shared_ptr<future> future_ = std::make_shared<future>();
-            auto sync = std::make_shared<detail::queued_future_sync>();
-            future_->queued_sync = sync;
             future_->task_ = task::create(
-                [fn = std::forward<FN>(fn), weak_future = std::weak_ptr<future>(future_), sync, sync_life = detail::queued_sync_lifetime{sync}]() mutable {
-                    detail::sync_signal_guard guard{sync};
-                    try {
-                        fn();
-                        if (auto self = weak_future.lock())
-                            self->has_result = true;
-                    } catch (const task_cancellation&) {
-                        throw;
-                    } catch (...) {
-                        guard.armed = false;
-                        throw;
-                    }
+                [fn = std::forward<FN>(fn), weak_future = std::weak_ptr<future>(future_)]() mutable {
+                    fn();
+                    if (auto self = weak_future.lock())
+                        self->has_result = true;
                 },
-                [weak_future = std::weak_ptr<future>(future_), sync, sync_life = detail::queued_sync_lifetime{sync}](const std::exception_ptr& ex) {
+                [weak_future = std::weak_ptr<future>(future_)](const std::exception_ptr& ex) {
                     if (auto self = weak_future.lock())
                         self->ex_ptr = ex;
-                    sync->signal();
                 }
             );
             if (pool)

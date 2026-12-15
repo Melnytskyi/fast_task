@@ -18,17 +18,7 @@
 
 namespace {
     using namespace std::chrono_literals;
-
-    template <class Pred>
-    bool eventually(Pred&& pred, std::chrono::milliseconds limit = 5000ms) {
-        const auto deadline = fast_task::clock::now() + limit;
-        while (fast_task::clock::now() < deadline) {
-            if (pred())
-                return true;
-            std::this_thread::sleep_for(1ms);
-        }
-        return pred();
-    }
+    using fast_task::test_sync::eventually;
 }
 
 TEST(StwSlots, StwSlotLayoutAndAlignment) {

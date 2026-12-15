@@ -1727,3 +1727,78 @@ TEST(IOFallbackT4, Scenario7_MultiPoolAsyncTcpFileIngestionPipelineWithUdpTeleme
     EXPECT_EQ(compute_pool.stats().completed_tasks, 0u);
     EXPECT_EQ(worker_pool::global().stats().active_workers, 0u);
 }
+
+TEST(IOFallbackT3, FileCancelFollowedByCustomPoolDoesNotLeakGlobalDriverWorker) {
+    // Regression test for D-18 / M-17: running file I/O + cancel + timed wait in an isolated pool
+    // and then destroying subsequent custom pools must not leave a stray active worker in global pool.
+    ASSERT_EQ(worker_pool::global().stats().active_workers, 0u);
+    temp_file_guard guard("d18_matrix");
+
+    {
+        auto pool = worker_pool::create(make_io_pool_opts(2, true, false, true));
+        ASSERT_TRUE(wait_workers(pool, 2));
+
+        auto make_coro = [&]() -> fast_task::task_coro<bool> {
+            auto fh = ff::file_handle::open(guard.path, ff::open_mode::read_write, ff::on_open_action::always_new);
+            if (!fh.is_open())
+                co_return false;
+            std::vector<uint8_t> block(4096, 0x3A);
+            auto wop = fh.make_write(block.data(), static_cast<uint32_t>(block.size()));
+            wop.cancel();
+            while (!wop.is_done())
+                co_await fast_task::this_task::async_yield();
+            const std::string msg = "D18_OK";
+            if (!co_await fh.async_write_at_for(0, reinterpret_cast<const uint8_t*>(msg.data()), static_cast<uint32_t>(msg.size()), 500ms))
+                co_return false;
+            auto rd = co_await fh.async_read_at_for(0, static_cast<uint32_t>(msg.size()), 500ms);
+            fh.close();
+            co_return rd.has_value() && std::string(rd->begin(), rd->end()) == msg;
+        };
+        auto coro = make_coro();
+        EXPECT_TRUE(run_coro_on_pool(pool, coro));
+        EXPECT_TRUE(wait_idle_for(pool));
+    }
+    EXPECT_EQ(worker_pool::global().stats().active_workers, 0u);
+
+    {
+        auto pool = worker_pool::create(make_io_pool_opts(2, false, true, true));
+        ASSERT_TRUE(wait_workers(pool, 2));
+        auto listener = fn::tcp_listener::bind(fn::address("127.0.0.1", 0));
+        ASSERT_TRUE(listener.has_value());
+        const uint16_t port = listener->local_address().port();
+
+        auto make_srv = [&]() -> fast_task::task_coro<bool> {
+            auto c = co_await listener->async_accept();
+            if (!c.has_value())
+                co_return false;
+            std::array<uint8_t, 8> buf{};
+            auto n = co_await c->async_recv(std::span<uint8_t>(buf));
+            if (n > 0)
+                (void)co_await c->async_send(std::span<const uint8_t>(buf.data(), static_cast<size_t>(n)));
+            co_await c->async_close();
+            co_return true;
+        };
+        auto make_cli = [&]() -> fast_task::task_coro<bool> {
+            auto c = co_await fn::tcp_socket::async_connect(fn::address("127.0.0.1", port));
+            if (!c.has_value())
+                co_return false;
+            const std::array<uint8_t, 4> ping{'p', 'i', 'n', 'g'};
+            if (co_await c->async_send(std::span<const uint8_t>(ping)) != 4)
+                co_return false;
+            std::array<uint8_t, 4> pong{};
+            if (co_await c->async_recv(std::span<uint8_t>(pong)) != 4)
+                co_return false;
+            co_await c->async_close();
+            co_return ping == pong;
+        };
+        auto srv = make_srv();
+        auto cli = make_cli();
+        pool.post(srv);
+        pool.post(cli);
+        EXPECT_TRUE(cli.sync_get());
+        EXPECT_TRUE(srv.sync_get());
+        listener->close();
+        EXPECT_TRUE(wait_idle_for(pool));
+    }
+    EXPECT_EQ(worker_pool::global().stats().active_workers, 0u);
+}

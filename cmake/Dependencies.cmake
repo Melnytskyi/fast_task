@@ -35,6 +35,7 @@ if(NOT Boost_FOUND)
     FetchContent_Declare(
         Boost
         URL "https://github.com/boostorg/boost/releases/download/boost-1.90.0/boost-1.90.0-cmake.tar.xz"
+        URL_HASH SHA256=aca59f889f0f32028ad88ba6764582b63c916ce5f77b31289ad19421a96c555f
     )
     FetchContent_MakeAvailable(Boost)
     cmake_policy(POP)
@@ -56,9 +57,10 @@ if(NOT concurrentqueue_FOUND)
         add_library(concurrentqueue::concurrentqueue ALIAS concurrentqueue)
     endif()
     file(GLOB _cq_public_headers "${concurrentqueue_SOURCE_DIR}/*.h")
-    file(MAKE_DIRECTORY "${concurrentqueue_SOURCE_DIR}/concurrentqueue/moodycamel")
-    file(COPY ${_cq_public_headers} DESTINATION "${concurrentqueue_SOURCE_DIR}/concurrentqueue/moodycamel")
-    set(CONCURRENTQUEUE_EXTRA_INCLUDE_DIR "${concurrentqueue_SOURCE_DIR}")
+    set(_cq_gen_dir "${CMAKE_CURRENT_BINARY_DIR}/generated_includes")
+    file(MAKE_DIRECTORY "${_cq_gen_dir}/concurrentqueue/moodycamel")
+    file(COPY ${_cq_public_headers} DESTINATION "${_cq_gen_dir}/concurrentqueue/moodycamel")
+    set(CONCURRENTQUEUE_EXTRA_INCLUDE_DIR "${_cq_gen_dir}")
 endif()
 target_link_libraries(fast_task_dependencies INTERFACE concurrentqueue::concurrentqueue)
 target_include_directories(fast_task_dependencies INTERFACE ${concurrentqueue_INCLUDE_DIRS} ${CONCURRENTQUEUE_EXTRA_INCLUDE_DIR})

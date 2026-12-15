@@ -57,6 +57,7 @@ target_link_libraries(fast_task_module
 target_include_directories(fast_task_module
   PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<BUILD_INTERFACE:${FAST_TASK_GENERATED_INCLUDE_DIR}>
     $<INSTALL_INTERFACE:include>
 )
 

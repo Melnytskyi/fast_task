@@ -139,14 +139,24 @@ namespace fast_task {
         size_t popped = 0;
 
         while (popped < count) {
-            uint32_t s = pop_state_.load(std::memory_order_relaxed);
+            uint32_t s = pop_state_.load(std::memory_order_acquire);
             while (true) {
-                if (s & CLEANING_BIT) {
-                    cpu_relax();
-                    s = pop_state_.load(std::memory_order_relaxed);
+                if ((s & CLEANING_BIT) != 0) {
+                    if ((s & WAITER_BIT) == 0) {
+                        if (!pop_state_.compare_exchange_weak(
+                                s,
+                                s | WAITER_BIT,
+                                std::memory_order_acq_rel,
+                                std::memory_order_acquire
+                            ))
+                            continue;
+                        s |= WAITER_BIT;
+                    }
+                    native_futex_wait(&pop_state_, s);
+                    s = pop_state_.load(std::memory_order_acquire);
                     continue;
                 }
-                if (pop_state_.compare_exchange_weak(s, s + 1, std::memory_order_seq_cst, std::memory_order_relaxed))
+                if (pop_state_.compare_exchange_weak(s, s + 1, std::memory_order_seq_cst, std::memory_order_acquire))
                     break;
             }
 
@@ -176,7 +186,9 @@ namespace fast_task {
                 }
             }
 
-            pop_state_.fetch_sub(1, std::memory_order_release);
+            const uint32_t prev_pop = pop_state_.fetch_sub(1, std::memory_order_acq_rel);
+            if ((prev_pop & CLEANING_BIT) != 0 && (prev_pop & ACTIVE_MASK) == 1u)
+                native_futex_wake(&pop_state_, UINT32_MAX);
 
             if (need_expand) {
                 expand();
@@ -315,10 +327,14 @@ namespace fast_task {
                 break;
         }
 
-        pop_state_.fetch_or(CLEANING_BIT, std::memory_order_seq_cst);
-        while ((pop_state_.load(std::memory_order_acquire) & ~CLEANING_BIT) != 0)
-            cpu_relax();
-        pop_state_.fetch_and(~CLEANING_BIT, std::memory_order_release);
+        uint32_t pop_cur = pop_state_.fetch_or(CLEANING_BIT, std::memory_order_seq_cst) | CLEANING_BIT;
+        while ((pop_cur & ACTIVE_MASK) != 0) {
+            native_futex_wait(&pop_state_, pop_cur);
+            pop_cur = pop_state_.load(std::memory_order_acquire);
+        }
+        const uint32_t cleared_state = pop_state_.fetch_and(ACTIVE_MASK, std::memory_order_release);
+        if ((cleared_state & WAITER_BIT) != 0)
+            native_futex_wake(&pop_state_, UINT32_MAX);
 
         if (!old.ptr)
             return;

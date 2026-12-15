@@ -18,20 +18,11 @@ namespace {
         return o;
     }
 
-    template <class Pred>
-    bool eventually(Pred&& pred, std::chrono::milliseconds limit = std::chrono::seconds(5)) {
-        const auto deadline = fast_task::clock::now() + limit;
-        while (fast_task::clock::now() < deadline) {
-            if (pred())
-                return true;
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        return pred();
-    }
+    using fast_task::test_sync::eventually;
 
     void wait_workers(fast_task::scheduler::worker_pool& pool, uint16_t n) {
-        const bool ok = eventually([&pool, n] { return pool.stats().active_workers >= n; });
-        ASSERT_TRUE(ok) << "the pool did not reach " << n << " active workers";
+        ASSERT_TRUE(eventually([&pool, n] { return pool.stats().active_workers >= n; }))
+            << "the pool did not reach " << n << " active workers";
     }
 }
 

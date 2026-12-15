@@ -13,6 +13,7 @@
 #include <system_error>
 #include <unistd.h>
 
+#include <fast_task/internal/futex.hpp>
 #include <tasks/io/linux/linux_state.hpp>
 
 namespace fast_task::io {
@@ -23,6 +24,52 @@ namespace fast_task::io {
 
     bool io_request::is_accept() const noexcept {
         return detail::linux_io_access::data(this).opcode == detail::operations::accept;
+    }
+
+    namespace {
+        void release_flight_waiter_bit(void* addr, size_t, bool has_remaining) noexcept {
+            auto& st = *reinterpret_cast<std::atomic<uint16_t>*>(addr);
+            if (has_remaining)
+                st.fetch_or(2u, std::memory_order_release);
+            else
+                st.fetch_and(static_cast<uint16_t>(~2u), std::memory_order_release);
+        }
+
+        bool check_not_in_flight(void* addr, void*) noexcept {
+            auto& st = *reinterpret_cast<std::atomic<uint16_t>*>(addr);
+            uint16_t cur = st.load(std::memory_order_acquire);
+            for (;;) {
+                if ((cur & 1u) == 0)
+                    return true;
+                if ((cur & 2u) != 0)
+                    return false;
+                if (st.compare_exchange_weak(
+                        cur,
+                        static_cast<uint16_t>(cur | 2u),
+                        std::memory_order_acq_rel,
+                        std::memory_order_acquire
+                    ))
+                    return false;
+            }
+        }
+    }
+
+    void io_request::mark_completed() noexcept {
+        const uint16_t prev = flight_state.fetch_and(static_cast<uint16_t>(~in_flight_bit), std::memory_order_acq_rel);
+        if ((prev & waiter_bit) != 0)
+            fast_task::futex::wake_on_address(&flight_state, &release_flight_waiter_bit, SIZE_MAX);
+    }
+
+    void io_request::wait_completed() noexcept {
+        while (is_in_flight())
+            fast_task::futex::wait_on_address(&flight_state, &check_not_in_flight, nullptr);
+    }
+
+    bool io_request::wait_completed_until(fast_task::time_point deadline) noexcept {
+        if (!is_in_flight())
+            return true;
+        fast_task::futex::wait_on_address_until(&flight_state, &check_not_in_flight, deadline, nullptr);
+        return !is_in_flight();
     }
 
     namespace detail {

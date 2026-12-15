@@ -65,7 +65,7 @@ TEST_F(CoroutineAwaitTest, CoAwaitSharedPtrTask) {
 // ---- task_auto_start_coro: no manual start ----
 
 fast_task::task_auto_start_coro<void> chained_auto(std::atomic<bool>& done) {
-    auto inner = [] -> fast_task::task_auto_start_coro<void> {
+    auto inner = []() -> fast_task::task_auto_start_coro<void> {
         co_return;
     }();
     co_await inner;

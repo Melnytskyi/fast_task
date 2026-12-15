@@ -17,6 +17,10 @@
 #include <tasks/core/runtime/hdi.hpp>
 
 namespace fast_task {
+    void FT_API_LOCAL native_futex_wait(std::atomic_uint32_t* address, uint32_t expected_value);
+    bool FT_API_LOCAL native_futex_wait_until(std::atomic<uint32_t>* address, uint32_t expected_value, fast_task::time_point time_point);
+    void FT_API_LOCAL native_futex_wake(std::atomic_uint32_t* address, uint32_t count);
+
     struct FT_API_LOCAL futex_global_t {
         enum class node_type : uint8_t {
             wait,

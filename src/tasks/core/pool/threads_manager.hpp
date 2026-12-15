@@ -14,6 +14,7 @@
 #include <fast_task/native/spin_lock.hpp>
 #include <fast_task/shared.hpp>
 #include <fast_task/shared/primitives.hpp>
+#include <tasks/core/runtime/wait_word.hpp>
 
 namespace fast_task {
     enum class park_result : uint8_t {
@@ -44,12 +45,13 @@ namespace fast_task {
         std::atomic<uint16_t> pending_spawns{0};
         mutable fast_task::native::spin_lock dormant_lock_{};
 
-        // Cache line 2: mutation-hot
+        // Cache line 2: mutation-hot + lifecycle wait word
         alignas(64) std::atomic<uint16_t> active_workers{0};
         std::atomic<uint16_t> foreign_workers{0};
         std::atomic<uint16_t> borrowed_in_count{0};
         std::atomic<uint16_t> borrowed_out_count{0};
         std::atomic<uint16_t> pending_leases_count{0};
+        wait_word lifecycle_wait;
 
         alignas(64) static std::atomic<size_t> total_active_;
 
@@ -117,6 +119,7 @@ namespace fast_task {
                     foreign_workers.fetch_add(1, std::memory_order_acq_rel);
                 }
                 live_threads.fetch_add(1, std::memory_order_acq_rel);
+                lifecycle_wait.bump();
                 return;
             }
             if (spawned) {
@@ -125,106 +128,139 @@ namespace fast_task {
             } else {
                 foreign_workers.fetch_add(1, std::memory_order_acq_rel);
             }
+            lifecycle_wait.bump();
         }
 
         void attach_spawned() noexcept {
-            fast_task::lock_guard lock(dormant_lock_);
-            active_workers.fetch_add(1, std::memory_order_acq_rel);
-            total_active_.fetch_add(1, std::memory_order_acq_rel);
-            live_threads.fetch_add(1, std::memory_order_acq_rel);
-            const uint16_t pending = pending_spawns.load(std::memory_order_acquire);
-            if (pending != 0)
-                pending_spawns.store(static_cast<uint16_t>(pending - 1), std::memory_order_release);
+            {
+                fast_task::lock_guard lock(dormant_lock_);
+                active_workers.fetch_add(1, std::memory_order_acq_rel);
+                total_active_.fetch_add(1, std::memory_order_acq_rel);
+                live_threads.fetch_add(1, std::memory_order_acq_rel);
+                const uint16_t pending = pending_spawns.load(std::memory_order_acquire);
+                if (pending != 0)
+                    pending_spawns.store(static_cast<uint16_t>(pending - 1), std::memory_order_release);
+            }
+            lifecycle_wait.bump();
         }
 
         void finish_pending_spawn() noexcept {
-            fast_task::lock_guard lock(dormant_lock_);
-            const uint16_t pending = pending_spawns.load(std::memory_order_acquire);
-            if (pending != 0)
-                pending_spawns.store(static_cast<uint16_t>(pending - 1), std::memory_order_release);
+            {
+                fast_task::lock_guard lock(dormant_lock_);
+                const uint16_t pending = pending_spawns.load(std::memory_order_acquire);
+                if (pending != 0)
+                    pending_spawns.store(static_cast<uint16_t>(pending - 1), std::memory_order_release);
+            }
+            lifecycle_wait.bump();
         }
 
         void detach(bool spawned, bool count_live, bool count_active) noexcept {
             if (count_live) {
-                fast_task::lock_guard lock(dormant_lock_);
-                live_threads.fetch_sub(1, std::memory_order_acq_rel);
-                if (spawned) {
-                    if (count_active) {
-                        active_workers.fetch_sub(1, std::memory_order_acq_rel);
-                        total_active_.fetch_sub(1, std::memory_order_acq_rel);
+                {
+                    fast_task::lock_guard lock(dormant_lock_);
+                    live_threads.fetch_sub(1, std::memory_order_acq_rel);
+                    if (spawned) {
+                        if (count_active) {
+                            active_workers.fetch_sub(1, std::memory_order_acq_rel);
+                            if (total_active_.fetch_sub(1, std::memory_order_acq_rel) == 1)
+                                notify_shutdown_lifecycle();
+                        }
+                    } else {
+                        foreign_workers.fetch_sub(1, std::memory_order_acq_rel);
                     }
-                } else {
-                    foreign_workers.fetch_sub(1, std::memory_order_acq_rel);
                 }
+                lifecycle_wait.bump();
                 return;
             }
             if (spawned) {
                 if (count_active) {
                     active_workers.fetch_sub(1, std::memory_order_acq_rel);
-                    total_active_.fetch_sub(1, std::memory_order_acq_rel);
+                    if (total_active_.fetch_sub(1, std::memory_order_acq_rel) == 1)
+                        notify_shutdown_lifecycle();
                 }
             } else {
                 foreign_workers.fetch_sub(1, std::memory_order_acq_rel);
             }
+            lifecycle_wait.bump();
         }
 
         void detach_live() noexcept {
-            fast_task::lock_guard lock(dormant_lock_);
-            live_threads.fetch_sub(1, std::memory_order_acq_rel);
+            {
+                fast_task::lock_guard lock(dormant_lock_);
+                live_threads.fetch_sub(1, std::memory_order_acq_rel);
+            }
+            lifecycle_wait.bump();
         }
 
         park_result park() noexcept {
-            fast_task::lock_guard lock(dormant_lock_);
-            uint16_t active = active_workers.load(std::memory_order_acquire);
-            const uint16_t goal = target_workers.load(std::memory_order_acquire);
-            if (active <= goal)
-                return park_result::no_surplus;
-            if (!active_workers.compare_exchange_weak(active, static_cast<uint16_t>(active - 1), std::memory_order_acq_rel))
-                return park_result::retry;
-            dormant_workers.fetch_add(1, std::memory_order_acq_rel);
-            total_active_.fetch_sub(1, std::memory_order_acq_rel);
+            {
+                fast_task::lock_guard lock(dormant_lock_);
+                uint16_t active = active_workers.load(std::memory_order_acquire);
+                const uint16_t goal = target_workers.load(std::memory_order_acquire);
+                if (active <= goal)
+                    return park_result::no_surplus;
+                if (!active_workers.compare_exchange_weak(active, static_cast<uint16_t>(active - 1), std::memory_order_acq_rel))
+                    return park_result::retry;
+                dormant_workers.fetch_add(1, std::memory_order_acq_rel);
+                if (total_active_.fetch_sub(1, std::memory_order_acq_rel) == 1)
+                    notify_shutdown_lifecycle();
+            }
+            lifecycle_wait.bump();
             return park_result::parked;
         }
 
         void unpark() noexcept {
-            fast_task::lock_guard lock(dormant_lock_);
-            dormant_workers.fetch_sub(1, std::memory_order_acq_rel);
-            const uint16_t claimed = dormant_claimed.load(std::memory_order_relaxed);
-            if (claimed != 0)
-                dormant_claimed.store(static_cast<uint16_t>(claimed - 1), std::memory_order_relaxed);
+            {
+                fast_task::lock_guard lock(dormant_lock_);
+                dormant_workers.fetch_sub(1, std::memory_order_acq_rel);
+                const uint16_t claimed = dormant_claimed.load(std::memory_order_relaxed);
+                if (claimed != 0)
+                    dormant_claimed.store(static_cast<uint16_t>(claimed - 1), std::memory_order_relaxed);
+            }
+            lifecycle_wait.bump();
         }
 
         void unpark_and_detach_live() noexcept {
-            fast_task::lock_guard lock(dormant_lock_);
-            dormant_workers.fetch_sub(1, std::memory_order_acq_rel);
-            const uint16_t claimed = dormant_claimed.load(std::memory_order_relaxed);
-            if (claimed != 0)
-                dormant_claimed.store(static_cast<uint16_t>(claimed - 1), std::memory_order_relaxed);
-            live_threads.fetch_sub(1, std::memory_order_acq_rel);
+            {
+                fast_task::lock_guard lock(dormant_lock_);
+                dormant_workers.fetch_sub(1, std::memory_order_acq_rel);
+                const uint16_t claimed = dormant_claimed.load(std::memory_order_relaxed);
+                if (claimed != 0)
+                    dormant_claimed.store(static_cast<uint16_t>(claimed - 1), std::memory_order_relaxed);
+                live_threads.fetch_sub(1, std::memory_order_acq_rel);
+            }
+            lifecycle_wait.bump();
         }
 
         void lend() noexcept {
             borrowed_out_count.fetch_add(1, std::memory_order_acq_rel);
             pending_leases_count.fetch_add(1, std::memory_order_acq_rel);
+            lifecycle_wait.bump();
         }
 
         void accept_lease() noexcept {
             borrowed_in_count.fetch_add(1, std::memory_order_acq_rel);
+            lifecycle_wait.bump();
         }
 
         void take_pending() noexcept {
             pending_leases_count.fetch_sub(1, std::memory_order_acq_rel);
+            lifecycle_wait.bump();
         }
 
         void return_lease_to(threads_manager& lender) noexcept {
             borrowed_in_count.fetch_sub(1, std::memory_order_acq_rel);
             lender.borrowed_out_count.fetch_sub(1, std::memory_order_acq_rel);
+            lifecycle_wait.bump();
+            lender.lifecycle_wait.bump();
         }
 
         void drop_lease_of(threads_manager& borrower) noexcept {
             pending_leases_count.fetch_sub(1, std::memory_order_acq_rel);
             borrowed_out_count.fetch_sub(1, std::memory_order_acq_rel);
             borrower.borrowed_in_count.fetch_sub(1, std::memory_order_acq_rel);
+            lifecycle_wait.bump();
+            borrower.lifecycle_wait.bump();
         }
 
         uint16_t target() const noexcept {
@@ -376,18 +412,21 @@ namespace fast_task {
         void abort_pending_spawns(uint16_t count) noexcept {
             if (count == 0)
                 return;
-            fast_task::lock_guard lock(dormant_lock_);
-            const uint16_t pending = pending_spawns.load(std::memory_order_acquire);
-            const uint16_t sub_p = count < pending ? count : pending;
-            pending_spawns.store(static_cast<uint16_t>(pending - sub_p), std::memory_order_release);
+            {
+                fast_task::lock_guard lock(dormant_lock_);
+                const uint16_t pending = pending_spawns.load(std::memory_order_acquire);
+                const uint16_t sub_p = count < pending ? count : pending;
+                pending_spawns.store(static_cast<uint16_t>(pending - sub_p), std::memory_order_release);
 
-            const uint16_t goal = target_workers.load(std::memory_order_acquire);
-            const uint16_t min = min_workers.load(std::memory_order_acquire);
-            uint16_t new_goal = (goal > count) ? static_cast<uint16_t>(goal - count) : 0;
-            if (new_goal < min)
-                new_goal = min;
-            target_workers.store(new_goal, std::memory_order_release);
-            clamp_dormant_claimed_locked(new_goal);
+                const uint16_t goal = target_workers.load(std::memory_order_acquire);
+                const uint16_t min = min_workers.load(std::memory_order_acquire);
+                uint16_t new_goal = (goal > count) ? static_cast<uint16_t>(goal - count) : 0;
+                if (new_goal < min)
+                    new_goal = min;
+                target_workers.store(new_goal, std::memory_order_release);
+                clamp_dormant_claimed_locked(new_goal);
+            }
+            lifecycle_wait.bump();
         }
 
         uint16_t release_target_clamped(uint16_t count, uint16_t min) noexcept {
@@ -412,6 +451,7 @@ namespace fast_task {
 
         static void count_thread_launch() noexcept;
         static void count_thread_exit() noexcept;
+        static void notify_shutdown_lifecycle() noexcept;
 
         static size_t thread_count() noexcept {
             return thread_count_.load(std::memory_order_acquire);
@@ -419,6 +459,10 @@ namespace fast_task {
 
         static size_t total_active() noexcept {
             return total_active_.load(std::memory_order_acquire);
+        }
+
+        wait_word& lifecycle_event() noexcept {
+            return lifecycle_wait;
         }
 
         alignas(64) static std::atomic<size_t> thread_count_;

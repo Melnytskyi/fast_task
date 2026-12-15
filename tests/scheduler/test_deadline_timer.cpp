@@ -111,22 +111,19 @@ TEST_F(DeadlineTimerTest, WaitAndCancelNativeAndTask) {
 }
 
 namespace {
-    fast_task::task_coro<fast_task::deadline_timer::status> coro_async_wait_timer(fast_task::deadline_timer& timer, std::atomic<bool>& entered) {
-        entered.store(true, std::memory_order_release);
+    fast_task::task_coro<fast_task::deadline_timer::status> coro_async_wait_timer(fast_task::deadline_timer& timer, fast_task::manual_reset_event& entered) {
+        entered.set();
         co_return co_await timer.async_wait();
     }
 } // namespace
 
 TEST_F(DeadlineTimerTest, DeadlineTimerExpiresAtWakesCoroSleepers) {
     fast_task::deadline_timer timer(std::chrono::seconds(10));
-    std::atomic<bool> entered{false};
+    fast_task::manual_reset_event entered;
     auto coro = coro_async_wait_timer(timer, entered);
     fast_task::scheduler::start(coro.get_task());
 
-    const auto deadline = fast_task::clock::now() + std::chrono::seconds(5);
-    while (!entered.load(std::memory_order_acquire) && fast_task::clock::now() < deadline)
-        std::this_thread::yield();
-    ASSERT_TRUE(entered.load(std::memory_order_acquire));
+    ASSERT_TRUE(entered.wait_for(std::chrono::seconds(5)));
 
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
     const size_t woken = timer.expires_at(fast_task::deadline_after(std::chrono::seconds(10)));
@@ -140,10 +137,10 @@ TEST_F(DeadlineTimerTest, CancelOneWakesExactlyOneWaiter) {
     fast_task::deadline_timer timer(std::chrono::milliseconds(120));
     std::atomic<int> canceled_count{0};
     std::atomic<int> timeout_count{0};
-    std::atomic<int> entered{0};
+    fast_task::latch entered(2);
 
     auto w1 = fast_task::task::run([&] {
-        entered.fetch_add(1, std::memory_order_release);
+        entered.count_down();
         auto st = timer.wait();
         if (st == fast_task::deadline_timer::status::canceled)
             canceled_count.fetch_add(1, std::memory_order_relaxed);
@@ -151,7 +148,7 @@ TEST_F(DeadlineTimerTest, CancelOneWakesExactlyOneWaiter) {
             timeout_count.fetch_add(1, std::memory_order_relaxed);
     });
     auto w2 = fast_task::task::run([&] {
-        entered.fetch_add(1, std::memory_order_release);
+        entered.count_down();
         auto st = timer.wait();
         if (st == fast_task::deadline_timer::status::canceled)
             canceled_count.fetch_add(1, std::memory_order_relaxed);
@@ -159,8 +156,7 @@ TEST_F(DeadlineTimerTest, CancelOneWakesExactlyOneWaiter) {
             timeout_count.fetch_add(1, std::memory_order_relaxed);
     });
 
-    while (entered.load(std::memory_order_acquire) < 2)
-        std::this_thread::yield();
+    ASSERT_TRUE(entered.wait_for(std::chrono::seconds(5)));
     std::this_thread::sleep_for(std::chrono::milliseconds(15));
 
     EXPECT_TRUE(timer.cancel_one());

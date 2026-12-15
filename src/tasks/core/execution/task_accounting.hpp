@@ -111,10 +111,11 @@ namespace fast_task {
 
     inline pool_ref task_account_pool(task_object& t) noexcept {
         uint32_t slot = task_object::unassigned_pool_slot;
+        unsigned mig_spins = 0;
         for (;;) {
             uint64_t cur = t.control.load(std::memory_order_acquire);
             if ((cur & task_object::ctrl_pool_migrating_bit) != 0) {
-                cpu_relax();
+                spin_backoff(mig_spins);
                 continue;
             }
             slot = task_object::extract_pool_slot(cur);
@@ -132,9 +133,10 @@ namespace fast_task {
         if (!pool || (!pool->is_global && pool->closing.load(std::memory_order_acquire))) {
             if (slot != static_cast<uint32_t>(global_pool_index)) {
                 uint64_t cur = t.control.load(std::memory_order_acquire);
+                unsigned mig_spins2 = 0;
                 for (;;) {
                     if ((cur & task_object::ctrl_pool_migrating_bit) != 0) {
-                        cpu_relax();
+                        spin_backoff(mig_spins2);
                         cur = t.control.load(std::memory_order_acquire);
                         continue;
                     }
@@ -157,11 +159,12 @@ namespace fast_task {
         if (!pool_counters_enabled(*pool))
             return;
         uint64_t cur = t.control.load(std::memory_order_acquire);
+        unsigned mig_spins3 = 0;
         for (;;) {
             if ((cur & static_cast<uint64_t>(task_object::state_f::exec_accounted)) != 0)
                 return;
             if ((cur & task_object::ctrl_pool_migrating_bit) != 0) {
-                cpu_relax();
+                spin_backoff(mig_spins3);
                 cur = t.control.load(std::memory_order_acquire);
                 continue;
             }
@@ -291,6 +294,158 @@ namespace fast_task {
             fold_external_exec_delta(*pool, shard);
         if (notify)
             notify_pool_idle_and_no_tasks(*pool);
+    }
+
+    enum class task_schedule_state : uint8_t {
+        scheduled,
+        already_scheduled,
+        running_or_ended,
+        cancelled
+    };
+
+    inline task_schedule_state task_schedule_for_wait(
+        task_object& td,
+        bool& out_was_created,
+        bool abort_on_cancelled = false,
+        bool caller_holds_migrating = false
+    ) noexcept {
+        auto* loc = get_loc();
+        unsigned mig_spins = 0;
+        for (;;) {
+            uint64_t cur = td.control.load(std::memory_order_acquire);
+            const auto st = task_object::extract_status(cur);
+            if (st == task_object::status_e::running ||
+                st == task_object::status_e::ended ||
+                st == task_object::status_e::cancelling)
+                return task_schedule_state::running_or_ended;
+            if (st == task_object::status_e::scheduled)
+                return task_schedule_state::already_scheduled;
+            if (!caller_holds_migrating && (cur & task_object::ctrl_pool_migrating_bit) != 0) {
+                spin_backoff(mig_spins);
+                continue;
+            }
+
+            if (abort_on_cancelled &&
+                (cur & static_cast<uint64_t>(task_object::state_f::cancellation_requested)) != 0) {
+                out_was_created = (st == task_object::status_e::created);
+                uint64_t next = task_object::with_status(cur, task_object::status_e::cancelling);
+                if (td.get_is_restartable())
+                    next |= static_cast<uint64_t>(task_object::state_f::is_aborted);
+                if (td.control.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire))
+                    return task_schedule_state::cancelled;
+                continue;
+            }
+
+            const bool was_created = (st == task_object::status_e::created);
+            const uint32_t old_slot = task_object::extract_pool_slot(cur);
+            uint32_t slot = old_slot;
+            pool_ref old_pool;
+            pool_ref target_pool;
+            if (slot == task_object::unassigned_pool_slot) {
+                slot = (loc && loc->owner_pool) ? loc->owner_pool->slot_token() : static_cast<uint32_t>(global_pool_index);
+                target_pool = (task_object::slot_index(slot) != global_pool_index) ? acquire_pool_ref_slot(slot) : pool_ref{};
+                if (!target_pool || (!target_pool->is_global && target_pool->closing.load(std::memory_order_acquire))) {
+                    slot = static_cast<uint32_t>(global_pool_index);
+                    target_pool = pool_ref(&global_storage(), nullptr);
+                }
+            } else {
+                target_pool = (task_object::slot_index(slot) != global_pool_index)
+                                  ? acquire_pool_ref_slot(slot)
+                                  : pool_ref(&global_storage(), nullptr);
+                if (!target_pool || (!target_pool->is_global && target_pool->closing.load(std::memory_order_acquire))) {
+                    old_pool = std::move(target_pool);
+                    slot = static_cast<uint32_t>(global_pool_index);
+                    target_pool = pool_ref(&global_storage(), nullptr);
+                }
+            }
+
+            const bool was_accounted = (cur & static_cast<uint64_t>(task_object::state_f::exec_accounted)) != 0;
+            const bool migrating_slot = (old_slot != task_object::unassigned_pool_slot) && (slot != old_slot);
+            const bool target_counters = pool_counters_enabled(*target_pool);
+            const bool old_counters = old_pool && pool_counters_enabled(*old_pool);
+            const bool need_counter_work =
+                (migrating_slot && ((was_accounted && old_counters) || target_counters)) ||
+                (!migrating_slot && !was_accounted && target_counters);
+
+            uint64_t next = task_object::with_status(task_object::with_pool_slot(cur, slot), task_object::status_e::scheduled);
+            if (target_counters)
+                next |= static_cast<uint64_t>(task_object::state_f::exec_accounted);
+            else if (migrating_slot)
+                next &= ~static_cast<uint64_t>(task_object::state_f::exec_accounted);
+            if (need_counter_work || caller_holds_migrating)
+                next |= task_object::ctrl_pool_migrating_bit;
+
+            if (td.control.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                if (need_counter_work) {
+                    if (migrating_slot) {
+                        if (was_accounted && old_counters)
+                            counter_add_executing(*old_pool, -1, loc);
+                        if (target_counters)
+                            counter_add_executing(*target_pool, 1, loc);
+                    } else {
+                        counter_add_executing(*target_pool, 1, loc);
+                    }
+                    if (!caller_holds_migrating)
+                        td.control.fetch_and(~task_object::ctrl_pool_migrating_bit, std::memory_order_release);
+                }
+                out_was_created = was_created;
+                return task_schedule_state::scheduled;
+            }
+        }
+    }
+
+    inline void task_finalize_cancelled_unstarted(task_object& td) noexcept {
+        if (auto* ov = td.on_start_override.exchange(nullptr, std::memory_order_acq_rel))
+            ov->on_destruct(ov);
+        if (td.vtable && td.vtable->on_destruct) {
+            const uint64_t prev_ctrl = td.control.fetch_or(
+                static_cast<uint64_t>(task_object::state_f::is_destructed),
+                std::memory_order_acq_rel
+            );
+            if ((prev_ctrl & static_cast<uint64_t>(task_object::state_f::is_destructed)) == 0) {
+                if (!td.get_is_sbo()) {
+                    void* udata = *reinterpret_cast<void**>(td.sbo_buffer);
+                    *reinterpret_cast<void**>(td.sbo_buffer) = nullptr;
+                    if (udata)
+                        td.vtable->on_destruct(udata);
+                } else {
+                    td.vtable->on_destruct(td.user_data());
+                }
+            }
+        }
+        uint32_t acc_pool_slot = task_object::unassigned_pool_slot;
+        const bool claimed = td.claim_completion_for_end(&acc_pool_slot);
+        if (claimed && acc_pool_slot != task_object::unassigned_pool_slot)
+            task_mark_completed(td, nullptr, acc_pool_slot, false);
+        td.publish_ended_and_notify(true, true);
+        if (claimed && acc_pool_slot != task_object::unassigned_pool_slot)
+            task_notify_completed(nullptr, acc_pool_slot);
+    }
+
+    inline bool task_try_end_cancelled_unstarted(task_object& td) noexcept {
+        if (!td.vtable || !td.vtable->on_start)
+            return false;
+        uint64_t cur = td.control.load(std::memory_order_acquire);
+        unsigned mig_spins = 0;
+        for (;;) {
+            const auto st = task_object::extract_status(cur);
+            if (st != task_object::status_e::scheduled ||
+                (cur & static_cast<uint64_t>(task_object::state_f::has_started)) != 0)
+                return false;
+            if ((cur & task_object::ctrl_pool_migrating_bit) != 0) {
+                spin_backoff(mig_spins);
+                cur = td.control.load(std::memory_order_acquire);
+                continue;
+            }
+            uint64_t next = task_object::with_status(cur, task_object::status_e::cancelling) |
+                            static_cast<uint64_t>(task_object::state_f::cancellation_requested);
+            if (td.get_is_restartable())
+                next |= static_cast<uint64_t>(task_object::state_f::is_aborted);
+            if (td.control.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                task_finalize_cancelled_unstarted(td);
+                return true;
+            }
+        }
     }
 }
 

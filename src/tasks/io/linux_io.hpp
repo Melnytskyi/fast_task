@@ -13,6 +13,7 @@
 #include <sys/types.h>
 #include <sys/uio.h>
 
+#include <fast_task/clock.hpp>
 #include <fast_task/shared.hpp>
 
 namespace fast_task::io {
@@ -26,14 +27,18 @@ namespace fast_task::io {
     class FT_API_LOCAL io_request {
         friend struct detail::linux_io_access;
 
+        static constexpr uint16_t in_flight_bit = 1u;
+        static constexpr uint16_t waiter_bit = 2u;
+
         struct payload_storage {
             alignas(void*) alignas(uint64_t) unsigned char bytes[80];
         };
 
         io_callback callback;
         payload_storage payload_{};
-        std::atomic<bool> io_in_flight{false};
+        std::atomic<uint16_t> flight_state{0};
         std::atomic<bool> cancel_requested{false};
+        [[maybe_unused]] uint8_t reserved_pad_{0};
         uint32_t fd_epoch = 0;
 
     public:
@@ -53,14 +58,22 @@ namespace fast_task::io {
         }
 
         bool is_in_flight() const noexcept {
-            return io_in_flight.load(std::memory_order_acquire);
+            return (flight_state.load(std::memory_order_acquire) & in_flight_bit) != 0;
         }
 
         bool is_accept() const noexcept;
 
-        void mark_completed() noexcept {
-            io_in_flight.store(false, std::memory_order_release);
+        void mark_in_flight() noexcept {
+            flight_state.fetch_or(in_flight_bit, std::memory_order_acq_rel);
         }
+
+        void clear_in_flight() noexcept {
+            mark_completed();
+        }
+
+        void mark_completed() noexcept;
+        void wait_completed() noexcept;
+        bool wait_completed_until(fast_task::time_point deadline) noexcept;
     };
 
     static_assert(alignof(io_request) >= 4, "io_request alignment too small for user_data tagging");

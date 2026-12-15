@@ -31,22 +31,12 @@ namespace {
         return o;
     }
 
-    bool wait_workers(fast_task::scheduler::worker_pool& pool, uint16_t n) {
-        const auto deadline = fast_task::clock::now() + std::chrono::seconds(5);
-        while (pool.stats().active_workers < n && fast_task::clock::now() < deadline)
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        return pool.stats().active_workers >= n;
-    }
-
-    template <class Pred>
-    bool eventually(Pred&& pred, std::chrono::milliseconds limit = std::chrono::seconds(5)) {
-        const auto deadline = fast_task::clock::now() + limit;
-        while (fast_task::clock::now() < deadline) {
-            if (pred())
-                return true;
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        return pred();
+    ::testing::AssertionResult wait_workers(fast_task::scheduler::worker_pool& pool, uint16_t n) {
+        return fast_task::test_sync::wait_until_with_diagnostics(
+            [&pool, n] { return pool.stats().active_workers >= n; },
+            std::chrono::seconds(5),
+            "affinity pool active workers"
+        );
     }
 
     struct release_guard {
@@ -54,12 +44,12 @@ namespace {
         ~release_guard() { flag.store(true, std::memory_order_release); }
     };
 
-    fast_task::task observer(std::atomic<int>& started,
+    fast_task::task observer(fast_task::latch& started,
                              std::atomic<bool>& release,
                              std::vector<uint32_t>& mask_out) {
         return fast_task::task::create([&] {
             mask_out = fast_task::native::this_thread::get_affinity();
-            started.fetch_add(1, std::memory_order_acq_rel);
+            started.count_down();
             while (!release.load(std::memory_order_acquire))
                 std::this_thread::yield();
         });
@@ -76,7 +66,7 @@ TEST(PoolAffinity, MaskAppliesToEveryWorker) {
         affinity_options(2, fast_task::scheduler::pool_affinity_mode::mask, mask));
     ASSERT_TRUE(wait_workers(pool, 2));
 
-    std::atomic<int> started{0};
+    fast_task::latch started(2);
     std::atomic<bool> release{false};
     release_guard guard{release};
     std::vector<uint32_t> first;
@@ -85,7 +75,7 @@ TEST(PoolAffinity, MaskAppliesToEveryWorker) {
     pool.post(observer(started, release, first));
     pool.post(observer(started, release, second));
 
-    ASSERT_TRUE(eventually([&started] { return started.load() == 2; }))
+    ASSERT_TRUE(started.wait_for(std::chrono::seconds(5)))
         << "both tasks have to run concurrently to see both workers";
     release.store(true, std::memory_order_release);
 
@@ -106,7 +96,7 @@ TEST(PoolAffinity, RoundRobinPinsOneCpuPerWorker) {
         affinity_options(2, fast_task::scheduler::pool_affinity_mode::round_robin, list));
     ASSERT_TRUE(wait_workers(pool, 2));
 
-    std::atomic<int> started{0};
+    fast_task::latch started(2);
     std::atomic<bool> release{false};
     release_guard guard{release};
     std::vector<uint32_t> first;
@@ -115,7 +105,7 @@ TEST(PoolAffinity, RoundRobinPinsOneCpuPerWorker) {
     pool.post(observer(started, release, first));
     pool.post(observer(started, release, second));
 
-    ASSERT_TRUE(eventually([&started] { return started.load() == 2; }));
+    ASSERT_TRUE(started.wait_for(std::chrono::seconds(5)));
     release.store(true, std::memory_order_release);
 
     ASSERT_TRUE(pool.wait_idle(fast_task::clock::now() + std::chrono::seconds(5)));
@@ -142,13 +132,13 @@ TEST(PoolAffinity, RejectedMaskIsCountedNotFatal) {
         affinity_options(1, fast_task::scheduler::pool_affinity_mode::mask, {1000000u}));
     ASSERT_TRUE(wait_workers(pool, 1));
 
-    std::atomic<int> started{0};
+    fast_task::latch started(1);
     std::atomic<bool> release{false};
     release_guard guard{release};
     std::vector<uint32_t> observed;
     pool.post(observer(started, release, observed));
 
-    ASSERT_TRUE(eventually([&started] { return started.load() == 1; }));
+    ASSERT_TRUE(started.wait_for(std::chrono::seconds(5)));
     release.store(true, std::memory_order_release);
     ASSERT_TRUE(pool.wait_idle(fast_task::clock::now() + std::chrono::seconds(5)));
 
@@ -166,14 +156,14 @@ TEST(PoolAffinity, EmptyListKeepsTheInheritedMask) {
         affinity_options(1, fast_task::scheduler::pool_affinity_mode::mask, {}));
     ASSERT_TRUE(wait_workers(pool, 1));
 
-    std::atomic<int> started{0};
+    fast_task::latch started(1);
     std::atomic<bool> release{false};
     release_guard guard{release};
     std::vector<uint32_t> observed;
     auto t = observer(started, release, observed);
     pool.post(t);
 
-    ASSERT_TRUE(eventually([&started] { return started.load() == 1; }));
+    ASSERT_TRUE(started.wait_for(std::chrono::seconds(5)));
     release.store(true, std::memory_order_release);
 
     ASSERT_TRUE(pool.wait_idle(fast_task::clock::now() + std::chrono::seconds(5)));

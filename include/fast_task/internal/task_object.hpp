@@ -27,6 +27,7 @@ namespace fast_task {
             running,
             suspended,
             ended,
+            cancelling, //internal, cancelling unstarted scheduled task before ending
         };
 
         struct state_f {
@@ -42,6 +43,7 @@ namespace fast_task {
                 cancellation_requested = 0x80,
                 invalid_switch_caught = 0x100,
                 completed = 0x200,
+                has_started = 0x400,
                 resume_requested = 0x800,
                 exec_accounted = 0x1000,
             };

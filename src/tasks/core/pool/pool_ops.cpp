@@ -325,7 +325,8 @@ namespace fast_task {
                 auto& s2 = s2_h.get();
                 unsigned negative_stable_spins = 0;
                 constexpr unsigned max_negative_stable_spins = 64;
-                for (;;) {
+                constexpr unsigned max_retries = 64;
+                for (unsigned retries = 0; retries < max_retries; ++retries) {
                     std::atomic_thread_fence(std::memory_order_seq_cst);
                     sample_exec<StorageT, IsGlobal>(base, s2);
                     if (s1.equals(s2)) {
@@ -347,6 +348,13 @@ namespace fast_task {
                     }
                     s1.copy_from(s2);
                 }
+                {
+                    std::lock_guard<fast_task::native::spin_lock> fold_lk(base.runtime.counter_fold_lock);
+                    sample_exec<StorageT, IsGlobal>(base, s2);
+                    if (s2.sum >= 0)
+                        return static_cast<size_t>(s2.sum);
+                }
+                return (threshold == 0) ? 1 : 0;
             }
         }
 
@@ -449,6 +457,11 @@ namespace fast_task {
         template <class StorageT, bool IsGlobal, counter_mode C>
         bool counter_quiescent_snapshot(const worker_pool_storage& base, uint64_t& token_out) noexcept {
             if constexpr (C == counter_mode::enabled) {
+                if (glob.driver.polling.load(std::memory_order_acquire) ||
+                    !glob.timing.wheel.empty_of_live_timers() ||
+                    io::io_reactor::has_active_or_pending_io() ||
+                    io::io_reactor::has_active_callbacks())
+                    return false;
                 constexpr uint32_t max_slots = counter_max_slots<StorageT, IsGlobal>();
                 snapshot_holder<exec_snapshot<max_slots>> s1_h;
                 snapshot_holder<exec_snapshot<max_slots>> s2_h;
@@ -462,16 +475,30 @@ namespace fast_task {
 
                 unsigned negative_stable_spins = 0;
                 constexpr unsigned max_negative_stable_spins = 64;
+                constexpr unsigned max_retries = 32;
+                unsigned retries = 0;
                 for (;;) {
+                    if (++retries > max_retries)
+                        return false;
                     std::atomic_thread_fence(std::memory_order_seq_cst);
+                    if (glob.driver.polling.load(std::memory_order_acquire) ||
+                        !glob.timing.wheel.empty_of_live_timers() ||
+                        io::io_reactor::has_active_or_pending_io() ||
+                        io::io_reactor::has_active_callbacks())
+                        return false;
                     sample_exec<StorageT, IsGlobal>(base, s2);
                     if (s1.equals(s2)) {
                         if (s2.sum == 0)
                             break;
                         if (s2.sum > 0)
                             return false;
-                        if (++negative_stable_spins >= max_negative_stable_spins)
+                        if (++negative_stable_spins >= max_negative_stable_spins) {
+                            std::lock_guard<fast_task::native::spin_lock> fold_lk(base.runtime.counter_fold_lock);
+                            sample_exec<StorageT, IsGlobal>(base, s2);
+                            if (s2.sum != 0)
+                                return false;
                             break;
+                        }
                         std::this_thread::yield();
                     } else if (s2.sum > 0) {
                         return false;
@@ -534,40 +561,43 @@ namespace fast_task {
                 auto& b2 = b2_h.get();
                 if (glob.driver.polling.load(std::memory_order_acquire) ||
                     !glob.timing.wheel.empty_of_live_timers() ||
-                    io::io_reactor::has_active_or_pending_io())
+                    io::io_reactor::has_active_or_pending_io() ||
+                    io::io_reactor::has_active_callbacks())
                     return false;
                 if (!sample_busy(b1))
                     return false;
                 if (base.ops.queue.pending(base) != 0 || base.ops.executors.any_work(base))
                     return false;
 
-                for (;;) {
+                constexpr unsigned max_retries = 32;
+                for (unsigned retries = 0; retries < max_retries; ++retries) {
                     std::atomic_thread_fence(std::memory_order_seq_cst);
 
                     if (glob.driver.polling.load(std::memory_order_acquire) ||
                         !glob.timing.wheel.empty_of_live_timers() ||
-                        io::io_reactor::has_active_or_pending_io())
+                        io::io_reactor::has_active_or_pending_io() ||
+                        io::io_reactor::has_active_callbacks())
                         return false;
                     if (base.ops.queue.pending(base) != 0 || base.ops.executors.any_work(base))
                         return false;
                     if (!sample_busy(b2))
                         return false;
-                    if (b1.equals(b2))
-                        break;
+                    if (b1.equals(b2)) {
+                        uint64_t h = 0x517cc1b727220a95ULL;
+                        h = mix_token(h, b2.mem_seq);
+                        h = mix_token(h, b2.overflow_busy_packed);
+                        h = mix_token(h, b2.count);
+                        for (uint32_t i = 0; i < b2.count; ++i) {
+                            h = mix_token(h, b2.slot_idx[i]);
+                            h = mix_token(h, b2.slot_busy[i]);
+                        }
+                        token_out = h;
+                        return true;
+                    }
                     b1.copy_from(b2);
                     std::this_thread::yield();
                 }
-
-                uint64_t h = 0x517cc1b727220a95ULL;
-                h = mix_token(h, b2.mem_seq);
-                h = mix_token(h, b2.overflow_busy_packed);
-                h = mix_token(h, b2.count);
-                for (uint32_t i = 0; i < b2.count; ++i) {
-                    h = mix_token(h, b2.slot_idx[i]);
-                    h = mix_token(h, b2.slot_busy[i]);
-                }
-                token_out = h;
-                return true;
+                return false;
             }
         }
 
@@ -594,7 +624,10 @@ namespace fast_task {
 
                 unsigned negative_stable_spins = 0;
                 constexpr unsigned max_negative_stable_spins = 64;
-                for (;;) {
+                constexpr unsigned max_retries = 32;
+                for (unsigned retries = 0; ; ) {
+                    if (++retries > max_retries)
+                        return false;
                     std::atomic_thread_fence(std::memory_order_seq_cst);
                     sample_exec<StorageT, IsGlobal>(base, s2);
                     if (s1.equals(s2)) {
@@ -670,29 +703,30 @@ namespace fast_task {
                 if (base.ops.queue.pending(base) != 0 || base.ops.executors.any_work(base))
                     return false;
 
-                for (;;) {
+                constexpr unsigned max_retries = 32;
+                for (unsigned retries = 0; retries < max_retries; ++retries) {
                     std::atomic_thread_fence(std::memory_order_seq_cst);
 
                     if (base.ops.queue.pending(base) != 0 || base.ops.executors.any_work(base))
                         return false;
                     if (!sample_busy_other(b2))
                         return false;
-                    if (b1.equals(b2))
-                        break;
+                    if (b1.equals(b2)) {
+                        uint64_t h = 0x517cc1b727220a95ULL;
+                        h = mix_token(h, b2.mem_seq);
+                        h = mix_token(h, b2.overflow_busy_packed);
+                        h = mix_token(h, b2.count);
+                        for (uint32_t i = 0; i < b2.count; ++i) {
+                            h = mix_token(h, b2.slot_idx[i]);
+                            h = mix_token(h, b2.slot_busy[i]);
+                        }
+                        token_out = h;
+                        return true;
+                    }
                     b1.copy_from(b2);
                     std::this_thread::yield();
                 }
-
-                uint64_t h = 0x517cc1b727220a95ULL;
-                h = mix_token(h, b2.mem_seq);
-                h = mix_token(h, b2.overflow_busy_packed);
-                h = mix_token(h, b2.count);
-                for (uint32_t i = 0; i < b2.count; ++i) {
-                    h = mix_token(h, b2.slot_idx[i]);
-                    h = mix_token(h, b2.slot_busy[i]);
-                }
-                token_out = h;
-                return true;
+                return false;
             }
         }
 
@@ -750,7 +784,7 @@ namespace fast_task {
         inline void mark_global_queue_nonempty(worker_pool_storage& pool) noexcept {
             std::atomic_thread_fence(std::memory_order_seq_cst);
             if (!pool.global_queue_nonempty.load(std::memory_order_relaxed))
-                pool.global_queue_nonempty.store(true, std::memory_order_relaxed);
+                pool.global_queue_nonempty.store(true, std::memory_order_release);
         }
 
         template <class StorageT, scheduler::idle_policy I, bool IsGlobal, worker_scale S, counter_mode C, driver_mode D>
@@ -1327,6 +1361,13 @@ namespace fast_task {
                 loc->is_busy = true;
             }
 
+            if constexpr (D == driver_mode::enabled) {
+                if (loc->driver_polling_enabled &&
+                    loc->last_driver_poll == fast_task::time_point::min() &&
+                    glob.driver.driver_needed())
+                    loc->last_driver_poll = fast_task::clock::now();
+            }
+
             size_t done = 0;
             while (done < count) {
                 glob.stw.safepoint(loc->stw);
@@ -1350,6 +1391,31 @@ namespace fast_task {
                 loc->self_suspended_no_tasks = false;
                 execute_task<C>();
                 ++done;
+                if constexpr (D == driver_mode::enabled) {
+                    if (loc->driver_polling_enabled) {
+                        ++loc->driver_poll_tasks;
+                        if (!glob.driver.driver_lock.is_locked() && glob.driver.driver_needed()) {
+                            const auto now = fast_task::clock::now();
+                            if (loc->last_driver_poll == fast_task::time_point::min())
+                                loc->last_driver_poll = now;
+                            if (loc->driver_poll_tasks >= 10 ||
+                                (now - loc->last_driver_poll) >= std::chrono::milliseconds(1)) {
+                                loc->driver_poll_tasks = 0;
+                                loc->last_driver_poll = now;
+                                if (glob.driver.try_claim()) {
+                                    {
+                                        driver_context::lock_guard driver_guard(glob.driver, std::adopt_lock);
+                                        glob.driver.poll(loc);
+                                    }
+                                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                                }
+                            }
+                        } else if (loc->driver_poll_tasks >= 10) {
+                            loc->driver_poll_tasks = 0;
+                            loc->last_driver_poll = fast_task::time_point::min();
+                        }
+                    }
+                }
             }
 
             const bool self_suspended = loc->self_suspended_no_tasks;
@@ -1424,20 +1490,29 @@ namespace fast_task {
                     return;
                 }
                 if constexpr (D == driver_mode::enabled) {
+                    if (loc && loc->driver_polling_enabled && !glob.driver.driver_needed() &&
+                        glob.timing.enabled.load(std::memory_order_acquire) &&
+                        !glob.timing.wheel.empty() && glob.driver.try_claim()) {
+                        driver_context::lock_guard driver_guard(glob.driver, std::adopt_lock);
+                        (void)glob.timing.wheel.prune_stale_and_empty();
+                    }
                     if (loc && loc->driver_polling_enabled && glob.driver.driver_needed() && glob.driver.try_claim()) {
-                        std::unique_lock<fast_task::native::spin_lock> driver_guard(glob.driver.driver_lock, std::adopt_lock);
+                        driver_context::lock_guard driver_guard(glob.driver, std::adopt_lock);
                         const uint32_t token = glob.driver.wake_token.load(std::memory_order_seq_cst);
-                        const bool timer_due =
-                            glob.timing.enabled.load(std::memory_order_acquire) &&
-                            glob.timing.wheel.next_deadline() <= fast_task::clock::now();
-                        if (timer_due || io::io_reactor::has_ready_work() || io::io_reactor::has_active_or_pending_io())
+                        const bool timers_enabled = glob.timing.enabled.load(std::memory_order_acquire);
+                        const bool has_wheel_nodes = timers_enabled && !glob.timing.wheel.empty();
+                        const fast_task::time_point next_tp =
+                            has_wheel_nodes ? glob.timing.wheel.next_deadline() : fast_task::time_point::max();
+                        const bool timer_due = has_wheel_nodes && next_tp <= fast_task::clock::now();
+                        const bool only_stale_wheel = has_wheel_nodes && (next_tp == fast_task::time_point::max());
+                        if (timer_due || only_stale_wheel || io::io_reactor::has_ready_work() || io::io_reactor::has_active_or_pending_io())
                             glob.driver.poll(nullptr);
                         if (pool.runtime.paused.load(std::memory_order_acquire) &&
                             !pool.runtime.stop_requested.load(std::memory_order_acquire) &&
                             !glob.shutdown.executors_down.load(std::memory_order_acquire) &&
                             glob.driver.driver_needed()) {
                             guard.release();
-                            glob.driver.park_until(nullptr, fast_task::clock::now() + std::chrono::milliseconds(10), token, 0);
+                            glob.driver.park_until(nullptr, fast_task::time_point::max(), token, 0);
                             driver_guard.unlock();
                             std::atomic_thread_fence(std::memory_order_seq_cst);
                             guard.reacquire();
@@ -1496,9 +1571,27 @@ namespace fast_task {
                 return false;
             if (has_active_driver_worker())
                 return false;
-            if (home.is_global)
+            if (!home.is_global)
                 return true;
-            return !global_can_serve_driver();
+            for (size_t w = 0; w < 4; ++w) {
+                uint64_t word = glob.driver.driver_pools_mask[w].load(std::memory_order_acquire);
+                if (w == 3)
+                    word &= ~(uint64_t(1) << 63);
+                while (word != 0) {
+                    const uint32_t bit = static_cast<uint32_t>(std::countr_zero(word));
+                    word &= (word - 1);
+                    const uint8_t idx = static_cast<uint8_t>(w * 64 + bit);
+                    if (auto p = acquire_pool_ref(idx)) {
+                        if (!p->closing.load(std::memory_order_acquire) &&
+                            !p->runtime.stop_requested.load(std::memory_order_acquire) &&
+                            !p->runtime.paused.load(std::memory_order_acquire) &&
+                            p->config.allow_driver_polling &&
+                            p->threads.dormant() != 0)
+                            return false;
+                    }
+                }
+            }
+            return true;
         }
 
         inline void serve_dormant_lease(scheduler::worker_context_impl& impl, worker_pool_storage& home, worker_pool_storage& borrower) noexcept {
@@ -1619,8 +1712,10 @@ namespace fast_task {
                     (void)spawned;
                 }
 
+                constexpr size_t batch_limit =
+                    (S == worker_scale::dynamic && B != scheduler::worker_balancer::none) ? 256 : SIZE_MAX;
                 bool retire = false;
-                const size_t done = run_batch_for<storage_t, Q, I, IsGlobal, S, C, D>(pool, &loc, SIZE_MAX, &retire);
+                const size_t done = run_batch_for<storage_t, Q, I, IsGlobal, S, C, D>(pool, &loc, batch_limit, &retire);
                 total += done;
                 if (retire) {
                     if constexpr (D == driver_mode::enabled) {
@@ -1641,8 +1736,14 @@ namespace fast_task {
                 }
 
                 if constexpr (D == driver_mode::enabled) {
+                    if (loc.driver_polling_enabled && !glob.driver.driver_needed() &&
+                        glob.timing.enabled.load(std::memory_order_acquire) &&
+                        !glob.timing.wheel.empty() && glob.driver.try_claim()) {
+                        driver_context::lock_guard driver_guard(glob.driver, std::adopt_lock);
+                        (void)glob.timing.wheel.prune_stale_and_empty();
+                    }
                     if (loc.driver_polling_enabled && glob.driver.driver_needed() && glob.driver.try_claim()) {
-                        std::unique_lock<fast_task::native::spin_lock> driver_guard(glob.driver.driver_lock, std::adopt_lock);
+                        driver_context::lock_guard driver_guard(glob.driver, std::adopt_lock);
 
                         const uint32_t token = glob.driver.wake_token.load(std::memory_order_seq_cst);
                         const uint32_t work_epoch = pool.work_event.current_epoch();
@@ -1655,13 +1756,15 @@ namespace fast_task {
                         };
 
                         const bool drain = glob.shutdown.requested.load(std::memory_order_acquire);
-                        const bool timer_due =
-                            drain ||
-                            (glob.timing.enabled.load(std::memory_order_acquire) &&
-                             glob.timing.wheel.next_deadline() <= fast_task::clock::now());
+                        const bool timers_enabled = glob.timing.enabled.load(std::memory_order_acquire);
+                        const bool has_wheel_nodes = timers_enabled && !glob.timing.wheel.empty();
+                        const fast_task::time_point next_tp =
+                            has_wheel_nodes ? glob.timing.wheel.next_deadline() : fast_task::time_point::max();
+                        const bool timer_due = drain || (has_wheel_nodes && next_tp <= fast_task::clock::now());
+                        const bool only_stale_wheel = has_wheel_nodes && (next_tp == fast_task::time_point::max());
 
                         if (has_runnable() || pool.work_event.current_epoch() != work_epoch) {
-                            if (timer_due || io::io_reactor::has_ready_work())
+                            if (timer_due || only_stale_wheel || io::io_reactor::has_ready_work())
                                 glob.driver.poll(&loc);
                             driver_guard.unlock();
                             std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -1670,20 +1773,14 @@ namespace fast_task {
                             continue;
                         }
 
-                        if (timer_due || io::io_reactor::has_ready_work() || io::io_reactor::has_active_or_pending_io())
+                        if (timer_due || only_stale_wheel || io::io_reactor::has_ready_work() || io::io_reactor::has_active_or_pending_io())
                             glob.driver.poll(&loc);
 
-                        if (has_runnable() || pool.work_event.current_epoch() != work_epoch) {
+                        if (has_runnable() || pool.work_event.current_epoch() != work_epoch || !glob.driver.driver_needed()) {
                             driver_guard.unlock();
                             std::atomic_thread_fence(std::memory_order_seq_cst);
                             if (!pool.runtime.paused.load(std::memory_order_acquire) && glob.driver.driver_needed())
                                 glob.driver.handoff();
-                            continue;
-                        }
-
-                        if (drain) {
-                            driver_guard.unlock();
-                            std::atomic_thread_fence(std::memory_order_seq_cst);
                             continue;
                         }
 
@@ -1814,6 +1911,7 @@ namespace fast_task {
         worker_pool_storage* make_pool_storage_at(void* buffer) {
             using storage_t = configured_worker_pool_storage<Q, I, B, IsGlobal, S, C, D>;
             static_assert(sizeof(storage_t) <= worker_pool_storage_size, "worker pool storage exceeds worker_pool_storage_size");
+            static_assert(alignof(storage_t) <= 64, "worker pool storage alignment must not exceed a cache line");
             return ::new (buffer) storage_t();
         }
 
@@ -1894,6 +1992,9 @@ namespace fast_task {
             if (options.idle != scheduler::idle_policy::wait &&
                 options.idle != scheduler::idle_policy::busy_spin)
                 throw std::invalid_argument("worker_pool: unknown idle policy");
+            if (options.affinity.mode != scheduler::pool_affinity_mode::mask &&
+                options.affinity.mode != scheduler::pool_affinity_mode::round_robin)
+                throw std::invalid_argument("worker_pool: unknown affinity mode");
             if (options.affinity.mode == scheduler::pool_affinity_mode::round_robin &&
                 options.affinity.cpus.empty())
                 throw std::invalid_argument("worker_pool: round_robin affinity requires at least one cpu");

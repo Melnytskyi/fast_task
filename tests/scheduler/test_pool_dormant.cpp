@@ -20,16 +20,7 @@ namespace {
         return o;
     }
 
-    template <class Pred>
-    bool eventually(Pred&& pred, std::chrono::milliseconds limit = std::chrono::seconds(5)) {
-        const auto deadline = fast_task::clock::now() + limit;
-        while (fast_task::clock::now() < deadline) {
-            if (pred())
-                return true;
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        return pred();
-    }
+    using fast_task::test_sync::eventually;
 
     bool park_one(fast_task::scheduler::worker_pool& pool) {
         if (pool.stats().target_workers == 0)

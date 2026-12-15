@@ -108,9 +108,12 @@ namespace fast_task {
         bool did_account = false;
 
         uint64_t cur = td.control.load(std::memory_order_acquire);
+        unsigned mig_spins = 0;
         for (;;) {
             const auto st = task_object::extract_status(cur);
-            if (st == task_object::status_e::running || st == task_object::status_e::ended) {
+            if (st == task_object::status_e::running ||
+                st == task_object::status_e::ended ||
+                st == task_object::status_e::cancelling) {
 #ifdef FT_ENABLE_ABORT_IF_ALREADY_STARTED
                 assert(false && "The task is already running or stopped.");
                 std::abort();
@@ -134,7 +137,7 @@ namespace fast_task {
             }
 
             if ((cur & task_object::ctrl_pool_migrating_bit) != 0) {
-                cpu_relax();
+                spin_backoff(mig_spins);
                 cur = td.control.load(std::memory_order_acquire);
                 continue;
             }
@@ -177,7 +180,7 @@ namespace fast_task {
             target_pool->ops.post_hook(*target_pool);
     }
 
-    void route_task(task&& task, enter_state* stat, bool pre_scheduled, bool is_yield) {
+    void route_task(task&& task, bool pre_scheduled, bool is_yield) {
         if (!task) {
             auto& global = global_storage();
             global.ops.queue.enqueue(global, nullptr, task.release());
@@ -185,15 +188,17 @@ namespace fast_task {
         }
 
         task_object& td = get_data(task);
-        (void)stat;
 
         bool created = pre_scheduled;
         if (!pre_scheduled) {
             uint64_t cur = td.control.load(std::memory_order_acquire);
             for (;;) {
                 const auto st = task_object::extract_status(cur);
-                if (st == task_object::status_e::ended)
+                if (st == task_object::status_e::ended || st == task_object::status_e::cancelling) {
+                    if (auto* ov = td.on_start_override.exchange(nullptr, std::memory_order_acq_rel))
+                        ov->on_destruct(ov);
                     return;
+                }
                 if (st == task_object::status_e::running) {
                     const uint64_t next = cur | static_cast<uint64_t>(task_object::state_f::resume_requested);
                     if (next == cur || td.control.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire))
@@ -223,15 +228,20 @@ namespace fast_task {
             ((cur_ctrl & static_cast<uint64_t>(task_object::state_f::exec_accounted)) == 0 && pool_counters_enabled(*pool));
 
         if (need_resolve_or_account) {
+            unsigned mig_spins = 0;
             for (;;) {
                 uint64_t cur = raw_task->control.load(std::memory_order_acquire);
+                const auto st = task_object::extract_status(cur);
                 if ((cur & static_cast<uint64_t>(task_object::state_f::completed)) != 0 ||
-                    task_object::extract_status(cur) == task_object::status_e::ended) {
-                    pool = pool_ref(&global_storage(), nullptr);
-                    break;
+                    st == task_object::status_e::ended ||
+                    st == task_object::status_e::cancelling) {
+                    if (auto* ov = raw_task->on_start_override.exchange(nullptr, std::memory_order_acq_rel))
+                        ov->on_destruct(ov);
+                    task::adopt(raw_task);
+                    return;
                 }
                 if ((cur & task_object::ctrl_pool_migrating_bit) != 0) {
-                    cpu_relax();
+                    spin_backoff(mig_spins);
                     continue;
                 }
                 const uint32_t cur_slot = task_object::extract_pool_slot(cur);
@@ -300,12 +310,11 @@ namespace fast_task {
             pool->ops.post_hook(*pool);
     }
 
-    void route_to_pool(worker_pool_storage& pool, task&& task, enter_state* stat, bool is_yield) {
+    void route_to_pool(worker_pool_storage& pool, task&& task, bool is_yield) {
         if (!task)
             return;
 
         auto& td = get_data(task);
-        (void)stat;
         auto* loc = get_loc();
         worker_pool_storage* target = &pool;
         bool was_created = false;
@@ -315,7 +324,9 @@ namespace fast_task {
         uint64_t cur = td.control.load(std::memory_order_acquire);
         for (;;) {
             const auto st = task_object::extract_status(cur);
-            if (st == task_object::status_e::running || st == task_object::status_e::ended) {
+            if (st == task_object::status_e::running ||
+                st == task_object::status_e::ended ||
+                st == task_object::status_e::cancelling) {
 #ifdef FT_ENABLE_ABORT_IF_ALREADY_STARTED
                 assert(false && "The task is already running or stopped.");
                 std::abort();
@@ -334,8 +345,12 @@ namespace fast_task {
 
             if (st == task_object::status_e::created) {
                 if ((cur & task_object::ctrl_pool_migrating_bit) != 0) {
-                    cpu_relax();
-                    cur = td.control.load(std::memory_order_acquire);
+                    unsigned mig_spins = 0;
+                    do {
+                        spin_backoff(mig_spins);
+                        cur = td.control.load(std::memory_order_acquire);
+                    } while ((cur & task_object::ctrl_pool_migrating_bit) != 0 &&
+                             task_object::extract_status(cur) == task_object::status_e::created);
                     continue;
                 }
                 const bool want_acc = ((cur & static_cast<uint64_t>(task_object::state_f::exec_accounted)) == 0) &&
@@ -357,12 +372,13 @@ namespace fast_task {
             // st == suspended
             retarget_task(td, *target, loc);
             cur = td.control.load(std::memory_order_acquire);
+            unsigned mig_spins2 = 0;
             for (;;) {
                 const auto st2 = task_object::extract_status(cur);
                 if (st2 != task_object::status_e::suspended)
                     break;
                 if ((cur & task_object::ctrl_pool_migrating_bit) != 0) {
-                    cpu_relax();
+                    spin_backoff(mig_spins2);
                     cur = td.control.load(std::memory_order_acquire);
                     continue;
                 }
@@ -401,8 +417,8 @@ namespace fast_task {
         pool.ops.queue.enqueue(pool, enqueue_loc, raw_task);
     }
 
-    void transfer_task(task&& task, enter_state* stat) {
-        route_task(std::move(task), stat, false, false);
+    void transfer_task(task&& task) {
+        route_task(std::move(task), false, false);
     }
 
     void yield_task(task&& task) {
@@ -431,6 +447,6 @@ namespace fast_task {
                 return;
             }
         }
-        route_task(std::move(task), nullptr, false, true);
+        route_task(std::move(task), false, true);
     }
 }

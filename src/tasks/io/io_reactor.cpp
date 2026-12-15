@@ -6,6 +6,7 @@
 
 #include <chrono>
 
+#include <tasks/core/notify/driver.hpp>
 #include <tasks/core/runtime/runtime.hpp>
 #include <tasks/io/io_reactor.hpp>
 #include <tasks/io/io_reactor_ops.hpp>
@@ -20,6 +21,7 @@ namespace fast_task::io {
     namespace {
         thread_local int tl_io_lease_depth = 0;
         thread_local bool tl_io_shutdown_drain_active = false;
+        thread_local io_backend* tl_shutdown_drain_backend = nullptr;
         thread_local const void* tl_completing_request = nullptr;
 
         void finalize_shutdown(io_reactor_context& ctx) noexcept {
@@ -28,9 +30,16 @@ namespace fast_task::io {
             if (io_backend* b = ctx.backend.exchange(nullptr, std::memory_order_acq_rel)) {
                 struct drain_active_guard {
                     bool prev = tl_io_shutdown_drain_active;
-                    drain_active_guard() noexcept { tl_io_shutdown_drain_active = true; }
-                    ~drain_active_guard() noexcept { tl_io_shutdown_drain_active = prev; }
-                } drain_guard;
+                    io_backend* prev_backend = tl_shutdown_drain_backend;
+                    drain_active_guard(io_backend* active) noexcept {
+                        tl_io_shutdown_drain_active = true;
+                        tl_shutdown_drain_backend = active;
+                    }
+                    ~drain_active_guard() noexcept {
+                        tl_io_shutdown_drain_active = prev;
+                        tl_shutdown_drain_backend = prev_backend;
+                    }
+                } drain_guard(b);
                 b->shutdown_drain();
                 delete b;
             }
@@ -43,11 +52,17 @@ namespace fast_task::io {
     namespace detail {
         completing_request_guard::completing_request_guard(const void* req) noexcept
             : prev(tl_completing_request) {
+            glob.io.active_callbacks.fetch_add(1, std::memory_order_acq_rel);
             tl_completing_request = req;
         }
 
         completing_request_guard::~completing_request_guard() noexcept {
             tl_completing_request = prev;
+            if (glob.io.active_callbacks.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                if (!io_reactor::has_active_or_pending_io() && !io_reactor::has_active_callbacks())
+                    notify_quiescence_waiters();
+            }
         }
         backend_lease::backend_lease(io_reactor_context* c, io_backend* b) noexcept
             : ctx(c), ptr(b) {
@@ -133,13 +148,25 @@ namespace fast_task::io {
         }
 
         void on_io_op_finished() noexcept {
-            glob.io.active_ops.fetch_sub(1, std::memory_order_release);
+            if (glob.io.active_ops.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                if (!io_reactor::has_active_or_pending_io() && !io_reactor::has_active_callbacks())
+                    notify_quiescence_waiters();
+            }
         }
     }
 
     bool io_reactor::is_stopped() noexcept {
         return glob.io.stopped.load(std::memory_order_acquire) ||
                ((glob.io.lifecycle.load(std::memory_order_acquire) & io_reactor_context::stopping_bit) != 0);
+    }
+
+    bool io_reactor::is_shutdown_drained() noexcept {
+        return glob.io.drain_state.load(std::memory_order_acquire) != 0;
+    }
+
+    bool io_reactor::ensure_initialized() noexcept {
+        return static_cast<bool>(detail::acquire_backend(glob.io, true));
     }
 
     bool io_reactor::wait_for_shutdown_drain(const void* handle) noexcept {
@@ -162,6 +189,10 @@ namespace fast_task::io {
         return glob.io.active_ops.load(std::memory_order_acquire) != 0;
     }
 
+    bool io_reactor::has_active_callbacks() noexcept {
+        return glob.io.active_callbacks.load(std::memory_order_acquire) != 0;
+    }
+
     bool io_reactor::has_ready_work() noexcept {
         if (auto lease = detail::acquire_backend(glob.io, false))
             return lease->has_ready_work();
@@ -174,6 +205,26 @@ namespace fast_task::io {
         return false;
     }
 
+    bool io_reactor::poll_for_cancel() noexcept {
+        auto& ctx = glob.io;
+        if (ctx.drain_state.load(std::memory_order_acquire) != 0)
+            return false;
+        if (auto lease = detail::acquire_backend(ctx, false)) {
+            try {
+                return lease->poll(1);
+            } catch (...) {
+                return false;
+            }
+        }
+        if (tl_io_shutdown_drain_active && tl_shutdown_drain_backend)
+            return tl_shutdown_drain_backend->poll_one_for_cancel();
+        if (tl_io_lease_depth > 0) {
+            if (io_backend* b = ctx.backend.load(std::memory_order_acquire))
+                return b->poll_one_for_cancel();
+        }
+        return false;
+    }
+
     void io_reactor::wake_all() noexcept {
         if (auto lease = detail::acquire_backend(glob.io, false))
             lease->wake();
@@ -181,17 +232,15 @@ namespace fast_task::io {
 
     void io_reactor::shutdown(io_reactor_context& ctx) noexcept {
         ctx.stopped.store(true, std::memory_order_seq_cst);
-        const bool caller_holds_lease = (tl_io_lease_depth > 0);
-        if (caller_holds_lease)
-            ctx.finalize_on_last_lease.store(true, std::memory_order_release);
         const uint32_t prev = ctx.lifecycle.fetch_or(io_reactor_context::stopping_bit, std::memory_order_seq_cst);
-        if (caller_holds_lease) {
-            if ((ctx.lifecycle.load(std::memory_order_acquire) & ~io_reactor_context::stopping_bit) == 0)
-                finalize_shutdown(ctx);
-            return;
-        }
         if ((prev & io_reactor_context::stopping_bit) != 0) {
             wait_for_shutdown_drain();
+            return;
+        }
+        if (tl_io_lease_depth > 0) {
+            ctx.finalize_on_last_lease.store(true, std::memory_order_release);
+            if ((ctx.lifecycle.load(std::memory_order_acquire) & ~io_reactor_context::stopping_bit) == 0)
+                finalize_shutdown(ctx);
             return;
         }
 

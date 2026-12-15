@@ -24,6 +24,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include <tasks/util/log.hpp>
+
 namespace fast_task::io::detail {
     namespace {
         constexpr uintptr_t WAKEUP_USER_DATA = 1;
@@ -54,7 +56,9 @@ namespace fast_task::io::detail {
             }
 
             bool has_ready_work() noexcept override;
+            bool poll_impl(int timeout_ms, bool allow_when_stopped);
             bool poll(int timeout_ms) override;
+            bool poll_one_for_cancel() noexcept override;
             void shutdown_drain() noexcept override;
             void submit(io_request* handle, bool allow_spawn, bool is_resubmit) override;
         };
@@ -62,15 +66,19 @@ namespace fast_task::io::detail {
         void complete_uring_handle_noexcept(io_request* h, int32_t res, uint32_t flags) noexcept {
             if (!h)
                 return;
+            completing_request_guard comp_guard(h);
             op_finish_guard finish_guard;
             auto cb = linux_io_access::callback(h);
             const auto op = linux_io_access::data(h).opcode;
             if (op == operations::async_cancel || !cb) {
+                finish_guard.release();
+                on_io_op_finished();
                 h->mark_completed();
                 return;
             }
+            finish_guard.release();
+            on_io_op_finished();
             try {
-                completing_request_guard comp_guard(h);
                 cb(h, res, flags);
             } catch (...) {
                 h->mark_completed();
@@ -596,7 +604,13 @@ namespace fast_task::io::detail {
                     if (!prepare_handle_sqe(st, handles[i])) {
                         const size_t remaining = count - i;
                         st.pending_submissions.fetch_add(static_cast<uint32_t>(remaining), std::memory_order_release);
-                        st.queue.enqueue_bulk(handles + i, remaining);
+                        try {
+                            st.queue.enqueue_bulk(handles + i, remaining);
+                        } catch (...) {
+                            st.pending_submissions.fetch_sub(static_cast<uint32_t>(remaining), std::memory_order_acq_rel);
+                            for (size_t j = i; j < count; ++j)
+                                complete_uring_handle_noexcept(handles[j], -ENOMEM, 0);
+                        }
                         stalled = true;
                         break;
                     }
@@ -618,15 +632,15 @@ namespace fast_task::io::detail {
             return io_uring_cq_ready(&ring) != 0 || io_uring_cq_has_overflow(&ring);
         }
 
-        bool uring_reactor_state::poll(int timeout_ms) {
-            if (!ring_initialized || reactor_context().stopped.load(std::memory_order_acquire))
+        bool uring_reactor_state::poll_impl(int timeout_ms, bool allow_when_stopped) {
+            if (!ring_initialized || (!allow_when_stopped && reactor_context().stopped.load(std::memory_order_acquire)))
                 return false;
-            if (!wake_armed && wakeup_eventfd >= 0)
+            if (!wake_armed && wakeup_eventfd >= 0 && !reactor_context().stopped.load(std::memory_order_acquire))
                 arm_wakeup_on(*this);
 
             auto flush_uring_nonblocking = [&]() -> bool {
                 for (int round = 0; round < 64; ++round) {
-                    if (reactor_context().stopped.load(std::memory_order_acquire))
+                    if (!allow_when_stopped && reactor_context().stopped.load(std::memory_order_acquire))
                         return false;
                     build_submissions(*this);
                     const bool has_sq = io_uring_sq_ready(&ring) != 0;
@@ -655,7 +669,7 @@ namespace fast_task::io::detail {
             build_submissions(*this);
             if (io_uring_cq_ready(&ring) != 0 || io_uring_cq_has_overflow(&ring))
                 return flush_uring_nonblocking();
-            if (reactor_context().stopped.load(std::memory_order_acquire))
+            if (!allow_when_stopped && reactor_context().stopped.load(std::memory_order_acquire))
                 return false;
 
             io_uring_cqe* cqe = nullptr;
@@ -675,6 +689,18 @@ namespace fast_task::io::detail {
 
             drain_uring(*this);
             return flush_uring_nonblocking();
+        }
+
+        bool uring_reactor_state::poll(int timeout_ms) {
+            return poll_impl(timeout_ms, false);
+        }
+
+        bool uring_reactor_state::poll_one_for_cancel() noexcept {
+            try {
+                return poll_impl(1, true);
+            } catch (...) {
+                return false;
+            }
         }
 
         void uring_reactor_state::shutdown_drain() noexcept {
@@ -740,8 +766,22 @@ namespace fast_task::io::detail {
                     std::lock_guard rg(in_ring_mtx);
                     empty = in_ring_requests.empty();
                 }
-                if (empty || std::chrono::steady_clock::now() >= deadline)
+                if (empty)
                     break;
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    size_t remaining = 0;
+                    {
+                        std::lock_guard rg(in_ring_mtx);
+                        remaining = in_ring_requests.size();
+                    }
+                    fast_task::detail::log_printf(
+                        fast_task::log_level::warning,
+                        "io/uring",
+                        "shutdown_drain timed out with %zu in-flight requests remaining",
+                        remaining
+                    );
+                    break;
+                }
 
                 __kernel_timespec ts{};
                 ts.tv_sec = 0;
@@ -753,6 +793,7 @@ namespace fast_task::io::detail {
                     break;
             }
 
+            drain_uring(*this, /*draining_for_shutdown=*/true);
             io_uring_queue_exit(&ring);
             ring_initialized = false;
 
@@ -768,8 +809,8 @@ namespace fast_task::io::detail {
                     entry = it->second;
                     in_ring_requests.erase(it);
                 }
-                if (entry.is_close) {
-                    const int32_t close_res = (entry.close_fd >= 0) ? ((::close(entry.close_fd) == 0) ? 0 : -errno) : 0;
+                if (entry.is_close && entry.close_fd >= 0) {
+                    const int32_t close_res = (::close(entry.close_fd) == 0) ? 0 : -errno;
                     complete_uring_handle_noexcept(req, close_res, 0);
                 } else {
                     complete_uring_handle_noexcept(req, -ECANCELED, 0);
@@ -781,7 +822,7 @@ namespace fast_task::io::detail {
             auto& req = linux_io_access::data(handle);
             if (!is_resubmit && req.opcode != operations::async_cancel)
                 linux_io_access::cancel_requested(handle).store(false, std::memory_order_relaxed);
-            linux_io_access::io_in_flight(handle).store(true, std::memory_order_release);
+            linux_io_access::mark_in_flight(handle);
             on_io_op_started();
 
             pending_submissions.fetch_add(1, std::memory_order_release);
@@ -790,7 +831,7 @@ namespace fast_task::io::detail {
             } catch (...) {
                 pending_submissions.fetch_sub(1, std::memory_order_release);
                 on_io_op_finished();
-                linux_io_access::io_in_flight(handle).store(false, std::memory_order_release);
+                linux_io_access::clear_in_flight(handle);
                 throw;
             }
 

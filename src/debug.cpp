@@ -310,6 +310,7 @@ namespace fast_task::debug {
                         info.status = raw_task_info::status_e::suspended;
                         break;
                     case task_object::status_e::ended:
+                    case task_object::status_e::cancelling:
                         info.status = raw_task_info::status_e::ended;
                         break;
                     default:

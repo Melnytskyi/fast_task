@@ -45,10 +45,16 @@ namespace fast_task::native {
         if (!flag.test(std::memory_order_relaxed) &&
             !flag.test_and_set(std::memory_order_acquire))
             return;
+        unsigned spins = 1;
         do {
-            while (flag.test(std::memory_order_relaxed))
-                spin_pause();
-        } while (flag.test_and_set(std::memory_order_acquire));
+            if (spins <= 64) {
+                for (unsigned i = 0; i < spins; ++i)
+                    spin_pause();
+                spins <<= 1;
+            } else {
+                std::this_thread::yield();
+            }
+        } while (flag.test(std::memory_order_relaxed) || flag.test_and_set(std::memory_order_acquire));
     }
 
     bool spin_lock::try_lock() {

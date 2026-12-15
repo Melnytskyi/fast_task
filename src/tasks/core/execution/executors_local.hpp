@@ -70,6 +70,8 @@ namespace fast_task {
         } transfer_state;
 
         fast_task::time_point pending_timer = fast_task::time_point::min();
+        fast_task::time_point last_driver_poll = fast_task::time_point::min();
+        size_t driver_poll_tasks = 0;
         native::spin_lock* pending_unlock_spin = nullptr;
         void (*pending_post_unlock_fn)(void*) = nullptr;
         void* pending_post_unlock_arg = nullptr;

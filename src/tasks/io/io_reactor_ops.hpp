@@ -14,6 +14,7 @@ namespace fast_task::io {
         virtual ~io_backend() = default;
         virtual bool has_ready_work() noexcept = 0;
         virtual bool poll(int timeout_ms) = 0;
+        virtual bool poll_one_for_cancel() noexcept { return false; }
         virtual void wake() noexcept = 0;
         virtual void shutdown_drain() noexcept {}
     };

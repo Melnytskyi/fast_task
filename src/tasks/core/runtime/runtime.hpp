@@ -20,6 +20,7 @@
 #include <tasks/core/runtime/hdi.hpp>
 #include <tasks/core/runtime/pool_manager.hpp>
 #include <tasks/core/runtime/stw.hpp>
+#include <tasks/core/runtime/wait_word.hpp>
 #include <tasks/io/io_reactor.hpp>
 #include <tasks/util/macro.hpp>
 
@@ -43,7 +44,7 @@ namespace fast_task {
         struct shutdown_state {
             std::atomic<bool> requested{false};
             std::atomic<bool> executors_down{false};
-            fast_task::native::condition_variable_any notifier;
+            wait_word lifecycle_wait;
         };
 
         runtime_allocators allocators;

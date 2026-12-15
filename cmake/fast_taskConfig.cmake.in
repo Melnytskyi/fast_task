@@ -2,6 +2,7 @@
 
 include(CMakeFindDependencyMacro)
 
+set(fast_task_ABI_VERSION @FAST_TASK_ABI_VERSION@)
 find_dependency(Threads)
 
 if(@FAST_TASK_STATIC@)
@@ -23,6 +24,12 @@ if(@FAST_TASK_STATIC@)
                 set(${CMAKE_FIND_PACKAGE_NAME}_FOUND FALSE)
                 set(${CMAKE_FIND_PACKAGE_NAME}_NOT_FOUND_MESSAGE "PkgConfig is required to locate liburing for static fast_task")
                 return()
+            endif()
+        elseif(@FAST_TASK_ENABLE_IO_URING@ AND "@FAST_TASK_LIBURING_LINK_TYPE@" STREQUAL "system")
+            find_library(FAST_TASK_SYSTEM_LIBURING NAMES uring liburing REQUIRED)
+            if(NOT TARGET fast_task_liburing)
+                add_library(fast_task_liburing UNKNOWN IMPORTED)
+                set_target_properties(fast_task_liburing PROPERTIES IMPORTED_LOCATION "${FAST_TASK_SYSTEM_LIBURING}")
             endif()
         endif()
     endif()

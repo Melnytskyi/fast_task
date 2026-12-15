@@ -6,9 +6,11 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <vector>
 #ifdef __linux__
@@ -35,17 +37,7 @@ namespace fast_task::util {
 
 namespace {
     using namespace std::chrono_literals;
-
-    template <class Pred>
-    bool eventually(Pred&& pred, std::chrono::milliseconds limit = 5000ms) {
-        const auto deadline = fast_task::clock::now() + limit;
-        while (fast_task::clock::now() < deadline) {
-            if (pred())
-                return true;
-            std::this_thread::sleep_for(1ms);
-        }
-        return pred();
-    }
+    using fast_task::test_sync::eventually;
 
     bool mask_has_bit(const fast_task::driver_context& drv, uint8_t idx) noexcept {
         const uint64_t word = drv.driver_pools_mask[idx >> 6].load(std::memory_order_acquire);
@@ -709,18 +701,16 @@ TEST(DriverContext, T5_1_ConcurrentSpawnWithDormantWorker) {
 
     // Concurrently call add_workers(1) from 2 threads: both must reserve distinct capacity
     // so final live_threads == 2 and target_workers == 2.
-    std::atomic<bool> go{false};
+    fast_task::manual_reset_event go;
     std::thread th1([&] {
-        while (!go.load(std::memory_order_acquire))
-            std::this_thread::yield();
+        go.wait();
         pool.add_workers(1);
     });
     std::thread th2([&] {
-        while (!go.load(std::memory_order_acquire))
-            std::this_thread::yield();
+        go.wait();
         pool.add_workers(1);
     });
-    go.store(true, std::memory_order_release);
+    go.set();
     th1.join();
     th2.join();
 
@@ -859,37 +849,41 @@ TEST(DriverContext, T5_3_RetargetTaskRacingWithPoolShutdown) {
         for (int i = 0; i < 16; ++i)
             tasks.push_back(fast_task::task::create([] { fast_task::this_task::yield(); }));
 
-        // Keep pool_b's storage alive inside shutdown_pool() until binder finishes,
+        // Keep pool_b's worker thread occupied inside shutdown_pool() until binder finishes,
         // so pool_b->bind() and ~worker_pool() legitimately race on closing without UAF.
-        std::atomic<bool> blocker_started{false};
-        std::atomic<bool> binder_done{false};
+        fast_task::manual_reset_event blocker_started;
+        std::mutex binder_mtx;
+        std::condition_variable binder_cv;
+        bool binder_done = false;
         auto blocker = fast_task::task::create([&] {
-            blocker_started.store(true, std::memory_order_release);
-            while (!binder_done.load(std::memory_order_acquire))
-                std::this_thread::sleep_for(1ms);
+            blocker_started.set();
+            std::unique_lock<std::mutex> lk(binder_mtx);
+            binder_cv.wait(lk, [&] { return binder_done; });
         });
         pool_b->post(blocker);
-        ASSERT_TRUE(eventually([&] { return blocker_started.load(std::memory_order_acquire); }));
+        ASSERT_TRUE(blocker_started.wait_for(5000ms));
 
         fast_task::scheduler::worker_pool* raw_pool_b = pool_b.get();
-        std::atomic<bool> start_race{false};
+        fast_task::manual_reset_event start_race;
         std::thread binder([&] {
-            while (!start_race.load(std::memory_order_acquire))
-                std::this_thread::yield();
+            start_race.wait();
             for (auto& t : tasks) {
                 try {
                     raw_pool_b->bind(t);
                 } catch (...) {
                 }
             }
-            binder_done.store(true, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> lk(binder_mtx);
+                binder_done = true;
+            }
+            binder_cv.notify_all();
         });
         std::thread destroyer([&] {
-            while (!start_race.load(std::memory_order_acquire))
-                std::this_thread::yield();
+            start_race.wait();
             pool_b.reset();
         });
-        start_race.store(true, std::memory_order_release);
+        start_race.set();
         binder.join();
         destroyer.join();
 
@@ -946,13 +940,12 @@ TEST(DriverContext, T5_1_ConcurrentRequestWorkersRespectsMaxWorkers) {
     opts.allow_dormant_sharing = true;
     auto pool = fast_task::scheduler::worker_pool::create(opts);
 
-    std::atomic<bool> start{false};
+    fast_task::manual_reset_event start;
     std::vector<std::thread> callers;
     callers.reserve(4);
     for (int i = 0; i < 4; ++i) {
         callers.emplace_back([&] {
-            while (!start.load(std::memory_order_acquire))
-                std::this_thread::yield();
+            start.wait();
             for (int r = 0; r < 50; ++r) {
                 pool.request_workers(4);
                 const auto mid = pool.stats();
@@ -964,7 +957,7 @@ TEST(DriverContext, T5_1_ConcurrentRequestWorkersRespectsMaxWorkers) {
             }
         });
     }
-    start.store(true, std::memory_order_release);
+    start.set();
     for (auto& c : callers)
         c.join();
 
@@ -1035,17 +1028,16 @@ TEST(DriverContext, IoReactorIsolatedShutdownDrainAndLeaseHandshake) {
         }
 
         // Hold an active lease on another thread until stopping_bit flips.
-        std::atomic<bool> holder_acquired{false};
+        fast_task::manual_reset_event holder_acquired;
         std::thread holder([&] {
             auto lease = fast_task::io::detail::acquire_backend(ctx, false);
-            holder_acquired.store(true, std::memory_order_release);
+            holder_acquired.set();
             while (!ctx.stopped.load(std::memory_order_acquire))
                 std::this_thread::yield();
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
             lease.release();
         });
-        while (!holder_acquired.load(std::memory_order_acquire))
-            std::this_thread::yield();
+        ASSERT_TRUE(holder_acquired.wait_for(5000ms));
 
         fast_task::io::io_reactor::shutdown(ctx);
         holder.join();

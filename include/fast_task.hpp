@@ -6,6 +6,7 @@
 #include "fast_task/exceptions.hpp"
 #include "fast_task/file.hpp"
 #include "fast_task/interrupt.hpp"
+#include "fast_task/logging.hpp"
 #include "fast_task/native.hpp"
 #include "fast_task/net.hpp"
 #include "fast_task/task.hpp"

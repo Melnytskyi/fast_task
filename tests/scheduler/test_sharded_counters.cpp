@@ -42,30 +42,7 @@ namespace {
         return o;
     }
 
-    template <class Pred>
-    bool eventually(Pred&& pred, std::chrono::milliseconds limit = std::chrono::seconds(5)) {
-        const auto deadline = fast_task::clock::now() + limit;
-        if (pred())
-            return true;
-        for (int spin = 0; spin < 64 && fast_task::clock::now() < deadline; ++spin) {
-            std::this_thread::yield();
-            if (pred())
-                return true;
-        }
-        auto backoff = std::chrono::microseconds(50);
-        while (fast_task::clock::now() < deadline) {
-            std::this_thread::sleep_for(backoff);
-            if (pred())
-                return true;
-            if (backoff < std::chrono::microseconds(1000)) {
-                const auto doubled = backoff * 2;
-                backoff = doubled < std::chrono::microseconds(1000)
-                              ? doubled
-                              : std::chrono::microseconds(1000);
-            }
-        }
-        return pred();
-    }
+    using fast_task::test_sync::eventually;
 
     struct max_running_guard {
         size_t prev;

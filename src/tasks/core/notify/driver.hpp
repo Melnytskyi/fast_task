@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 
 #include <fast_task/native/spin_lock.hpp>
 #include <fast_task/shared.hpp>
@@ -48,6 +49,38 @@ namespace fast_task {
 
         bool driver_needed() const noexcept;
         bool try_claim() noexcept;
+
+        static inline thread_local uint32_t tl_lock_depth = 0;
+
+        static bool owns_driver_lock() noexcept {
+            return tl_lock_depth != 0;
+        }
+
+        struct FT_API_LOCAL lock_guard {
+            driver_context* ctx = nullptr;
+            bool owns = false;
+
+            lock_guard() noexcept = default;
+            explicit lock_guard(driver_context& c, std::adopt_lock_t) noexcept
+                : ctx(&c), owns(true) {
+                ++tl_lock_depth;
+            }
+            lock_guard(const lock_guard&) = delete;
+            lock_guard& operator=(const lock_guard&) = delete;
+
+            void unlock() noexcept {
+                if (owns) {
+                    owns = false;
+                    --tl_lock_depth;
+                    ctx->driver_lock.unlock();
+                }
+            }
+
+            ~lock_guard() noexcept {
+                unlock();
+            }
+        };
+
         void poll(executors_local* loc);
         void park_until(executors_local* loc, fast_task::time_point max_wait, uint32_t token_before, uint32_t work_epoch_before);
         void wake();
@@ -65,6 +98,7 @@ namespace fast_task {
                   "driver_context must occupy 4 cache lines");
 
     void FT_API_LOCAL notify_driver_of_timer(uint64_t tick) noexcept;
+    void FT_API_LOCAL notify_quiescence_waiters() noexcept;
 
     void FT_API_LOCAL startTimeController();
     void FT_API_LOCAL makeTimeWait(fast_task::time_point t);

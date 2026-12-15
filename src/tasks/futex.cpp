@@ -13,6 +13,7 @@
 #include <tasks/core/pool/router.hpp>
 #include <tasks/core/runtime/futex_global.hpp>
 #include <tasks/core/runtime/runtime.hpp>
+#include <tasks/util/cpu_relax.hpp>
 #include <tasks/util/macro.hpp>
 #include <thread>
 
@@ -513,9 +514,10 @@ namespace fast_task::futex {
                     }
                 }
                 if (should_transfer || skipped) {
-                    item->native_wake.store(1, std::memory_order_release);
+                    if ((item->native_wake.exchange(1, std::memory_order_acq_rel) & 0x100u) != 0)
+                        native_futex_wake(&item->native_wake, 1);
                     if (should_transfer)
-                        transfer_task(std::move(waiter), reinterpret_cast<enter_state*>(item));
+                        transfer_task(std::move(waiter));
                     return skipped ? wake_result::skipped : wake_result::woken;
                 }
                 item->waiter = std::move(waiter);
@@ -523,7 +525,8 @@ namespace fast_task::futex {
                 std::unique_lock guard(bucket.lock);
                 if (!item->check_callback || !item->check_callback(item->wait_address, item->check_data)) {
                     make_wait(bucket, item);
-                    item->native_wake.store(2, std::memory_order_release);
+                    if ((item->native_wake.exchange(2, std::memory_order_acq_rel) & 0x100u) != 0)
+                        native_futex_wake(&item->native_wake, 1);
                     return wake_result::requeued;
                 }
             }
@@ -533,7 +536,8 @@ namespace fast_task::futex {
                 std::unique_lock guard(bucket.lock);
                 if (!item->check_callback || !item->check_callback(item->wait_address, item->check_data)) {
                     make_wait(bucket, item);
-                    item->native_wake.store(2, std::memory_order_release);
+                    if ((item->native_wake.exchange(2, std::memory_order_acq_rel) & 0x100u) != 0)
+                        native_futex_wake(&item->native_wake, 1);
                     return wake_result::requeued;
                 }
             }
@@ -570,9 +574,10 @@ namespace fast_task::futex {
             } else {
                 should_transfer = true;
             }
-            item->native_wake.store(1, std::memory_order_release);
+            if ((item->native_wake.exchange(1, std::memory_order_acq_rel) & 0x100u) != 0)
+                native_futex_wake(&item->native_wake, 1);
             if (should_transfer)
-                transfer_task(std::move(waiter), reinterpret_cast<enter_state*>(item));
+                transfer_task(std::move(waiter));
             return skipped ? wake_result::skipped : wake_result::woken;
         } else {
             auto* wake_addr = &item->native_wake;
@@ -619,9 +624,10 @@ namespace fast_task::futex {
             }
             if (already_done) {
                 task drop = std::move(head->waiter);
-                head->native_wake.store(1, std::memory_order_release);
+                if ((head->native_wake.exchange(1, std::memory_order_acq_rel) & 0x100u) != 0)
+                    native_futex_wake(&head->native_wake, 1);
                 if (cancel_wake)
-                    transfer_task(std::move(drop), reinterpret_cast<enter_state*>(head));
+                    transfer_task(std::move(drop));
                 return wake_result::skipped;
             }
         }
@@ -640,7 +646,8 @@ namespace fast_task::futex {
             return wake_item(head);
         } else {
             make_wait(bucket, head);
-            head->native_wake.store(2, std::memory_order_release);
+            if ((head->native_wake.exchange(2, std::memory_order_acq_rel) & 0x100u) != 0)
+                native_futex_wake(&head->native_wake, 1);
             return wake_result::requeued;
         }
     }
@@ -742,9 +749,10 @@ namespace fast_task::futex {
     }
 
     bool cancel_or_wait_node(wait_node_t& me) {
-        if (me.native_wake.load(std::memory_order_acquire) == 1)
+        if ((me.native_wake.load(std::memory_order_acquire) & 0xFFu) == 1u)
             return true;
 
+        unsigned requeue_spins = 0;
         for (;;) {
             void* addr = std::atomic_ref<void*>(me.wait_address).load(std::memory_order_acquire);
             bucket_t& my_bucket = glob.futex_global.get_bucket(addr);
@@ -762,15 +770,29 @@ namespace fast_task::futex {
             my_guard.unlock();
 
             uint32_t state = me.native_wake.load(std::memory_order_acquire);
-            if (state == 1)
+            if ((state & 0xFFu) == 1u)
                 return true;
-            if (state == 2) {
-                std::this_thread::yield();
+            if ((state & 0xFFu) == 2u) {
+                spin_backoff(requeue_spins);
                 continue;
             }
-            while ((state = me.native_wake.load(std::memory_order_acquire)) == 0)
-                std::this_thread::yield();
-            if (state == 1)
+            unsigned wait_spins = 0;
+            while ((state = me.native_wake.load(std::memory_order_acquire)) == 0) {
+                if (wait_spins < 16) {
+                    spin_backoff(wait_spins);
+                    continue;
+                }
+                uint32_t expected = 0;
+                if (me.native_wake.compare_exchange_weak(
+                        expected, 0x100u, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                    native_futex_wait(&me.native_wake, 0x100u);
+                    state = me.native_wake.load(std::memory_order_acquire);
+                    break;
+                }
+                state = expected;
+                break;
+            }
+            if ((state & 0xFFu) == 1u)
                 return true;
         }
     }

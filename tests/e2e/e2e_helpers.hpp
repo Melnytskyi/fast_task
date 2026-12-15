@@ -13,6 +13,7 @@
 
 #include <fast_task.hpp>
 #include <helpers.hpp>
+#include <sync_helpers.hpp>
 
 namespace fast_task::e2e {
     inline fast_task::scheduler::worker_pool_options make_base_opts(
@@ -26,29 +27,17 @@ namespace fast_task::e2e {
         return o;
     }
 
-    template <class Pred>
-    inline bool eventually(
-        Pred&& pred,
-        std::chrono::milliseconds timeout = std::chrono::milliseconds(5000)
-    ) {
-        const auto deadline = fast_task::deadline_after(timeout);
-        for (;;) {
-            if (pred())
-                return true;
-            if (fast_task::clock::now() >= deadline)
-                return false;
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-    }
+    using fast_task::test_sync::eventually;
 
-    inline bool wait_workers(
+    inline ::testing::AssertionResult wait_workers(
         fast_task::scheduler::worker_pool& pool,
         uint16_t expected,
         std::chrono::milliseconds timeout = std::chrono::milliseconds(5000)
     ) {
-        return eventually(
+        return fast_task::test_sync::wait_until_with_diagnostics(
             [&pool, expected] { return pool.stats().active_workers == expected; },
-            timeout
+            timeout,
+            "pool active_workers"
         );
     }
 

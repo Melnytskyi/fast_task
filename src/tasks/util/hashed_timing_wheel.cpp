@@ -107,14 +107,24 @@ namespace fast_task {
         size_t popped = 0;
 
         while (popped < count) {
-            uint32_t s = pop_state_.load(std::memory_order_relaxed);
+            uint32_t s = pop_state_.load(std::memory_order_acquire);
             while (true) {
-                if (s & CLEANING_BIT) {
-                    cpu_relax();
-                    s = pop_state_.load(std::memory_order_relaxed);
+                if ((s & CLEANING_BIT) != 0) {
+                    if ((s & WAITER_BIT) == 0) {
+                        if (!pop_state_.compare_exchange_weak(
+                                s,
+                                s | WAITER_BIT,
+                                std::memory_order_acq_rel,
+                                std::memory_order_acquire
+                            ))
+                            continue;
+                        s |= WAITER_BIT;
+                    }
+                    native_futex_wait(&pop_state_, s);
+                    s = pop_state_.load(std::memory_order_acquire);
                     continue;
                 }
-                if (pop_state_.compare_exchange_weak(s, s + 1, std::memory_order_seq_cst, std::memory_order_relaxed))
+                if (pop_state_.compare_exchange_weak(s, s + 1, std::memory_order_seq_cst, std::memory_order_acquire))
                     break;
             }
 
@@ -141,7 +151,9 @@ namespace fast_task {
                 }
             }
 
-            pop_state_.fetch_sub(1, std::memory_order_release);
+            const uint32_t prev_pop = pop_state_.fetch_sub(1, std::memory_order_acq_rel);
+            if ((prev_pop & CLEANING_BIT) != 0 && (prev_pop & ACTIVE_MASK) == 1u)
+                native_futex_wake(&pop_state_, UINT32_MAX);
 
             if (need_expand) {
                 expand();
@@ -194,10 +206,14 @@ namespace fast_task {
             global_stack_.store(tagged_node{nullptr, old.counter + 1}, std::memory_order_relaxed);
         }
 
-        pop_state_.fetch_or(CLEANING_BIT, std::memory_order_seq_cst);
-        while ((pop_state_.load(std::memory_order_acquire) & ~CLEANING_BIT) != 0)
-            cpu_relax();
-        pop_state_.fetch_and(~CLEANING_BIT, std::memory_order_release);
+        uint32_t pop_cur = pop_state_.fetch_or(CLEANING_BIT, std::memory_order_seq_cst) | CLEANING_BIT;
+        while ((pop_cur & ACTIVE_MASK) != 0) {
+            native_futex_wait(&pop_state_, pop_cur);
+            pop_cur = pop_state_.load(std::memory_order_acquire);
+        }
+        const uint32_t cleared_state = pop_state_.fetch_and(ACTIVE_MASK, std::memory_order_release);
+        if ((cleared_state & WAITER_BIT) != 0)
+            native_futex_wake(&pop_state_, UINT32_MAX);
 
         if (!old.ptr)
             return;
@@ -343,19 +359,66 @@ namespace fast_task {
         t->wheel_level = 0;
         t->wheel_slot = 0;
         t->flags.store(0, std::memory_order_relaxed);
+        total_nodes_.fetch_sub(1, std::memory_order_seq_cst);
         get_alloc_loc().timing_cache.deallocate(t);
     }
 
-    hashed_timing_wheel::hashed_timing_wheel() {
-        epoch_ = fast_task::clock::now();
+    hashed_timing_wheel::hashed_timing_wheel()
+        : epoch_(fast_task::clock::now()) {
         for (auto& level : slots_)
             for (auto& slot : level)
                 slot.store(nullptr, std::memory_order_relaxed);
-        for (auto& word : level0_occupancy_)
-            word.store(0, std::memory_order_relaxed);
+        for (auto& level : level_occupancy_)
+            for (auto& word : level)
+                word.store(0, std::memory_order_relaxed);
         for (auto& level : overdue_mask_)
             for (auto& word : level)
                 word.store(0, std::memory_order_relaxed);
+    }
+
+    void hashed_timing_wheel::acquire_insert_gate() noexcept {
+        uint32_t s = insert_gate_.load(std::memory_order_acquire);
+        for (;;) {
+            if ((s & INSERT_CLEAR_BIT) != 0) {
+                if ((s & INSERT_WAITER_BIT) == 0) {
+                    if (!insert_gate_.compare_exchange_weak(
+                            s, s | INSERT_WAITER_BIT, std::memory_order_acq_rel, std::memory_order_acquire))
+                        continue;
+                    s |= INSERT_WAITER_BIT;
+                }
+                native_futex_wait(&insert_gate_, s);
+                s = insert_gate_.load(std::memory_order_acquire);
+                continue;
+            }
+            if (insert_gate_.compare_exchange_weak(s, s + 1, std::memory_order_acq_rel, std::memory_order_acquire))
+                return;
+        }
+    }
+
+    void hashed_timing_wheel::release_insert_gate() noexcept {
+        const uint32_t prev = insert_gate_.fetch_sub(1, std::memory_order_acq_rel);
+        if ((prev & INSERT_CLEAR_BIT) != 0 && (prev & INSERT_ACTIVE_MASK) == 1u)
+            native_futex_wake(&insert_gate_, UINT32_MAX);
+    }
+
+    void hashed_timing_wheel::begin_clear() noexcept {
+        uint32_t cur = insert_gate_.fetch_or(INSERT_CLEAR_BIT, std::memory_order_seq_cst) | INSERT_CLEAR_BIT;
+        while ((cur & INSERT_ACTIVE_MASK) != 0) {
+            if ((cur & INSERT_WAITER_BIT) == 0) {
+                if (!insert_gate_.compare_exchange_weak(
+                        cur, cur | INSERT_WAITER_BIT, std::memory_order_acq_rel, std::memory_order_acquire))
+                    continue;
+                cur |= INSERT_WAITER_BIT;
+            }
+            native_futex_wait(&insert_gate_, cur);
+            cur = insert_gate_.load(std::memory_order_acquire);
+        }
+    }
+
+    void hashed_timing_wheel::end_clear() noexcept {
+        const uint32_t cleared = insert_gate_.fetch_and(INSERT_ACTIVE_MASK, std::memory_order_acq_rel);
+        if ((cleared & INSERT_WAITER_BIT) != 0)
+            native_futex_wake(&insert_gate_, UINT32_MAX);
     }
 
     hashed_timing_wheel::~hashed_timing_wheel() {
@@ -415,20 +478,26 @@ namespace fast_task {
                 std::memory_order_release,
                 std::memory_order_acquire
             ));
-        if (level == 0)
-            level0_occupancy_[slot >> 6].fetch_or(
-                uint64_t(1) << (slot & 63),
-                std::memory_order_release
-            );
+        level_occupancy_[level][slot >> 6].fetch_or(
+            uint64_t(1) << (slot & 63),
+            std::memory_order_release
+        );
     }
 
     timing* hashed_timing_wheel::insert(uint64_t wait_ticks, task awake_task, uint16_t check_id, bool is_cold) {
+        acquire_insert_gate();
+        struct insert_gate_guard {
+            hashed_timing_wheel& self;
+            ~insert_gate_guard() noexcept { self.release_insert_gate(); }
+        } gate_guard{*this};
+
         timing* node = allocate_node();
         const uint16_t saved_offset = node->arena_offset_pages;
         ::new (node) timing(wait_ticks, std::move(awake_task), check_id, is_cold);
         node->arena_offset_pages = saved_offset;
+        total_nodes_.fetch_add(1, std::memory_order_seq_cst);
 
-        uint64_t cur = current_tick_.load(std::memory_order_acquire);
+        uint64_t cur = current_tick_.load(std::memory_order_seq_cst);
         uint64_t tick = node->wait_ticks;
         if (tick <= cur) {
             tick = cur + 1;
@@ -439,8 +508,14 @@ namespace fast_task {
 
         if (delta >= MAX_TICK_RANGE) {
             node->set_is_overflow(true);
-            overflow_.enqueue(node);
-            has_overflow_.store(true, std::memory_order_release);
+            overflow_count_.fetch_add(1, std::memory_order_acq_rel);
+            try {
+                overflow_.enqueue(node);
+            } catch (...) {
+                overflow_count_.fetch_sub(1, std::memory_order_release);
+                deallocate_node(node);
+                throw;
+            }
             return node;
         }
 
@@ -475,6 +550,10 @@ namespace fast_task {
         timing* chain = nullptr;
         {
             std::lock_guard guard(wheel_lock_);
+            level_occupancy_[level][slot >> 6].fetch_and(
+                ~(uint64_t(1) << (slot & 63)),
+                std::memory_order_acq_rel
+            );
             chain = slots_[level][slot].exchange(nullptr, std::memory_order_acq_rel);
         }
 
@@ -505,7 +584,7 @@ namespace fast_task {
     }
 
     void hashed_timing_wheel::drain_overflow() {
-        if (!has_overflow_.exchange(false, std::memory_order_acq_rel))
+        if (overflow_count_.load(std::memory_order_acquire) == 0)
             return;
 
         constexpr size_t BATCH = 256;
@@ -514,12 +593,14 @@ namespace fast_task {
         const uint64_t cur = current_tick_.load(std::memory_order_acquire);
 
         size_t n;
+        size_t removed = 0;
         while ((n = overflow_.try_dequeue_bulk(batch, BATCH)) > 0) {
             for (size_t i = 0; i < n; ++i) {
                 timing* t = batch[i];
 
                 if (t->get_is_canceled()) {
                     deallocate_node(t);
+                    ++removed;
                     continue;
                 }
 
@@ -541,12 +622,24 @@ namespace fast_task {
                 while (level + 1 < LEVELS && delta >= ticks_per_level(level + 1))
                     ++level;
                 push_slot(level, slot_of(tick, level), t);
+                ++removed;
             }
         }
 
-        if (!requeue.empty()) {
+        if (!requeue.empty())
             overflow_.enqueue_bulk(requeue.data(), requeue.size());
-            has_overflow_.store(true, std::memory_order_release);
+        if (removed != 0)
+            overflow_count_.fetch_sub(removed, std::memory_order_release);
+    }
+
+    namespace {
+        inline bool is_timing_node_stale(const timing& t) noexcept {
+            if (t.get_is_canceled() || !t.awake_task)
+                return true;
+            const uint64_t ctrl = get_data(t.awake_task).control.load(std::memory_order_acquire);
+            return task_object::extract_awake_check(ctrl) != t.check_id ||
+                   task_object::extract_status(ctrl) == task_object::status_e::ended ||
+                   task_object::extract_status(ctrl) == task_object::status_e::cancelling;
         }
     }
 
@@ -579,9 +672,7 @@ namespace fast_task {
                     for (timing* t = slots_[level][slot].load(std::memory_order_acquire);
                          t;
                          t = t->wheel_next.load(std::memory_order_acquire)) {
-                        if (t->get_is_canceled() || !t->awake_task ||
-                            get_data(t->awake_task).get_awake_check() != t->check_id ||
-                            get_data(t->awake_task).is_ended())
+                        if (is_timing_node_stale(*t))
                             continue;
                         auto tp = to_timepoint(t->wait_ticks);
                         if (tp < earliest)
@@ -593,7 +684,7 @@ namespace fast_task {
 
         uint64_t occupancy[OCCUPANCY_WORDS];
         for (size_t i = 0; i < OCCUPANCY_WORDS; ++i)
-            occupancy[i] = level0_occupancy_[i].load(std::memory_order_acquire);
+            occupancy[i] = level_occupancy_[0][i].load(std::memory_order_acquire);
 
         size_t from = static_cast<size_t>((cur + 1) & (SLOTS - 1));
         bool found_l0 = false;
@@ -606,9 +697,7 @@ namespace fast_task {
             for (timing* t = slots_[0][s].load(std::memory_order_acquire);
                  t;
                  t = t->wheel_next.load(std::memory_order_acquire)) {
-                if (t->get_is_canceled() || !t->awake_task ||
-                    get_data(t->awake_task).get_awake_check() != t->check_id ||
-                    get_data(t->awake_task).is_ended())
+                if (is_timing_node_stale(*t))
                     continue;
                 auto tp = to_timepoint(t->wait_ticks);
                 if (tp < earliest)
@@ -621,16 +710,22 @@ namespace fast_task {
 
         if (!found_l0) {
             for (size_t L = 1; L < LEVELS; ++L) {
-                const size_t start = (slot_of(cur, L) + 1) & (SLOTS - 1);
+                uint64_t level_occ[OCCUPANCY_WORDS];
+                for (size_t i = 0; i < OCCUPANCY_WORDS; ++i)
+                    level_occ[i] = level_occupancy_[L][i].load(std::memory_order_acquire);
+
+                size_t l_from = (slot_of(cur, L) + 1) & (SLOTS - 1);
                 bool found_level = false;
-                for (size_t i = 0; i < SLOTS; ++i) {
-                    const size_t slot = (start + i) & (SLOTS - 1);
+                for (size_t checked = 0; checked < SLOTS; ++checked) {
+                    const int occ_slot = next_occupied_slot(level_occ, l_from);
+                    if (occ_slot < 0)
+                        break;
+                    const size_t slot = static_cast<size_t>(occ_slot);
+                    level_occ[slot >> 6] &= ~(uint64_t(1) << (slot & 63));
                     for (timing* t = slots_[L][slot].load(std::memory_order_acquire);
                          t;
                          t = t->wheel_next.load(std::memory_order_acquire)) {
-                        if (t->get_is_canceled() || !t->awake_task ||
-                            get_data(t->awake_task).get_awake_check() != t->check_id ||
-                            get_data(t->awake_task).is_ended())
+                        if (is_timing_node_stale(*t))
                             continue;
                         auto tp = to_timepoint(t->wait_ticks);
                         if (tp < earliest)
@@ -639,13 +734,14 @@ namespace fast_task {
                     }
                     if (found_level)
                         break;
+                    l_from = (slot + 1) & (SLOTS - 1);
                 }
                 if (found_level)
                     break;
             }
         }
 
-        if (has_overflow_.load(std::memory_order_acquire)) {
+        if (overflow_count_.load(std::memory_order_acquire) != 0) {
             auto now_plus_range = to_timepoint(cur + MAX_TICK_RANGE);
             if (now_plus_range < earliest)
                 earliest = now_plus_range;
@@ -654,43 +750,33 @@ namespace fast_task {
         return earliest;
     }
 
-    namespace {
-        inline bool is_timing_node_stale(const timing& t) noexcept {
-            if (t.get_is_canceled() || !t.awake_task)
-                return true;
-            const uint64_t ctrl = get_data(t.awake_task).control.load(std::memory_order_acquire);
-            return task_object::extract_awake_check(ctrl) != t.check_id ||
-                   task_object::extract_status(ctrl) == task_object::status_e::ended;
-        }
-    }
-
     bool hashed_timing_wheel::empty() const {
-        for (auto& level : slots_)
-            for (auto& slot : level)
-                if (slot.load(std::memory_order_acquire))
-                    return false;
-        if (has_overflow_.load(std::memory_order_acquire))
-            return false;
-        return true;
+        return total_nodes_.load(std::memory_order_seq_cst) == 0;
     }
 
     bool hashed_timing_wheel::empty_of_live_timers() const {
         if (empty())
             return true;
+        if (overflow_count_.load(std::memory_order_acquire) != 0)
+            return false;
         std::lock_guard guard(wheel_lock_);
         for (size_t level = 0; level < LEVELS; ++level) {
-            for (size_t slot = 0; slot < SLOTS; ++slot) {
-                for (timing* t = slots_[level][slot].load(std::memory_order_acquire);
-                     t;
-                     t = t->wheel_next.load(std::memory_order_acquire)) {
-                    if (!is_timing_node_stale(*t))
-                        return false;
+            for (size_t word = 0; word < OCCUPANCY_WORDS; ++word) {
+                uint64_t bits = level_occupancy_[level][word].load(std::memory_order_acquire);
+                while (bits != 0) {
+                    const size_t bit = static_cast<size_t>(std::countr_zero(bits));
+                    bits &= bits - 1;
+                    const size_t slot = word * 64 + bit;
+                    for (timing* t = slots_[level][slot].load(std::memory_order_acquire);
+                         t;
+                         t = t->wheel_next.load(std::memory_order_acquire)) {
+                        if (!is_timing_node_stale(*t))
+                            return false;
+                    }
                 }
             }
         }
-        if (has_overflow_.load(std::memory_order_acquire))
-            return false;
-        return true;
+        return overflow_count_.load(std::memory_order_acquire) == 0;
     }
 
     bool hashed_timing_wheel::prune_stale_and_empty() {
@@ -702,25 +788,88 @@ namespace fast_task {
         {
             std::lock_guard guard(wheel_lock_);
             for (size_t level = 0; level < LEVELS; ++level) {
-                for (size_t slot = 0; slot < SLOTS; ++slot) {
-                    if (!slots_[level][slot].load(std::memory_order_acquire))
-                        continue;
-                    timing* chain = slots_[level][slot].exchange(nullptr, std::memory_order_acq_rel);
-                    while (chain) {
-                        timing* next = chain->wheel_next.load(std::memory_order_relaxed);
-                        chain->wheel_next.store(nullptr, std::memory_order_relaxed);
-                        if (is_timing_node_stale(*chain)) {
-                            chain->wheel_next.store(to_free, std::memory_order_relaxed);
-                            to_free = chain;
-                        } else {
-                            push_slot(level, slot, chain);
-                            any_live = true;
+                for (size_t word = 0; word < OCCUPANCY_WORDS; ++word) {
+                    uint64_t bits = level_occupancy_[level][word].load(std::memory_order_acquire);
+                    while (bits != 0) {
+                        const size_t bit = static_cast<size_t>(std::countr_zero(bits));
+                        bits &= bits - 1;
+                        const size_t slot = word * 64 + bit;
+                        level_occupancy_[level][word].fetch_and(
+                            ~(uint64_t(1) << bit), std::memory_order_acq_rel
+                        );
+                        timing* chain = slots_[level][slot].exchange(nullptr, std::memory_order_acq_rel);
+                        bool slot_has_live = false;
+                        while (chain) {
+                            timing* next = chain->wheel_next.load(std::memory_order_relaxed);
+                            chain->wheel_next.store(nullptr, std::memory_order_relaxed);
+                            if (is_timing_node_stale(*chain)) {
+                                chain->wheel_next.store(to_free, std::memory_order_relaxed);
+                                to_free = chain;
+                            } else {
+                                push_slot(level, slot, chain);
+                                slot_has_live = true;
+                                any_live = true;
+                            }
+                            chain = next;
                         }
-                        chain = next;
+                        if (!slot_has_live) {
+                            overdue_mask_[level][word].fetch_and(
+                                ~(uint64_t(1) << bit), std::memory_order_acq_rel
+                            );
+                        }
                     }
                 }
             }
-            if (has_overflow_.load(std::memory_order_acquire))
+        }
+        if (overflow_count_.load(std::memory_order_acquire) != 0) {
+            constexpr size_t BATCH = 256;
+            timing* batch[BATCH];
+            std::vector<timing*> requeue;
+            size_t n;
+            size_t removed = 0;
+            while ((n = overflow_.try_dequeue_bulk(batch, BATCH)) > 0) {
+                for (size_t i = 0; i < n; ++i) {
+                    timing* t = batch[i];
+                    if (is_timing_node_stale(*t)) {
+                        t->wheel_next.store(to_free, std::memory_order_relaxed);
+                        to_free = t;
+                        ++removed;
+                    } else {
+                        try {
+                            requeue.push_back(t);
+                        } catch (...) {
+                            overflow_.enqueue(t);
+                        }
+                        any_live = true;
+                    }
+                }
+            }
+            if (!requeue.empty()) {
+                bool bulk_ok = false;
+                try {
+                    bulk_ok = overflow_.enqueue_bulk(requeue.data(), requeue.size());
+                } catch (...) {
+                    bulk_ok = false;
+                }
+                if (!bulk_ok) {
+                    for (timing* t : requeue) {
+                        bool single_ok = false;
+                        try {
+                            single_ok = overflow_.enqueue(t);
+                        } catch (...) {
+                            single_ok = false;
+                        }
+                        if (!single_ok) {
+                            t->wheel_next.store(to_free, std::memory_order_relaxed);
+                            to_free = t;
+                            ++removed;
+                        }
+                    }
+                }
+            }
+            if (removed != 0)
+                overflow_count_.fetch_sub(removed, std::memory_order_release);
+            if (overflow_count_.load(std::memory_order_acquire) != 0)
                 any_live = true;
         }
         while (to_free) {
@@ -742,8 +891,7 @@ namespace fast_task {
                     t;
                     t = t->wheel_next.load(std::memory_order_acquire))
                     ++n;
-        if (has_overflow_.load(std::memory_order_relaxed))
-            n += overflow_.size_approx();
+        n += overflow_count_.load(std::memory_order_acquire);
         return n;
     }
 } // namespace fast_task

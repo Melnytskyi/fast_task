@@ -104,6 +104,8 @@ namespace fast_task {
 
     private:
         static constexpr uint32_t CLEANING_BIT = 1u << 31;
+        static constexpr uint32_t WAITER_BIT = 1u << 30;
+        static constexpr uint32_t ACTIVE_MASK = 0x3FFFFFFFu;
 
         std::atomic<tagged_node> global_stack_;
         std::atomic<size_t> global_available_{0};
@@ -179,8 +181,9 @@ namespace fast_task {
             if (target > cur) {
                 if (target - cur >= SLOTS && empty()) {
                     std::lock_guard guard(wheel_lock_);
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
                     if (empty()) {
-                        current_tick_.store(target, std::memory_order_release);
+                        current_tick_.store(target, std::memory_order_seq_cst);
                         cur = target;
                     }
                 }
@@ -211,46 +214,70 @@ namespace fast_task {
 
         template <typename F>
         void clear(F&& handler) {
-            for (size_t level = 0; level < LEVELS; ++level) {
-                for (size_t slot = 0; slot < SLOTS; ++slot) {
-                    timing* t = nullptr;
-                    {
-                        std::lock_guard guard(wheel_lock_);
-                        t = slots_[level][slot].exchange(nullptr, std::memory_order_acq_rel);
-                    }
-                    while (t) {
-                        timing* next =
-                            t->wheel_next.load(std::memory_order_relaxed);
-                        t->wheel_next.store(nullptr, std::memory_order_relaxed);
-                        if (!t->get_is_canceled())
-                            handler(*t);
-                        deallocate_node(t);
-                        t = next;
-                    }
-                }
-            }
-
-            timing* batch[256];
-            size_t n;
-            while ((n = overflow_.try_dequeue_bulk(batch, 256)) > 0) {
-                for (size_t i = 0; i < n; ++i) {
-                    if (!batch[i]->get_is_canceled())
-                        handler(*batch[i]);
-                    deallocate_node(batch[i]);
-                }
-            }
-            has_overflow_.store(false, std::memory_order_release);
+            timing* collected_head = nullptr;
+            timing* collected_tail = nullptr;
+            auto append_collected = [&](timing* t) noexcept {
+                t->wheel_next.store(nullptr, std::memory_order_relaxed);
+                if (!collected_head)
+                    collected_head = t;
+                else
+                    collected_tail->wheel_next.store(t, std::memory_order_relaxed);
+                collected_tail = t;
+            };
 
             {
-                std::lock_guard guard(wheel_lock_);
-                for (auto& word : level0_occupancy_)
-                    word.store(0, std::memory_order_relaxed);
-                for (auto& level : overdue_mask_)
-                    for (auto& word : level)
-                        word.store(0, std::memory_order_relaxed);
+                begin_clear();
+                struct clear_gate_guard {
+                    hashed_timing_wheel& self;
+                    ~clear_gate_guard() noexcept { self.end_clear(); }
+                } clear_guard{*this};
 
-                epoch_ = fast_task::clock::now();
-                current_tick_.store(0, std::memory_order_release);
+                {
+                    std::lock_guard guard(wheel_lock_);
+                    for (size_t level = 0; level < LEVELS; ++level) {
+                        for (size_t slot = 0; slot < SLOTS; ++slot) {
+                            timing* t = slots_[level][slot].exchange(nullptr, std::memory_order_acq_rel);
+                            while (t) {
+                                timing* next = t->wheel_next.load(std::memory_order_relaxed);
+                                append_collected(t);
+                                t = next;
+                            }
+                        }
+                    }
+                    for (auto& level : level_occupancy_)
+                        for (auto& word : level)
+                            word.store(0, std::memory_order_relaxed);
+                    for (auto& level : overdue_mask_)
+                        for (auto& word : level)
+                            word.store(0, std::memory_order_relaxed);
+
+                    const uint64_t now_ticks = to_ticks(fast_task::clock::now());
+                    const uint64_t cur = current_tick_.load(std::memory_order_acquire);
+                    if (now_ticks > cur)
+                        current_tick_.store(now_ticks, std::memory_order_release);
+                }
+
+                timing* batch[256];
+                size_t n;
+                size_t drained = 0;
+                while ((n = overflow_.try_dequeue_bulk(batch, 256)) > 0) {
+                    drained += n;
+                    for (size_t i = 0; i < n; ++i) {
+                        batch[i]->set_is_overflow(false);
+                        append_collected(batch[i]);
+                    }
+                }
+                if (drained != 0)
+                    overflow_count_.fetch_sub(drained, std::memory_order_release);
+            }
+
+            while (collected_head) {
+                timing* next = collected_head->wheel_next.load(std::memory_order_relaxed);
+                collected_head->wheel_next.store(nullptr, std::memory_order_relaxed);
+                if (!collected_head->get_is_canceled())
+                    handler(*collected_head);
+                deallocate_node(collected_head);
+                collected_head = next;
             }
         }
 
@@ -261,15 +288,26 @@ namespace fast_task {
 
         std::atomic<timing*> slots_[LEVELS][SLOTS];
 
-        std::atomic<uint64_t> level0_occupancy_[OCCUPANCY_WORDS];
+        std::atomic<uint64_t> level_occupancy_[LEVELS][OCCUPANCY_WORDS];
 
         std::atomic<uint64_t> overdue_mask_[LEVELS][OCCUPANCY_WORDS];
 
         std::atomic<uint64_t> current_tick_{0};
-        fast_task::time_point epoch_;
+        std::atomic<size_t> total_nodes_{0};
+        std::atomic<uint32_t> insert_gate_{0};
+        const fast_task::time_point epoch_;
+
+        static constexpr uint32_t INSERT_CLEAR_BIT = 1u << 31;
+        static constexpr uint32_t INSERT_WAITER_BIT = 1u << 30;
+        static constexpr uint32_t INSERT_ACTIVE_MASK = 0x3FFFFFFFu;
+
+        void acquire_insert_gate() noexcept;
+        void release_insert_gate() noexcept;
+        void begin_clear() noexcept;
+        void end_clear() noexcept;
 
         moodycamel::ConcurrentQueue<timing*> overflow_;
-        std::atomic<bool> has_overflow_{false};
+        std::atomic<size_t> overflow_count_{0};
 
         static size_t slot_of(uint64_t tick, size_t level);
         static uint64_t ticks_per_level(size_t level);
@@ -316,10 +354,9 @@ namespace fast_task {
             timing* chain = nullptr;
             {
                 std::lock_guard guard(wheel_lock_);
-                if (level == 0)
-                    level0_occupancy_[slot >> 6].fetch_and(
-                        ~(uint64_t(1) << (slot & (64 - 1))), std::memory_order_acq_rel
-                    );
+                level_occupancy_[level][slot >> 6].fetch_and(
+                    ~(uint64_t(1) << (slot & (64 - 1))), std::memory_order_acq_rel
+                );
                 chain = slots_[level][slot].exchange(nullptr, std::memory_order_acq_rel);
             }
             const uint64_t cur = current_tick_.load(std::memory_order_acquire);
@@ -335,8 +372,13 @@ namespace fast_task {
                     const uint64_t delta = chain->wait_ticks - cur;
                     if (delta >= MAX_TICK_RANGE) {
                         chain->set_is_overflow(true);
-                        overflow_.enqueue(chain);
-                        has_overflow_.store(true, std::memory_order_release);
+                        overflow_count_.fetch_add(1, std::memory_order_acq_rel);
+                        try {
+                            overflow_.enqueue(chain);
+                        } catch (...) {
+                            overflow_count_.fetch_sub(1, std::memory_order_release);
+                            throw;
+                        }
                     } else {
                         size_t target_level = 0;
                         while (target_level + 1 < LEVELS && delta >= ticks_per_level(target_level + 1))
@@ -353,7 +395,7 @@ namespace fast_task {
             timing* chain = nullptr;
             {
                 std::lock_guard guard(wheel_lock_);
-                level0_occupancy_[slot >> 6].fetch_and(
+                level_occupancy_[0][slot >> 6].fetch_and(
                     ~(uint64_t(1) << (slot & 63)), std::memory_order_acq_rel
                 );
                 chain = slots_[0][slot].exchange(nullptr, std::memory_order_acq_rel);
@@ -371,19 +413,21 @@ namespace fast_task {
 
         template <typename F>
         void drain_expired_overflow(fast_task::time_point now, F& handler) {
-            if (!has_overflow_.exchange(false, std::memory_order_acq_rel))
+            if (overflow_count_.load(std::memory_order_acquire) == 0)
                 return;
 
             constexpr size_t BATCH = 256;
             timing* batch[BATCH];
             std::vector<timing*> requeue;
             size_t n;
+            size_t removed = 0;
 
             while ((n = overflow_.try_dequeue_bulk(batch, BATCH)) > 0) {
                 for (size_t i = 0; i < n; ++i) {
                     timing* t = batch[i];
                     if (t->get_is_canceled()) {
                         deallocate_node(t);
+                        ++removed;
                         continue;
                     }
 
@@ -392,19 +436,20 @@ namespace fast_task {
                         t->set_is_overflow(false);
                         handler(*t);
                         deallocate_node(t);
+                        ++removed;
                     } else
                         requeue.push_back(t);
                 }
             }
 
-            if (!requeue.empty()) {
+            if (!requeue.empty())
                 overflow_.enqueue_bulk(requeue.data(), requeue.size());
-                has_overflow_.store(true, std::memory_order_release);
-            }
+            if (removed != 0)
+                overflow_count_.fetch_sub(removed, std::memory_order_release);
         }
 
         static timing* allocate_node();
-        static void deallocate_node(timing* t);
+        void deallocate_node(timing* t);
     };
 
 } // namespace fast_task

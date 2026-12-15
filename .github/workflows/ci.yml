@@ -90,6 +90,15 @@ jobs:
       - name: Check scheduler layer includes
         run: bash scripts/check_layers.sh
 
+      - name: Configure without PkgConfig smoke check
+        if: matrix.config == 'Debug'
+        run: >
+          cmake -B build-nopkg -G Ninja
+          -DCMAKE_BUILD_TYPE=Debug
+          -DCMAKE_DISABLE_FIND_PACKAGE_PkgConfig=ON
+          -DFAST_TASK_BUILD_TESTS=OFF
+          -DFAST_TASK_DISABLE_IO_TESTS=ON
+
       - name: Configure CMake
         run: >
           cmake -B build -G Ninja
@@ -103,6 +112,31 @@ jobs:
 
       - name: Test
         run: ctest --test-dir build --parallel 4 --timeout 60 --output-on-failure
+
+      - name: Verify install + find_package consumer
+        if: matrix.config == 'Debug' || matrix.config == 'Shared'
+        run: |
+          cmake --install build --prefix "$PWD/install-prefix"
+          mkdir -p consumer-smoke && cat > consumer-smoke/CMakeLists.txt << 'EOF'
+          cmake_minimum_required(VERSION 3.20)
+          project(fast_task_consumer LANGUAGES CXX)
+          set(CMAKE_CXX_STANDARD 20)
+          find_package(fast_task CONFIG REQUIRED)
+          add_executable(consumer main.cpp)
+          target_link_libraries(consumer PRIVATE fast_task::fast_task)
+          EOF
+          cat > consumer-smoke/main.cpp << 'EOF'
+          #include <fast_task.hpp>
+          #include <cassert>
+          int main() {
+              assert(fast_task::abi_version() == FAST_TASK_ABI_VERSION);
+              auto f = fast_task::future<int>::start([] { return 42; });
+              return (f->get() == 42) ? 0 : 1;
+          }
+          EOF
+          cmake -S consumer-smoke -B consumer-build -G Ninja -DCMAKE_PREFIX_PATH="$PWD/install-prefix"
+          cmake --build consumer-build
+          timeout 30 ./consumer-build/consumer
 
   windows:
     name: Windows (${{ matrix.arch }} / ${{ matrix.config }})

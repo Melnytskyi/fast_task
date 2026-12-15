@@ -22,6 +22,7 @@
 #include <vector>
 
 #include <tasks/io/linux/linux_state.hpp>
+#include <tasks/util/log.hpp>
 
 namespace fast_task::io::detail {
     namespace {
@@ -101,7 +102,9 @@ namespace fast_task::io::detail {
             }
 
             bool has_ready_work() noexcept override;
+            bool poll_impl(int timeout_ms, bool allow_when_stopped);
             bool poll(int timeout_ms) override;
+            bool poll_one_for_cancel() noexcept override;
             void shutdown_drain() noexcept override;
             void submit(io_request* handle, bool allow_spawn, bool is_resubmit) override;
             void cleanup_fd(int fd) noexcept override;
@@ -111,15 +114,19 @@ namespace fast_task::io::detail {
         void complete_epoll_handle(io_request* h, int32_t res, uint32_t flags) noexcept {
             if (!h)
                 return;
+            completing_request_guard comp_guard(h);
             op_finish_guard finish_guard;
             const auto& req = linux_io_access::data(h);
             auto cb = linux_io_access::callback(h);
             if (req.opcode == operations::async_cancel || !cb) {
+                finish_guard.release();
+                on_io_op_finished();
                 h->mark_completed();
                 return;
             }
+            finish_guard.release();
+            on_io_op_finished();
             try {
-                completing_request_guard comp_guard(h);
                 cb(h, res, flags);
             } catch (...) {
                 h->mark_completed();
@@ -160,7 +167,86 @@ namespace fast_task::io::detail {
             return it != st.fd_map.end() ? it->second.epoch : 0;
         }
 
-        void detach_fd_locked(epoll_reactor_state& st, int fd, std::vector<io_request*>& dangling) {
+        struct detached_fd_slots {
+            io_request* read_h = nullptr;
+            io_request* write_h = nullptr;
+            io_request* poll_h = nullptr;
+            std::vector<io_request*> extra_reads;
+            std::vector<io_request*> extra_writes;
+            std::vector<io_request*> extra_polls;
+        };
+
+        void extract_slot_noexcept(fd_epoll_slot& slot, detached_fd_slots& out) noexcept {
+            if (slot.read_handle) {
+                out.read_h = slot.read_handle;
+                slot.read_handle = nullptr;
+            }
+            if (slot.write_handle) {
+                out.write_h = slot.write_handle;
+                slot.write_handle = nullptr;
+            }
+            if (slot.poll_handle) {
+                out.poll_h = slot.poll_handle;
+                slot.poll_handle = nullptr;
+                slot.poll_events = 0;
+            }
+            if (!slot.extra_reads.empty()) {
+                if (out.extra_reads.empty())
+                    out.extra_reads = std::move(slot.extra_reads);
+                else {
+                    try {
+                        out.extra_reads.insert(out.extra_reads.end(), slot.extra_reads.begin(), slot.extra_reads.end());
+                        slot.extra_reads.clear();
+                    } catch (...) {
+                        for (auto* r : slot.extra_reads)
+                            linux_io_access::cancel_requested(r).store(true, std::memory_order_release);
+                    }
+                }
+            }
+            if (!slot.extra_writes.empty()) {
+                if (out.extra_writes.empty())
+                    out.extra_writes = std::move(slot.extra_writes);
+                else {
+                    try {
+                        out.extra_writes.insert(out.extra_writes.end(), slot.extra_writes.begin(), slot.extra_writes.end());
+                        slot.extra_writes.clear();
+                    } catch (...) {
+                        for (auto* w : slot.extra_writes)
+                            linux_io_access::cancel_requested(w).store(true, std::memory_order_release);
+                    }
+                }
+            }
+            if (!slot.extra_polls.empty()) {
+                if (out.extra_polls.empty())
+                    out.extra_polls = std::move(slot.extra_polls);
+                else {
+                    try {
+                        out.extra_polls.insert(out.extra_polls.end(), slot.extra_polls.begin(), slot.extra_polls.end());
+                        slot.extra_polls.clear();
+                    } catch (...) {
+                        for (auto* p : slot.extra_polls)
+                            linux_io_access::cancel_requested(p).store(true, std::memory_order_release);
+                    }
+                }
+            }
+        }
+
+        void complete_detached_slots(const detached_fd_slots& out, int32_t res) noexcept {
+            if (out.read_h)
+                complete_epoll_handle(out.read_h, res, 0);
+            if (out.write_h)
+                complete_epoll_handle(out.write_h, res, 0);
+            if (out.poll_h)
+                complete_epoll_handle(out.poll_h, res, 0);
+            for (auto* h : out.extra_reads)
+                complete_epoll_handle(h, res, 0);
+            for (auto* h : out.extra_writes)
+                complete_epoll_handle(h, res, 0);
+            for (auto* h : out.extra_polls)
+                complete_epoll_handle(h, res, 0);
+        }
+
+        void detach_fd_locked(epoll_reactor_state& st, int fd, detached_fd_slots& out) {
             if (fd < 0)
                 return;
             fd_epoll_slot* slot = get_fd_slot(st, fd, true);
@@ -172,25 +258,21 @@ namespace fast_task::io::detail {
                 slot->in_epfd = false;
                 slot->armed_mask = 0;
             }
-            if (slot->read_handle) {
-                dangling.push_back(slot->read_handle);
-                slot->read_handle = nullptr;
+            extract_slot_noexcept(*slot, out);
+        }
+
+        void detach_existing_fd_locked(epoll_reactor_state& st, int fd, detached_fd_slots& out) noexcept {
+            if (fd < 0)
+                return;
+            if (fd_epoll_slot* slot = get_fd_slot(st, fd, false)) {
+                ++slot->epoch;
+                if (slot->in_epfd && st.epfd >= 0) {
+                    ::epoll_ctl(st.epfd, EPOLL_CTL_DEL, fd, nullptr);
+                    slot->in_epfd = false;
+                    slot->armed_mask = 0;
+                }
+                extract_slot_noexcept(*slot, out);
             }
-            if (slot->write_handle) {
-                dangling.push_back(slot->write_handle);
-                slot->write_handle = nullptr;
-            }
-            if (slot->poll_handle) {
-                dangling.push_back(slot->poll_handle);
-                slot->poll_handle = nullptr;
-                slot->poll_events = 0;
-            }
-            dangling.insert(dangling.end(), slot->extra_reads.begin(), slot->extra_reads.end());
-            slot->extra_reads.clear();
-            dangling.insert(dangling.end(), slot->extra_writes.begin(), slot->extra_writes.end());
-            slot->extra_writes.clear();
-            dangling.insert(dangling.end(), slot->extra_polls.begin(), slot->extra_polls.end());
-            slot->extra_polls.clear();
         }
 
         uint32_t poll_mask_to_epoll(short mask) noexcept {
@@ -684,17 +766,21 @@ namespace fast_task::io::detail {
 
         void handle_close_epoll(epoll_reactor_state& st, io_request* h) {
             const int fd = linux_io_access::data(h).fd;
-            std::vector<io_request*> dangling;
+            detached_fd_slots dangling;
             int32_t res = 0;
             {
                 std::lock_guard<std::mutex> lk(st.epoll_fd_mtx);
-                if (fd >= 0)
-                    detach_fd_locked(st, fd, dangling);
+                if (fd >= 0) {
+                    try {
+                        detach_fd_locked(st, fd, dangling);
+                    } catch (...) {
+                        detach_existing_fd_locked(st, fd, dangling);
+                    }
+                }
                 const int rc = (fd >= 0) ? ::close(fd) : -1;
                 res = (rc == 0) ? 0 : -(fd >= 0 ? errno : EBADF);
             }
-            for (auto* dh : dangling)
-                complete_epoll_handle(dh, -ECANCELED, 0);
+            complete_detached_slots(dangling, -ECANCELED);
             complete_epoll_handle(h, res, 0);
         }
 
@@ -773,38 +859,8 @@ namespace fast_task::io::detail {
             complete_epoll_handle(cancel_req, 0, 0);
         }
 
-        void fail_slot_on_epoll_error_locked(epoll_reactor_state& st, int fd, fd_epoll_slot& slot, int err, std::vector<pending_done>& completed) {
-            const size_t needed =
-                (slot.read_handle ? 1u : 0u) +
-                (slot.write_handle ? 1u : 0u) +
-                (slot.poll_handle ? 1u : 0u) +
-                slot.extra_reads.size() +
-                slot.extra_writes.size() +
-                slot.extra_polls.size();
-            completed.reserve(completed.size() + needed);
-
-            if (slot.read_handle) {
-                completed.push_back({slot.read_handle, -err});
-                slot.read_handle = nullptr;
-            }
-            if (slot.write_handle) {
-                completed.push_back({slot.write_handle, -err});
-                slot.write_handle = nullptr;
-            }
-            if (slot.poll_handle) {
-                completed.push_back({slot.poll_handle, -err});
-                slot.poll_handle = nullptr;
-                slot.poll_events = 0;
-            }
-            for (auto* fh : slot.extra_reads)
-                completed.push_back({fh, -err});
-            slot.extra_reads.clear();
-            for (auto* fh : slot.extra_writes)
-                completed.push_back({fh, -err});
-            slot.extra_writes.clear();
-            for (auto* fh : slot.extra_polls)
-                completed.push_back({fh, -err});
-            slot.extra_polls.clear();
+        void fail_slot_on_epoll_error_locked(epoll_reactor_state& st, int fd, fd_epoll_slot& slot, detached_fd_slots& out) noexcept {
+            extract_slot_noexcept(slot, out);
             slot.in_epfd = false;
             slot.armed_mask = 0;
             erase_fd_slot_if_empty(st, fd, slot);
@@ -814,7 +870,7 @@ namespace fast_task::io::detail {
             io_request* handles[256];
             size_t count;
             bool any = false;
-            std::vector<pending_done> completed;
+            pending_done completed[256];
             while ((count = st.queue.try_dequeue_bulk(handles, 256)) > 0) {
                 any = true;
                 st.pending_submissions.fetch_sub(static_cast<uint32_t>(count), std::memory_order_acq_rel);
@@ -832,7 +888,9 @@ namespace fast_task::io::detail {
                         ++idx;
                         continue;
                     }
-                    completed.clear();
+                    size_t completed_count = 0;
+                    detached_fd_slots err_slots;
+                    int32_t err_code = 0;
                     std::size_t failed_at = count;
                     bool failed_oom = false;
                     {
@@ -853,14 +911,12 @@ namespace fast_task::io::detail {
                                 const int fd = req.fd;
                                 if (req.opcode != operations::nop &&
                                     linux_io_access::cancel_requested(h).load(std::memory_order_acquire)) {
-                                    completed.reserve(completed.size() + 1);
-                                    completed.push_back({h, -ECANCELED});
+                                    completed[completed_count++] = {h, -ECANCELED};
                                     continue;
                                 }
                                 if (req.opcode != operations::nop && fd >= 0 &&
                                     get_fd_epoch_locked(st, fd) != linux_io_access::fd_epoch(h)) {
-                                    completed.reserve(completed.size() + 1);
-                                    completed.push_back({h, -ECANCELED});
+                                    completed[completed_count++] = {h, -ECANCELED};
                                     continue;
                                 }
 
@@ -868,15 +924,13 @@ namespace fast_task::io::detail {
                                 uint32_t poll_mask = 0;
                                 const op_status status = try_execute_socket_op(h, res, poll_mask);
                                 if (status == op_status::done) {
-                                    completed.reserve(completed.size() + 1);
-                                    completed.push_back({h, res});
+                                    completed[completed_count++] = {h, res};
                                     continue;
                                 }
 
                                 fd_epoll_slot* slot = get_fd_slot(st, fd, true);
                                 if (!slot) {
-                                    completed.reserve(completed.size() + 1);
-                                    completed.push_back({h, -EBADF});
+                                    completed[completed_count++] = {h, -EBADF};
                                     continue;
                                 }
                                 active_slot = slot;
@@ -906,8 +960,11 @@ namespace fast_task::io::detail {
                                         inserted = inserted_kind::poll_extra;
                                     }
                                 }
-                                if (const int err = sync_fd_epoll(st, fd, *slot); err != 0)
-                                    fail_slot_on_epoll_error_locked(st, fd, *slot, err, completed);
+                                if (const int err = sync_fd_epoll(st, fd, *slot); err != 0) {
+                                    err_code = -err;
+                                    fail_slot_on_epoll_error_locked(st, fd, *slot, err_slots);
+                                    break;
+                                }
                             } catch (...) {
                                 if (active_slot) {
                                     switch (inserted) {
@@ -947,8 +1004,10 @@ namespace fast_task::io::detail {
                             }
                         }
                     }
-                    for (const auto& item : completed)
-                        complete_epoll_handle(item.h, item.res, 0);
+                    for (size_t i = 0; i < completed_count; ++i)
+                        complete_epoll_handle(completed[i].h, completed[i].res, 0);
+                    if (err_code != 0)
+                        complete_detached_slots(err_slots, err_code);
                     if (failed_oom) {
                         for (std::size_t rem = failed_at; rem < count; ++rem)
                             complete_epoll_handle(handles[rem], -ENOMEM, 0);
@@ -961,7 +1020,10 @@ namespace fast_task::io::detail {
 
         void dispatch_epoll_event(epoll_reactor_state& st, const epoll_event& ev) {
             const int fd = static_cast<int>(ev.data.u64);
-            std::vector<pending_done> completed;
+            pending_done stack_done[3]{};
+            size_t stack_count = 0;
+            detached_fd_slots err_slots;
+            int32_t err_code = 0;
             {
                 std::lock_guard<std::mutex> lk(st.epoll_fd_mtx);
                 fd_epoll_slot* slot = get_fd_slot(st, fd, false);
@@ -980,7 +1042,7 @@ namespace fast_task::io::detail {
                             slot->read_handle = slot->extra_reads.front();
                             slot->extra_reads.erase(slot->extra_reads.begin());
                         }
-                        completed.push_back({rh, res});
+                        stack_done[stack_count++] = {rh, res};
                     }
                 }
 
@@ -994,7 +1056,7 @@ namespace fast_task::io::detail {
                             slot->write_handle = slot->extra_writes.front();
                             slot->extra_writes.erase(slot->extra_writes.begin());
                         }
-                        completed.push_back({wh, res});
+                        stack_done[stack_count++] = {wh, res};
                     }
                 }
 
@@ -1010,15 +1072,26 @@ namespace fast_task::io::detail {
                     const int32_t poll_res = linux_io_access::cancel_requested(ph).load(std::memory_order_acquire)
                                                  ? -ECANCELED
                                                  : epoll_to_poll_mask(ev.events);
-                    completed.push_back({ph, poll_res});
+                    stack_done[stack_count++] = {ph, poll_res};
                 }
 
-                if (const int err = sync_fd_epoll(st, fd, *slot); err != 0)
-                    fail_slot_on_epoll_error_locked(st, fd, *slot, err, completed);
+                try {
+                    if (const int err = sync_fd_epoll(st, fd, *slot); err != 0) {
+                        err_code = -err;
+                        detach_existing_fd_locked(st, fd, err_slots);
+                        erase_fd_slot_if_empty(st, fd, *slot);
+                    }
+                } catch (...) {
+                    err_code = -ENOMEM;
+                    detach_existing_fd_locked(st, fd, err_slots);
+                    erase_fd_slot_if_empty(st, fd, *slot);
+                }
             }
 
-            for (const auto& item : completed)
-                complete_epoll_handle(item.h, item.res, 0);
+            for (size_t i = 0; i < stack_count; ++i)
+                complete_epoll_handle(stack_done[i].h, stack_done[i].res, 0);
+            if (err_code != 0)
+                complete_detached_slots(err_slots, err_code);
         }
 
         bool epoll_reactor_state::has_ready_work() noexcept {
@@ -1027,8 +1100,8 @@ namespace fast_task::io::detail {
             return file_pool.ready_completions.load(std::memory_order_acquire) != 0;
         }
 
-        bool epoll_reactor_state::poll(int timeout_ms) {
-            if (epfd < 0 || reactor_context().stopped.load(std::memory_order_acquire))
+        bool epoll_reactor_state::poll_impl(int timeout_ms, bool allow_when_stopped) {
+            if (epfd < 0 || (!allow_when_stopped && reactor_context().stopped.load(std::memory_order_acquire)))
                 return false;
             bool progressed = false;
             while (build_submissions_epoll(*this) || file_pool_drain_completions(file_pool, &complete_epoll_handle))
@@ -1036,7 +1109,7 @@ namespace fast_task::io::detail {
 
             int wait_ms = progressed ? 0 : timeout_ms;
             for (;;) {
-                if (reactor_context().stopped.load(std::memory_order_acquire))
+                if (!allow_when_stopped && reactor_context().stopped.load(std::memory_order_acquire))
                     break;
                 epoll_event events[64];
                 const int n = ::epoll_wait(epfd, events, 64, wait_ms);
@@ -1074,6 +1147,18 @@ namespace fast_task::io::detail {
                 wait_ms = 0;
             }
             return progressed;
+        }
+
+        bool epoll_reactor_state::poll(int timeout_ms) {
+            return poll_impl(timeout_ms, false);
+        }
+
+        bool epoll_reactor_state::poll_one_for_cancel() noexcept {
+            try {
+                return poll_impl(1, true);
+            } catch (...) {
+                return false;
+            }
         }
 
         void epoll_reactor_state::shutdown_drain() noexcept {
@@ -1183,7 +1268,7 @@ namespace fast_task::io::detail {
             auto& req = linux_io_access::data(handle);
             if (!is_resubmit && req.opcode != operations::async_cancel)
                 linux_io_access::cancel_requested(handle).store(false, std::memory_order_relaxed);
-            linux_io_access::io_in_flight(handle).store(true, std::memory_order_release);
+            linux_io_access::mark_in_flight(handle);
             on_io_op_started();
 
             if (req.opcode != operations::async_cancel &&
@@ -1199,7 +1284,7 @@ namespace fast_task::io::detail {
                     file_pool_submit(*this, file_pool, handle);
                 } catch (...) {
                     on_io_op_finished();
-                    linux_io_access::io_in_flight(handle).store(false, std::memory_order_release);
+                    linux_io_access::clear_in_flight(handle);
                     throw;
                 }
                 if (allow_spawn)
@@ -1215,7 +1300,7 @@ namespace fast_task::io::detail {
             } catch (...) {
                 pending_submissions.fetch_sub(1, std::memory_order_release);
                 on_io_op_finished();
-                linux_io_access::io_in_flight(handle).store(false, std::memory_order_release);
+                linux_io_access::clear_in_flight(handle);
                 throw;
             }
 
@@ -1235,15 +1320,21 @@ namespace fast_task::io::detail {
         void epoll_reactor_state::cleanup_fd(int fd) noexcept {
             if (fd < 0)
                 return;
-            std::vector<io_request*> dangling;
+            detached_fd_slots slot_dangling;
             {
                 std::lock_guard<std::mutex> lk(epoll_fd_mtx);
                 if (epfd < 0)
                     return;
-                detach_fd_locked(*this, fd, dangling);
+                try {
+                    detach_fd_locked(*this, fd, slot_dangling);
+                } catch (...) {
+                    detach_existing_fd_locked(*this, fd, slot_dangling);
+                }
             }
-            file_pool_cancel_fd(file_pool, fd, dangling);
-            for (auto* dh : dangling)
+            complete_detached_slots(slot_dangling, -ECANCELED);
+            std::vector<io_request*> file_dangling;
+            file_pool_cancel_fd(file_pool, fd, file_dangling);
+            for (auto* dh : file_dangling)
                 complete_epoll_handle(dh, -ECANCELED, 0);
         }
     }
@@ -1252,7 +1343,12 @@ namespace fast_task::io::detail {
         const int epfd = ::epoll_create1(EPOLL_CLOEXEC);
         if (epfd < 0) {
             out_err = errno;
-            std::fprintf(stderr, "fast_task: epoll_create1 failed: %s\n", std::strerror(out_err));
+            fast_task::detail::log_printf(
+                fast_task::log_level::error,
+                "io/epoll",
+                "epoll_create1 failed: %s",
+                std::strerror(out_err)
+            );
             return nullptr;
         }
         if (wakeup_eventfd >= 0) {
@@ -1262,7 +1358,12 @@ namespace fast_task::io::detail {
             if (::epoll_ctl(epfd, EPOLL_CTL_ADD, wakeup_eventfd, &ev) < 0) {
                 out_err = errno;
                 ::close(epfd);
-                std::fprintf(stderr, "fast_task: epoll_ctl wakeup_eventfd failed: %s\n", std::strerror(out_err));
+                fast_task::detail::log_printf(
+                    fast_task::log_level::error,
+                    "io/epoll",
+                    "epoll_ctl wakeup_eventfd failed: %s",
+                    std::strerror(out_err)
+                );
                 return nullptr;
             }
         }

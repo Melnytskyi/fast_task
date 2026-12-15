@@ -42,6 +42,8 @@ namespace fast_task {
 
     private:
         static constexpr uint32_t CLEANING_BIT = 1u << 31;
+        static constexpr uint32_t WAITER_BIT = 1u << 30;
+        static constexpr uint32_t ACTIVE_MASK = 0x3FFFFFFFu;
 
         std::atomic<tagged_node> global_stack_;
         std::atomic<size_t> global_available_{0};

@@ -16,8 +16,11 @@ namespace fast_task {
     }
 
     void threads_manager::count_thread_exit() noexcept {
-        fast_task::lock_guard lock(glob.no_tasks.guard);
         thread_count_.fetch_sub(1, std::memory_order_acq_rel);
-        glob.shutdown.notifier.notify_all();
+        glob.shutdown.lifecycle_wait.bump();
+    }
+
+    void threads_manager::notify_shutdown_lifecycle() noexcept {
+        glob.shutdown.lifecycle_wait.bump();
     }
 }

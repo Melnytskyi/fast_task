@@ -158,13 +158,13 @@ namespace fast_task {
         return false;
     }
 
-    void condition_variable::callback([[maybe_unused]] fast_task::unique_lock<mutex>&, const task& task) {
-        struct FT_API_LOCAL redefine_start_callback : public to_start_override {
+    namespace {
+        struct FT_API_LOCAL cv_start_callback : public to_start_override {
             enter_state state;
 
-            redefine_start_callback() {}
+            cv_start_callback() = default;
 
-            virtual void callback(task_object* cb) {
+            virtual void callback(task_object* cb) override {
                 cb->on_start_override.store(nullptr, std::memory_order_release);
                 auto* on_start = cb->vtable->on_start;
                 void* user_data = cb->user_data();
@@ -172,128 +172,64 @@ namespace fast_task {
                 on_start(user_data);
             }
 
-            virtual void on_destruct(to_start_override* self) {
+            virtual void on_destruct(to_start_override* self) override {
                 delete self;
             }
 
-            virtual ~redefine_start_callback() = default;
+            virtual ~cv_start_callback() = default;
         };
 
-        auto& td = get_data(task);
-        {
-            const uint64_t cur = td.control.load(std::memory_order_acquire);
-            const auto st = task_object::extract_status(cur);
-            if (st == task_object::status_e::running || st == task_object::status_e::ended)
-                throw std::runtime_error("Task is running or completed and cannot be registered");
-            if (st == task_object::status_e::scheduled)
-                throw std::runtime_error("Task is already in the scheduler queue");
-            if (!td.vtable || !td.vtable->on_start)
-                throw std::logic_error("condition_variable::callback requires the on_start callback to be set");
-        }
+        void register_cv_callback(std::atomic_uint8_t& address, const task& task) {
+            auto& td = get_data(task);
+            {
+                const uint64_t cur = td.control.load(std::memory_order_acquire);
+                const auto st = task_object::extract_status(cur);
+                if (st == task_object::status_e::running ||
+                    st == task_object::status_e::ended ||
+                    st == task_object::status_e::cancelling)
+                    throw std::runtime_error("Task is running or completed and cannot be registered");
+                if (st == task_object::status_e::scheduled)
+                    throw std::runtime_error("Task is already in the scheduler queue");
+                if (!td.vtable || !td.vtable->on_start)
+                    throw std::logic_error("condition_variable::callback requires the on_start callback to be set");
+            }
 
-        auto* res = new redefine_start_callback();
-        to_start_override* expected_ov = nullptr;
-        if (!td.on_start_override.compare_exchange_strong(expected_ov, res, std::memory_order_acq_rel, std::memory_order_acquire)) {
-            delete res;
-            throw std::logic_error("queue::add requires the on_start_override variable to be unset");
-        }
+            auto* res = new cv_start_callback();
+            to_start_override* expected_ov = nullptr;
+            if (!td.on_start_override.compare_exchange_strong(expected_ov, res, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                delete res;
+                throw std::logic_error("condition_variable::callback requires the on_start_override variable to be unset");
+            }
 
-        bool was_created = false;
-        uint64_t cur = td.control.load(std::memory_order_acquire);
-        for (;;) {
-            const auto st = task_object::extract_status(cur);
-            if (st == task_object::status_e::running || st == task_object::status_e::ended) {
+            bool was_created = false;
+            switch (task_schedule_for_wait(td, was_created)) {
+            case task_schedule_state::running_or_ended:
                 td.on_start_override.store(nullptr, std::memory_order_release);
                 delete res;
                 throw std::runtime_error("Task is running or completed and cannot be registered");
-            }
-            if (st == task_object::status_e::scheduled) {
+            case task_schedule_state::already_scheduled:
                 td.on_start_override.store(nullptr, std::memory_order_release);
                 delete res;
                 throw std::runtime_error("Task is already in the scheduler queue");
-            }
-            was_created = (st == task_object::status_e::created);
-            const uint64_t next = task_object::with_status(cur, task_object::status_e::scheduled);
-            if (td.control.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire))
+            case task_schedule_state::scheduled:
+            case task_schedule_state::cancelled:
                 break;
+            }
+            futex::enter_wait_on_address(
+                task,
+                &address,
+                [](void* addr, void*) { reinterpret_cast<std::atomic_uint8_t*>(addr)->store(HAS_WAITERS, std::memory_order_release); return false; },
+                res->state
+            );
         }
-        if (was_created)
-            task_mark_created(td);
-        futex::enter_wait_on_address(
-            task,
-            &address,
-            [](void* address, void*) { reinterpret_cast<std::atomic_uint8_t*>(address)->store(HAS_WAITERS, std::memory_order_release); return false; },
-            res->state
-        );
+    }
+
+    void condition_variable::callback([[maybe_unused]] fast_task::unique_lock<mutex>&, const task& task) {
+        register_cv_callback(address, task);
     }
 
     void condition_variable::callback([[maybe_unused]] std::unique_lock<mutex>&, const task& task) {
-        struct FT_API_LOCAL redefine_start_callback : public to_start_override {
-            enter_state state;
-
-            redefine_start_callback() {}
-
-            virtual void callback(task_object* cb) {
-                cb->on_start_override.store(nullptr, std::memory_order_release);
-                auto* on_start = cb->vtable->on_start;
-                void* user_data = cb->user_data();
-                delete this;
-                on_start(user_data);
-            }
-
-            virtual void on_destruct(to_start_override* self) {
-                delete self;
-            }
-
-            virtual ~redefine_start_callback() = default;
-        };
-
-        auto& td = get_data(task);
-        {
-            const uint64_t cur = td.control.load(std::memory_order_acquire);
-            const auto st = task_object::extract_status(cur);
-            if (st == task_object::status_e::running || st == task_object::status_e::ended)
-                throw std::runtime_error("Task is running or completed and cannot be registered");
-            if (st == task_object::status_e::scheduled)
-                throw std::runtime_error("Task is already in the scheduler queue");
-            if (!td.vtable || !td.vtable->on_start)
-                throw std::logic_error("condition_variable::callback requires the on_start callback to be set");
-        }
-
-        auto* res = new redefine_start_callback();
-        to_start_override* expected_ov = nullptr;
-        if (!td.on_start_override.compare_exchange_strong(expected_ov, res, std::memory_order_acq_rel, std::memory_order_acquire)) {
-            delete res;
-            throw std::logic_error("queue::add requires the on_start_override variable to be unset");
-        }
-
-        bool was_created = false;
-        uint64_t cur = td.control.load(std::memory_order_acquire);
-        for (;;) {
-            const auto st = task_object::extract_status(cur);
-            if (st == task_object::status_e::running || st == task_object::status_e::ended) {
-                td.on_start_override.store(nullptr, std::memory_order_release);
-                delete res;
-                throw std::runtime_error("Task is running or completed and cannot be registered");
-            }
-            if (st == task_object::status_e::scheduled) {
-                td.on_start_override.store(nullptr, std::memory_order_release);
-                delete res;
-                throw std::runtime_error("Task is already in the scheduler queue");
-            }
-            was_created = (st == task_object::status_e::created);
-            const uint64_t next = task_object::with_status(cur, task_object::status_e::scheduled);
-            if (td.control.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire))
-                break;
-        }
-        if (was_created)
-            task_mark_created(td);
-        futex::enter_wait_on_address(
-            task,
-            &address,
-            [](void* address, void*) { reinterpret_cast<std::atomic_uint8_t*>(address)->store(HAS_WAITERS, std::memory_order_release); return false; },
-            res->state
-        );
+        register_cv_callback(address, task);
     }
 
     namespace {

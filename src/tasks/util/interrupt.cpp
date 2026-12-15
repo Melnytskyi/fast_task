@@ -137,6 +137,7 @@ namespace fast_task {
 namespace fast_task::interrupt {
     struct handle {
         std::list<timer_handle*> await_timers;
+        std::list<std::pair<timer_handle*, ULONGLONG>> delayed_timers;
         CONDITION_VARIABLE timer_signal = CONDITION_VARIABLE_INIT;
         CONDITION_VARIABLE active_done = CONDITION_VARIABLE_INIT;
         SRWLOCK timer_signal_mutex = SRWLOCK_INIT;
@@ -217,8 +218,21 @@ namespace fast_task::interrupt {
         auto* h = static_cast<handle*>(raw);
         while (true) {
             AcquireSRWLockExclusive(&h->timer_signal_mutex);
-            while (!h->shutdown.load(std::memory_order_acquire) && h->await_timers.empty())
-                SleepConditionVariableSRW(&h->timer_signal, &h->timer_signal_mutex, INFINITE, 0);
+            for (;;) {
+                const ULONGLONG now_tick = GetTickCount64();
+                while (!h->delayed_timers.empty() && h->delayed_timers.front().second <= now_tick) {
+                    h->await_timers.push_back(h->delayed_timers.front().first);
+                    h->delayed_timers.pop_front();
+                }
+                if (h->shutdown.load(std::memory_order_acquire) || !h->await_timers.empty())
+                    break;
+                DWORD wait_ms = INFINITE;
+                if (!h->delayed_timers.empty()) {
+                    const ULONGLONG due = h->delayed_timers.front().second;
+                    wait_ms = (due > now_tick) ? static_cast<DWORD>(due - now_tick) : 0;
+                }
+                SleepConditionVariableSRW(&h->timer_signal, &h->timer_signal_mutex, wait_ms, 0);
+            }
             if (h->shutdown.load(std::memory_order_acquire)) {
                 ReleaseSRWLockExclusive(&h->timer_signal_mutex);
                 break;
@@ -271,14 +285,9 @@ namespace fast_task::interrupt {
                 }
             }
 
-            if (requeue && !h->shutdown.load(std::memory_order_acquire) && data->enabled_timers.load(std::memory_order_acquire) != 0) {
-                Sleep(1);
-            }
-
             AcquireSRWLockExclusive(&h->timer_signal_mutex);
-            if (requeue && !h->shutdown.load(std::memory_order_acquire) && data->enabled_timers.load(std::memory_order_acquire) != 0) {
-                h->await_timers.push_back(data);
-            }
+            if (requeue && !h->shutdown.load(std::memory_order_acquire) && data->enabled_timers.load(std::memory_order_acquire) != 0)
+                h->delayed_timers.emplace_back(data, GetTickCount64() + 1ULL);
             h->active_timer = nullptr;
             WakeAllConditionVariable(&h->active_done);
             ReleaseSRWLockExclusive(&h->timer_signal_mutex);
@@ -371,6 +380,12 @@ namespace fast_task::interrupt {
             h.await_timers,
             [self](fast_task::interrupt::timer_handle* _timer) {
                 return _timer == self;
+            }
+        );
+        std::erase_if(
+            h.delayed_timers,
+            [self](const auto& item) {
+                return item.first == self;
             }
         );
         while (h.active_timer == self) {
@@ -531,8 +546,14 @@ namespace fast_task::interrupt {
             return;
         if (t.enabled_timers.load(std::memory_order_acquire) == 0)
             return;
+        const long long orig_ns =
+            static_cast<long long>(t.timer_value.it_value.tv_sec) * 1000000000LL +
+            static_cast<long long>(t.timer_value.it_value.tv_usec) * 1000LL;
+        long long retry_ns = 250000LL;
+        if (orig_ns > 0 && orig_ns < retry_ns)
+            retry_ns = orig_ns;
         struct itimerspec retry_its{};
-        retry_its.it_value.tv_nsec = 1000000L; // 1 ms one-shot retry after transient block
+        retry_its.it_value.tv_nsec = static_cast<long>(retry_ns);
         timer_settime(t.timerid, 0, &retry_its, nullptr);
     }
 

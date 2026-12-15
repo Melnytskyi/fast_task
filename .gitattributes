@@ -2,10 +2,21 @@
 * text=auto eol=lf
 
 # Normalized and converts to native line endings on checkout.
-*.c text
-*.cc text
-*.cxx
-*.cpp text
-*.h text
-*.hxx text
-*.hpp text
+*.c text eol=lf
+*.cc text eol=lf
+*.cxx text eol=lf
+*.cpp text eol=lf
+*.cppm text eol=lf
+*.h text eol=lf
+*.hxx text eol=lf
+*.hpp text eol=lf
+*.S text eol=lf
+*.cmake text eol=lf
+CMakeLists.txt text eol=lf
+*.sh text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+*.asm text eol=crlf
+*.ps1 text eol=crlf

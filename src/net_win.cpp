@@ -9,9 +9,12 @@
 
     #include <chrono>
     #include <fast_task/file.hpp>
+    #include <fast_task/internal/futex.hpp>
+    #include <fast_task/interrupt.hpp>
     #include <fast_task/net.hpp>
     #include <span>
     #include <tasks/core/execution/worker.hpp>
+    #include <tasks/core/notify/driver.hpp>
     #include <tasks/core/pool/router.hpp>
     #include <tasks/core/runtime/runtime.hpp>
     #include <tasks/io/io_reactor.hpp>
@@ -249,11 +252,17 @@ namespace fast_task::net {
 
     static void wait_native_io(native_waiter& w) {
         while (!w.is_done()) {
-            if (glob.driver.driver_lock.try_lock()) {
-                std::unique_lock<fast_task::native::spin_lock> dguard(glob.driver.driver_lock, std::adopt_lock);
+            if (glob.driver.owns_driver_lock()) {
+                interrupt_unsafe_region ir;
                 if (!w.is_done())
                     io::io_reactor::poll_all(1);
-                dguard.unlock();
+            } else if (glob.driver.try_claim()) {
+                {
+                    driver_context::lock_guard dguard(glob.driver, std::adopt_lock);
+                    interrupt_unsafe_region ir;
+                    if (!w.is_done())
+                        io::io_reactor::poll_all(1);
+                }
                 if (glob.driver.driver_needed())
                     glob.driver.wake_existing_driver_no_spawn();
             } else {
@@ -263,6 +272,10 @@ namespace fast_task::net {
     }
 
     struct FT_API_LOCAL native_state : public io::io_request {
+        static constexpr uint8_t completed_done_bit = 1u;
+        static constexpr uint8_t completed_waiter_bit = 2u;
+        static constexpr uint8_t completed_armed_bit = 4u;
+
         task awaiting_task;
         int32_t* out_processed_bytes = nullptr;
         native_waiter* waiter = nullptr;
@@ -271,78 +284,113 @@ namespace fast_task::net {
         SOCKET io_sock = INVALID_SOCKET;
         std::atomic<HANDLE> cancel_handle{INVALID_HANDLE_VALUE};
         std::atomic<uint8_t> cb_phase{0}; // 0=idle/armed, 1=callback_running, 2=dtor_cancelling, 3=done
-        std::atomic<bool> completed{false};
+        std::atomic<uint8_t> completed{0};
         std::atomic<bool> cancelled{false};
 
         native_state(io::io_callback cb)
             : io::io_request(cb) {
         }
 
+        static void release_completed_waiter_bit(void* addr, size_t, bool has_remaining) noexcept {
+            auto& st = *reinterpret_cast<std::atomic<uint8_t>*>(addr);
+            if (has_remaining)
+                st.fetch_or(completed_waiter_bit, std::memory_order_release);
+            else
+                st.fetch_and(static_cast<uint8_t>(~completed_waiter_bit), std::memory_order_release);
+        }
+
+        static bool check_completed_done(void* addr, void*) noexcept {
+            auto& st = *reinterpret_cast<std::atomic<uint8_t>*>(addr);
+            uint8_t cur = st.load(std::memory_order_acquire);
+            for (;;) {
+                if ((cur & completed_done_bit) != 0)
+                    return true;
+                if ((cur & completed_waiter_bit) != 0)
+                    return false;
+                if (st.compare_exchange_weak(
+                        cur,
+                        static_cast<uint8_t>(cur | completed_waiter_bit),
+                        std::memory_order_acq_rel,
+                        std::memory_order_acquire
+                    ))
+                    return false;
+            }
+        }
+
+        bool is_completed() const noexcept {
+            return (completed.load(std::memory_order_acquire) & completed_done_bit) != 0;
+        }
+
+        void signal_completed() noexcept {
+            const uint8_t prev = completed.fetch_or(completed_done_bit, std::memory_order_acq_rel);
+            if ((prev & completed_waiter_bit) != 0)
+                futex::wake_on_address(&completed, &release_completed_waiter_bit, SIZE_MAX);
+        }
+
         void arm_cancel(HANDLE h) noexcept {
             io_sock = reinterpret_cast<SOCKET>(h);
             cb_phase.store(0, std::memory_order_release);
+            completed.store(completed_armed_bit, std::memory_order_release);
             cancel_handle.store(h, std::memory_order_release);
+        }
+
+        void disarm_cancel_handle_only() noexcept {
+            cancel_handle.store(INVALID_HANDLE_VALUE, std::memory_order_release);
         }
 
         void disarm_cancel() noexcept {
             cancel_handle.store(INVALID_HANDLE_VALUE, std::memory_order_release);
+            signal_completed();
         }
 
         void cancel_and_wait() noexcept {
-            if (completed.load(std::memory_order_acquire))
-                return;
-            HANDLE ch = cancel_handle.load(std::memory_order_acquire);
-            if (ch == INVALID_HANDLE_VALUE)
+            const uint8_t st = completed.load(std::memory_order_acquire);
+            if ((st & completed_done_bit) != 0 || (st & completed_armed_bit) == 0)
                 return;
 
             cancelled.store(true, std::memory_order_release);
 
-            BOOL canceled_ok = FALSE;
-            DWORD cancel_err = ERROR_SUCCESS;
-            bool did_cancel_io = false;
             uint8_t expected = 0;
             if (cb_phase.compare_exchange_strong(expected, 2, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                ch = cancel_handle.load(std::memory_order_acquire);
-                if (ch != INVALID_HANDLE_VALUE && !completed.load(std::memory_order_acquire)) {
-                    canceled_ok = ::CancelIoEx(ch, &overlapped);
-                    cancel_err = canceled_ok ? ERROR_SUCCESS : ::GetLastError();
-                    did_cancel_io = true;
-                }
+                HANDLE ch = cancel_handle.load(std::memory_order_acquire);
+                if (ch != INVALID_HANDLE_VALUE && !is_completed())
+                    (void)::CancelIoEx(ch, &overlapped);
                 cb_phase.store(0, std::memory_order_release);
             }
 
-            if (io::io_reactor::is_stopped()) {
-                io::io_reactor::wait_for_shutdown_drain(this);
-                return;
-            }
-
-            const bool terminal_cancel_err =
-                did_cancel_io && !canceled_ok && (cancel_err == ERROR_INVALID_HANDLE || cancel_err == ERROR_NOT_FOUND);
-            const auto terminal_deadline =
-                std::chrono::steady_clock::now() + std::chrono::milliseconds(cancel_err == ERROR_INVALID_HANDLE ? 500 : 2000);
-
-            while (!completed.load(std::memory_order_acquire)) {
+            while (!is_completed()) {
                 if (io::io_reactor::is_stopped()) {
-                    io::io_reactor::wait_for_shutdown_drain(this);
-                    break;
-                }
-                if (glob.driver.try_claim()) {
-                    std::unique_lock<fast_task::native::spin_lock> driver_guard(glob.driver.driver_lock, std::adopt_lock);
-                    glob.driver.poll(nullptr);
-                } else {
-                    std::this_thread::yield();
-                }
-                if (completed.load(std::memory_order_acquire))
-                    break;
-                if (terminal_cancel_err &&
-                    std::chrono::steady_clock::now() >= terminal_deadline) {
-                    uint8_t claim = 0;
-                    if (cb_phase.compare_exchange_strong(claim, 3, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                        disarm_cancel();
-                        completed.store(true, std::memory_order_release);
-                        io::on_win_op_finished();
+                    if (io::io_reactor::wait_for_shutdown_drain(this) ||
+                        io::io_reactor::is_shutdown_drained())
                         break;
+                    if (glob.driver.owns_driver_lock()) {
+                        interrupt_unsafe_region ir;
+                        (void)io::io_reactor::poll_for_cancel();
+                    } else if (glob.driver.try_claim()) {
+                        driver_context::lock_guard driver_guard(glob.driver, std::adopt_lock);
+                        interrupt_unsafe_region ir;
+                        (void)io::io_reactor::poll_for_cancel();
+                    } else {
+                        std::this_thread::yield();
                     }
+                    continue;
+                }
+                if (glob.driver.owns_driver_lock()) {
+                    interrupt_unsafe_region ir;
+                    if (!is_completed())
+                        io::io_reactor::poll_all(1);
+                } else if (glob.driver.try_claim()) {
+                    driver_context::lock_guard driver_guard(glob.driver, std::adopt_lock);
+                    interrupt_unsafe_region ir;
+                    if (!is_completed())
+                        io::io_reactor::poll_all(1);
+                } else {
+                    futex::wait_on_address_until(
+                        &completed,
+                        &check_completed_done,
+                        fast_task::clock::now() + std::chrono::milliseconds(1),
+                        nullptr
+                    );
                 }
             }
         }
@@ -391,10 +439,11 @@ namespace fast_task::net {
             }
             return;
         }
-        state->disarm_cancel();
+        interrupt_unsafe_region ir;
+        state->disarm_cancel_handle_only();
         if (state->cancelled.load(std::memory_order_acquire)) {
-            state->completed.store(true, std::memory_order_release);
             state->cb_phase.store(3, std::memory_order_release);
+            state->signal_completed();
             return;
         }
         if (static_cast<ULONG_PTR>(state->overlapped.Internal) == 0) {
@@ -427,8 +476,8 @@ namespace fast_task::net {
         }
         task to_wake = std::move(state->awaiting_task);
         native_waiter* to_notify = state->waiter;
-        state->completed.store(true, std::memory_order_release);
         state->cb_phase.store(3, std::memory_order_release);
+        state->signal_completed();
         if (to_notify)
             to_notify->notify();
         if (to_wake) {

@@ -8,6 +8,7 @@
 #define FAST_TASK_UTIL_CPU_RELAX
 
 #include <atomic>
+#include <thread>
 #if defined(_MSC_VER)
     #include <intrin.h>
 #endif
@@ -25,6 +26,13 @@ namespace fast_task {
 #else
         std::atomic_signal_fence(std::memory_order_seq_cst);
 #endif
+    }
+
+    inline void spin_backoff(unsigned& spins) noexcept {
+        if (++spins < 64)
+            cpu_relax();
+        else
+            std::this_thread::yield();
     }
 }
 

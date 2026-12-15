@@ -4,8 +4,6 @@
 // (See accompanying file LICENSE or copy at
 // http://www.boost.org/LICENSE_1_0.txt)
 
-#include <chrono>
-#include <thread>
 #include <vector>
 
 #include <tasks/core/execution/task_accounting.hpp>
@@ -14,6 +12,7 @@
 #include <tasks/core/pool/pool_storage.hpp>
 #include <tasks/core/pool/router.hpp>
 #include <tasks/core/runtime/runtime.hpp>
+#include <tasks/util/log.hpp>
 
 namespace fast_task {
     void shutdown_pool(worker_pool_storage& storage, bool abort_tasks) {
@@ -31,29 +30,43 @@ namespace fast_task {
             refresh_implicit_pool();
         drop_dormant_grants(storage);
         auto retire_workers = [&storage] {
-            const uint16_t active = storage.threads.active();
+            const uint16_t active = static_cast<uint16_t>(storage.threads.active() + storage.threads.pending());
             for (uint16_t i = 0; i < active; ++i)
                 storage.ops.queue.requeue(storage, nullptr);
             wake_control(storage);
         };
 
-        auto wait_until_quiet = [](auto&& done, auto&& poke) {
-            constexpr unsigned spin_budget = 1024;
-            for (unsigned spins = 0; !done(); ++spins) {
-                if (spins < spin_budget) {
-                    std::this_thread::yield();
-                    continue;
+        auto wait_until_quiet = [&storage](auto&& done, auto&& poke, const char* phase) {
+            if (done())
+                return;
+            poke();
+            storage.threads.lifecycle_event().wait_with_diagnostics(
+                done,
+                "pool_shutdown",
+                phase,
+                [&storage, phase](const char* comp, const char*) {
+                    const auto snap = storage.threads.snapshot();
+                    fast_task::detail::log_printf(
+                        fast_task::log_level::warning,
+                        comp,
+                        "shutdown_pool('%s', idx=%u) waiting >5s on %s (active=%u, live=%u, foreign=%u, dormant=%u, b_in=%u, b_out=%u)",
+                        storage.config.name.c_str(),
+                        static_cast<unsigned>(storage.pool_index),
+                        phase,
+                        static_cast<unsigned>(snap.active),
+                        static_cast<unsigned>(snap.live),
+                        static_cast<unsigned>(snap.foreign),
+                        static_cast<unsigned>(snap.dormant),
+                        static_cast<unsigned>(snap.borrowed_in),
+                        static_cast<unsigned>(snap.borrowed_out)
+                    );
                 }
-                poke();
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            }
+            );
         };
 
         auto wake = [&storage] {
             wake_control(storage);
         };
-
-        retire_workers();
 
         auto all_retired = [&storage] {
             return storage.threads.active() == 0 &&
@@ -61,13 +74,10 @@ namespace fast_task {
                    storage.threads.foreign() == 0 &&
                    storage.threads.pending() == 0;
         };
-        auto retire_or_wake = [&storage, &retire_workers] {
-            if (storage.ops.queue.pending(storage) == 0 && storage.threads.active() != 0)
-                retire_workers();
-            else
-                wake_control(storage);
+        auto retire_or_wake = [&retire_workers] {
+            retire_workers();
         };
-        wait_until_quiet(all_retired, retire_or_wake);
+        wait_until_quiet(all_retired, retire_or_wake, "worker retirement");
 
         auto no_dormant = [&storage] {
             return storage.threads.dormant() == 0;
@@ -78,9 +88,9 @@ namespace fast_task {
         auto no_borrowed_out = [&storage] {
             return storage.threads.borrowed_out() == 0;
         };
-        wait_until_quiet(no_dormant, wake);
-        wait_until_quiet(no_borrowed_in, wake);
-        wait_until_quiet(no_borrowed_out, wake);
+        wait_until_quiet(no_dormant, wake, "dormant release");
+        wait_until_quiet(no_borrowed_in, wake, "borrowed_in release");
+        wait_until_quiet(no_borrowed_out, wake, "borrowed_out release");
 
         const uint8_t old_pool_index = storage.pool_index;
         const uint32_t old_slot_token = storage.slot_token();
@@ -116,7 +126,12 @@ namespace fast_task {
         if (!storage.is_global &&
             !glob.shutdown.executors_down.load(std::memory_order_acquire) &&
             glob.driver.driver_needed()) {
-            glob.driver.handoff();
+            if (glob.driver.try_claim()) {
+                driver_context::lock_guard driver_guard(glob.driver, std::adopt_lock);
+                glob.driver.poll(nullptr);
+            }
+            if (glob.driver.driver_needed())
+                glob.driver.handoff();
         }
     }
 }

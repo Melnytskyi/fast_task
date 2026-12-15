@@ -4,8 +4,11 @@
 // (See accompanying file LICENSE or copy at
 // http://www.boost.org/LICENSE_1_0.txt)
 
-#include <helpers.hpp>
+#include <array>
 #include <atomic>
+#include <helpers.hpp>
+#include <thread>
+#include <vector>
 
 class TaskQueueTest : public SchedulerFixture {};
 
@@ -163,4 +166,194 @@ TEST_F(TaskQueueTest, RejectAlreadyScheduledStackfullTaskAcrossRegistrationApis)
     blocker.await_task();
     scheduled_task.await_task();
     EXPECT_EQ(runs.load(std::memory_order_relaxed), 1);
+}
+
+TEST_F(TaskQueueTest, FutureOnDisabledQueueCancelAndDestroyDoNotHang) {
+    // 1) Cancelling a future queued on a disabled queue unblocks get()/wait() immediately.
+    {
+        fast_task::queue q;
+        auto f_int = fast_task::future<int>::start(q, []() { return 42; });
+        auto f_void = fast_task::future<void>::start(q, []() {});
+
+        f_int->cancel();
+        f_void->cancel();
+
+        EXPECT_THROW(f_int->get(), std::runtime_error);
+        EXPECT_THROW(f_void->wait(), std::runtime_error);
+    }
+
+    // 2) Destroying a disabled queue unblocks blocked future waiters promptly.
+    {
+        std::atomic<int> unblocked{0};
+        auto f_ptr = std::make_shared<fast_task::future_ptr<int>>();
+        fast_task::manual_reset_event ready;
+        std::thread waiter;
+        {
+            fast_task::queue q;
+            *f_ptr = fast_task::future<int>::start(q, []() { return 7; });
+            auto fut = *f_ptr;
+            waiter = std::thread([fut, &unblocked, &ready] {
+                ready.set();
+                try {
+                    (void)fut->get();
+                } catch (...) {
+                    unblocked.fetch_add(1, std::memory_order_release);
+                }
+            });
+            ready.wait();
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            EXPECT_EQ(unblocked.load(std::memory_order_acquire), 0);
+        }
+        waiter.join();
+        EXPECT_EQ(unblocked.load(std::memory_order_acquire), 1);
+    }
+
+    // 3) Cancelled task in a disabled queue is skipped cleanly on enable() and unblocks q.wait().
+    {
+        std::atomic<int> body_runs{0};
+        fast_task::queue q;
+        auto f = fast_task::future<int>::start(q, [&body_runs]() {
+            body_runs.fetch_add(1, std::memory_order_relaxed);
+            return 99;
+        });
+        f->cancel();
+        q.enable();
+        q.wait();
+        EXPECT_EQ(body_runs.load(std::memory_order_relaxed), 0);
+        EXPECT_THROW((void)f->get(), std::runtime_error);
+    }
+
+    // 4) Cancelling a task already dispatched from queue while pool is paused decrements now_at_execution and unblocks q.wait().
+    {
+        fast_task::scheduler::worker_pool_options popts;
+        popts.start_with_worker_per_core = false;
+        popts.fixed_workers = true;
+        popts.min_workers = 1;
+        popts.max_workers = 1;
+        popts.initial_workers = 1;
+        fast_task::scheduler::worker_pool pool(popts);
+        pool.pause();
+
+        fast_task::queue q(2);
+        q.enable();
+        std::atomic<int> runs{0};
+        auto t = fast_task::task::create([&runs]() {
+            runs.fetch_add(1, std::memory_order_relaxed);
+        });
+        pool.bind(t);
+        q.add(t);
+        t.await_notify_cancel();
+        q.wait();
+        EXPECT_EQ(runs.load(std::memory_order_relaxed), 0);
+        EXPECT_TRUE(t.is_ended());
+    }
+}
+
+namespace {
+    fast_task::task_coro<int> make_non_sbo_queue_coro(std::atomic<int>& runs, std::array<uint64_t, 32> payload) {
+        runs.fetch_add(1, std::memory_order_relaxed);
+        co_return static_cast<int>(payload[0] + payload[31]);
+    }
+}
+
+TEST_F(TaskQueueTest, DestructionWithUnstartedNonSboCoroutineDoesNotLeakOrUaf) {
+    std::atomic<int> runs{0};
+    {
+        fast_task::queue q(1);
+        q.disable();
+        std::array<uint64_t, 32> large_capture{};
+        large_capture.fill(7);
+        auto c = make_non_sbo_queue_coro(runs, large_capture);
+        q.add(c.get_task());
+    }
+    EXPECT_EQ(runs.load(std::memory_order_relaxed), 0);
+}
+
+TEST_F(TaskQueueTest, ConcurrentAddEnableAndNotifyCancelCompleteCleanly) {
+    constexpr int kRounds = 24;
+    constexpr int kTasksPerRound = 16;
+    for (int r = 0; r < kRounds; ++r) {
+        fast_task::queue q(4);
+        std::atomic<int> executed{0};
+        std::vector<fast_task::task> tasks;
+        tasks.reserve(kTasksPerRound);
+        for (int i = 0; i < kTasksPerRound; ++i) {
+            tasks.push_back(fast_task::task::create([&executed] {
+                executed.fetch_add(1, std::memory_order_relaxed);
+            }));
+        }
+
+        fast_task::manual_reset_event go;
+        std::thread adder([&] {
+            go.wait();
+            for (int i = 0; i < kTasksPerRound; ++i)
+                q.add(tasks[static_cast<size_t>(i)]);
+        });
+        std::thread canceller([&] {
+            go.wait();
+            for (int i = 0; i < kTasksPerRound; i += 2)
+                tasks[static_cast<size_t>(i)].notify_cancel();
+        });
+        std::thread enabler([&] {
+            go.wait();
+            q.enable();
+        });
+
+        go.set();
+        adder.join();
+        canceller.join();
+        enabler.join();
+
+        q.wait();
+        for (int i = 0; i < kTasksPerRound; ++i) {
+            if ((i & 1) != 0)
+                EXPECT_TRUE(tasks[static_cast<size_t>(i)].await_task_until(fast_task::deadline_after(std::chrono::seconds(5))));
+        }
+        EXPECT_GE(executed.load(std::memory_order_relaxed), kTasksPerRound / 2);
+    }
+}
+
+TEST_F(TaskQueueTest, RejectsAlreadyStartedTaskWithoutHang) {
+    fast_task::queue q(1);
+    fast_task::manual_reset_event started;
+    fast_task::manual_reset_event release;
+
+    auto running_task = fast_task::task::create([&]() {
+        started.set();
+        release.wait();
+    });
+
+    fast_task::scheduler::start(running_task);
+    ASSERT_TRUE(started.wait_for(std::chrono::seconds(5)));
+    EXPECT_THROW(q.add(running_task), std::runtime_error);
+    release.set();
+    ASSERT_TRUE(running_task.await_task_until(fast_task::deadline_after(std::chrono::seconds(5))));
+
+    fast_task::scheduler::worker_pool_options opts;
+    opts.start_with_worker_per_core = false;
+    opts.fixed_workers = true;
+    opts.min_workers = 1;
+    opts.max_workers = 1;
+    opts.initial_workers = 1;
+    opts.enable_counters = true;
+    opts.allow_driver_polling = false;
+    auto pool = fast_task::scheduler::worker_pool::create(opts);
+
+    fast_task::mutex mtx;
+    mtx.lock();
+    fast_task::manual_reset_event about_to_suspend;
+    auto suspended_task = fast_task::task::create([&]() {
+        about_to_suspend.set();
+        mtx.lock();
+        mtx.unlock();
+    });
+    pool.post(suspended_task);
+    ASSERT_TRUE(about_to_suspend.wait_for(std::chrono::seconds(5)));
+    ASSERT_TRUE(fast_task::test_sync::eventually([&]() {
+        const auto st = pool.stats();
+        return st.executing_tasks == 1u && st.in_run_tasks == 0u;
+    }));
+    EXPECT_THROW(q.add(suspended_task), std::runtime_error);
+    mtx.unlock();
+    ASSERT_TRUE(suspended_task.await_task_until(fast_task::deadline_after(std::chrono::seconds(5))));
 }

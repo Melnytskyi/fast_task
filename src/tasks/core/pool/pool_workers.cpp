@@ -151,32 +151,21 @@ namespace fast_task {
             return;
         if (!glob.driver.driver_needed())
             return;
-        auto& global = global_storage();
-        if (global_can_serve_driver()) {
-            if (global.threads.dormant() != 0) {
-                global.dormant_event.notify_one();
-                return;
-            }
-            try {
-                scheduler::ensure_global_worker();
-            } catch (...) {
-            }
-            return;
-        }
-        for (size_t w = 0; w < 4; ++w) {
-            uint64_t word = glob.driver.driver_pools_mask[w].load(std::memory_order_acquire);
-            if (w == 3)
-                word &= ~(uint64_t(1) << 63);
-            while (word != 0) {
-                const uint32_t bit = static_cast<uint32_t>(std::countr_zero(word));
-                word &= (word - 1);
-                const uint8_t idx = static_cast<uint8_t>(w * 64 + bit);
+
+        auto pool_eligible = [](const worker_pool_storage& p) noexcept {
+            return !p.closing.load(std::memory_order_acquire) &&
+                   !p.runtime.stop_requested.load(std::memory_order_acquire) &&
+                   !p.runtime.paused.load(std::memory_order_acquire) &&
+                   p.config.allow_driver_polling;
+        };
+
+        uint8_t skip_idx = UINT8_MAX;
+        if (auto* loc = get_loc(); loc && loc->owner_pool && !loc->owner_pool->is_global) {
+            const uint8_t idx = loc->pool_index;
+            if (idx < user_pool_count) {
+                skip_idx = idx;
                 if (auto p = acquire_pool_ref(idx)) {
-                    if (!p->closing.load(std::memory_order_acquire) &&
-                        !p->runtime.stop_requested.load(std::memory_order_acquire) &&
-                        !p->runtime.paused.load(std::memory_order_acquire) &&
-                        p->config.allow_driver_polling &&
-                        p->threads.dormant() != 0) {
+                    if (pool_eligible(*p) && p->threads.dormant() != 0) {
                         p->dormant_event.notify_one();
                         return;
                     }
@@ -191,21 +180,64 @@ namespace fast_task {
                 const uint32_t bit = static_cast<uint32_t>(std::countr_zero(word));
                 word &= (word - 1);
                 const uint8_t idx = static_cast<uint8_t>(w * 64 + bit);
+                if (idx == skip_idx)
+                    continue;
                 if (auto p = acquire_pool_ref(idx)) {
-                    fast_task::shared_lock guard(p->no_race);
-                    if (!p->closing.load(std::memory_order_acquire) &&
-                        !p->runtime.stop_requested.load(std::memory_order_acquire) &&
-                        !p->runtime.paused.load(std::memory_order_acquire) &&
-                        p->config.allow_driver_polling &&
-                        p->threads.active() == 0 &&
-                        p->threads.target() < p->threads.max_limit()) {
-                        try {
-                            spawn_pool_worker(*p, p->config.fixed_workers ? p->threads.max_limit() : 1);
-                            return;
-                        } catch (...) {
-                        }
+                    if (pool_eligible(*p) && p->threads.dormant() != 0) {
+                        p->dormant_event.notify_one();
+                        return;
                     }
                 }
+            }
+        }
+        auto try_spawn_local = [&pool_eligible](worker_pool_storage& p) noexcept -> bool {
+            fast_task::shared_lock guard(p.no_race);
+            if (pool_eligible(p) &&
+                p.threads.active() == 0 &&
+                p.threads.target() < p.threads.max_limit()) {
+                try {
+                    spawn_pool_worker(p, p.config.fixed_workers ? p.threads.max_limit() : 1);
+                    return true;
+                } catch (...) {
+                }
+            }
+            return false;
+        };
+        if (skip_idx < user_pool_count) {
+            if (auto p = acquire_pool_ref(skip_idx)) {
+                if (try_spawn_local(*p))
+                    return;
+            }
+        }
+        for (size_t w = 0; w < 4; ++w) {
+            uint64_t word = glob.driver.driver_pools_mask[w].load(std::memory_order_acquire);
+            if (w == 3)
+                word &= ~(uint64_t(1) << 63);
+            while (word != 0) {
+                const uint32_t bit = static_cast<uint32_t>(std::countr_zero(word));
+                word &= (word - 1);
+                const uint8_t idx = static_cast<uint8_t>(w * 64 + bit);
+                if (idx == skip_idx)
+                    continue;
+                if (auto p = acquire_pool_ref(idx)) {
+                    if (try_spawn_local(*p))
+                        return;
+                }
+            }
+        }
+        {
+            fast_task::shared_lock sg(glob.pools.safety);
+            auto& global = global_storage();
+            if (global_can_serve_driver()) {
+                if (global.threads.dormant() != 0) {
+                    global.dormant_event.notify_one();
+                    return;
+                }
+                try {
+                    scheduler::ensure_global_worker();
+                } catch (...) {
+                }
+                return;
             }
         }
     }

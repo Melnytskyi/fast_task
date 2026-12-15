@@ -36,7 +36,7 @@ namespace fast_task {
     }
 
     void future<void>::wait() {
-        wait_impl();
+        task_.await_task();
         if (ex_ptr)
             std::rethrow_exception(ex_ptr);
         if (task_.is_cancellation_requested())
@@ -44,7 +44,7 @@ namespace fast_task {
     }
 
     bool future<void>::wait_until(fast_task::time_point time) {
-        if (!wait_until_impl(time))
+        if (!task_.await_task_until(time))
             return false;
         if (ex_ptr)
             std::rethrow_exception(ex_ptr);
@@ -54,11 +54,11 @@ namespace fast_task {
     }
 
     void future<void>::wait_no_except() {
-        wait_impl();
+        task_.await_task();
     }
 
     bool future<void>::wait_until_no_except(fast_task::time_point time) {
-        return wait_until_impl(time);
+        return task_.await_task_until(time);
     }
 
     bool future<void>::has_exception() const {
@@ -67,8 +67,6 @@ namespace fast_task {
 
     void future<void>::cancel() {
         task_.await_notify_cancel();
-        if (queued_sync)
-            queued_sync->signal();
     }
 
     bool future<void>::is_canceled() const {

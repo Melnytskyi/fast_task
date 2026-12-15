@@ -13,6 +13,7 @@
     #include <ares.h>
     #include <condition_variable>
     #include <fast_task/file.hpp>
+    #include <fast_task/interrupt.hpp>
     #include <fast_task/net.hpp>
     #include <fcntl.h>
     #include <mutex>
@@ -22,6 +23,7 @@
     #include <tasks/core/execution/context_switch.hpp>
     #include <tasks/core/execution/executors_local.hpp>
     #include <tasks/core/execution/worker.hpp>
+    #include <tasks/core/notify/driver.hpp>
     #include <tasks/core/pool/router.hpp>
     #include <tasks/core/runtime/runtime.hpp>
     #include <tasks/io/io_reactor.hpp>
@@ -239,15 +241,101 @@ namespace fast_task::net {
 
     static void wait_native_io(native_waiter& w) {
         while (!w.is_done()) {
-            if (glob.driver.driver_lock.try_lock()) {
-                std::unique_lock<fast_task::native::spin_lock> dguard(glob.driver.driver_lock, std::adopt_lock);
+            if (glob.driver.owns_driver_lock()) {
+                interrupt_unsafe_region ir;
                 if (!w.is_done())
                     io::io_reactor::poll_all(1);
-                dguard.unlock();
+            } else if (glob.driver.try_claim()) {
+                {
+                    driver_context::lock_guard dguard(glob.driver, std::adopt_lock);
+                    interrupt_unsafe_region ir;
+                    if (!w.is_done())
+                        io::io_reactor::poll_all(1);
+                }
                 if (glob.driver.driver_needed())
                     glob.driver.wake_existing_driver_no_spawn();
             } else {
                 w.wait_for(std::chrono::milliseconds(1));
+            }
+        }
+    }
+
+    static void cancel_and_drain_linux(io::io_request* target) noexcept {
+        if (!target || !target->is_in_flight())
+            return;
+        target->request_cancel();
+        io::io_request cancel_req(nullptr);
+        auto submit_cancel = [&]() {
+            auto* loc = get_loc();
+            if (loc && loc->is_task_thread)
+                io::post_cancel_handle(&cancel_req, target);
+            else
+                io::post_cancel_handle_no_spawn(&cancel_req, target);
+        };
+        auto wait_or_drain_stopped = [&]() -> bool {
+            if (io::io_reactor::wait_for_shutdown_drain(target)) {
+                if (cancel_req.is_in_flight())
+                    io::io_reactor::wait_for_shutdown_drain(&cancel_req);
+                return true;
+            }
+            if (io::io_reactor::is_shutdown_drained())
+                return true;
+            if (glob.driver.owns_driver_lock()) {
+                interrupt_unsafe_region ir;
+                (void)io::io_reactor::poll_for_cancel();
+            } else if (glob.driver.try_claim()) {
+                driver_context::lock_guard dguard(glob.driver, std::adopt_lock);
+                interrupt_unsafe_region ir;
+                (void)io::io_reactor::poll_for_cancel();
+            } else {
+                std::this_thread::yield();
+            }
+            return io::io_reactor::is_shutdown_drained();
+        };
+        try {
+            submit_cancel();
+        } catch (...) {
+            if (io::io_reactor::is_stopped()) {
+                while (target->is_in_flight() || cancel_req.is_in_flight()) {
+                    if (wait_or_drain_stopped())
+                        break;
+                }
+            }
+            return;
+        }
+        int retry_count = 0;
+        while (target->is_in_flight() || cancel_req.is_in_flight()) {
+            if (retry_count < 32 && target->is_in_flight() && !cancel_req.is_in_flight() && !io::io_reactor::is_shutdown_drained()) {
+                ++retry_count;
+                try {
+                    submit_cancel();
+                } catch (...) {
+                }
+            }
+            if (io::io_reactor::is_stopped()) {
+                if (wait_or_drain_stopped())
+                    break;
+                continue;
+            }
+            if (glob.driver.owns_driver_lock()) {
+                interrupt_unsafe_region ir;
+                if (target->is_in_flight() || cancel_req.is_in_flight())
+                    io::io_reactor::poll_all(1);
+            } else if (glob.driver.try_claim()) {
+                {
+                    driver_context::lock_guard dguard(glob.driver, std::adopt_lock);
+                    interrupt_unsafe_region ir;
+                    if (target->is_in_flight() || cancel_req.is_in_flight())
+                        io::io_reactor::poll_all(1);
+                }
+                if (glob.driver.driver_needed())
+                    glob.driver.wake_existing_driver_no_spawn();
+            } else {
+                const auto wait_deadline = fast_task::clock::now() + std::chrono::milliseconds(1);
+                if (cancel_req.is_in_flight())
+                    cancel_req.wait_completed_until(wait_deadline);
+                else if (target->is_in_flight())
+                    target->wait_completed_until(wait_deadline);
             }
         }
     }
@@ -267,50 +355,7 @@ namespace fast_task::net {
         void cancel_and_wait() noexcept {
             if (is_in_flight()) {
                 cancelled_by_dtor.store(true, std::memory_order_release);
-                request_cancel();
-                io::io_request cancel_req(nullptr);
-                auto submit_cancel = [&]() {
-                    auto* loc = get_loc();
-                    if (loc && loc->is_task_thread)
-                        io::post_cancel_handle(&cancel_req, this);
-                    else
-                        io::post_cancel_handle_no_spawn(&cancel_req, this);
-                };
-                try {
-                    submit_cancel();
-                } catch (...) {
-                    if (io::io_reactor::is_stopped())
-                        io::io_reactor::wait_for_shutdown_drain(this);
-                    return;
-                }
-                int retry_count = 0;
-                while (is_in_flight() || cancel_req.is_in_flight()) {
-                    if (io::io_reactor::is_stopped()) {
-                        io::io_reactor::wait_for_shutdown_drain(this);
-                        break;
-                    }
-                    if (retry_count < 32 && is_in_flight() && !cancel_req.is_in_flight()) {
-                        if (retry_count++ > 0)
-                            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                        try {
-                            submit_cancel();
-                        } catch (...) {
-                            if (io::io_reactor::is_stopped()) {
-                                io::io_reactor::wait_for_shutdown_drain(this);
-                                break;
-                            }
-                        }
-                    }
-                    if (glob.driver.driver_lock.try_lock()) {
-                        std::unique_lock<fast_task::native::spin_lock> dguard(glob.driver.driver_lock, std::adopt_lock);
-                        io::io_reactor::poll_all(1);
-                        dguard.unlock();
-                        if (glob.driver.driver_needed())
-                            glob.driver.wake_existing_driver_no_spawn();
-                    } else {
-                        std::this_thread::yield();
-                    }
-                }
+                cancel_and_drain_linux(this);
             }
         }
 
@@ -351,6 +396,7 @@ namespace fast_task::net {
     namespace {
         template <bool RequireTaskForOutBytes>
         void net_iocp_callback(io::io_request* overlap, int32_t res, uint32_t) noexcept {
+            interrupt_unsafe_region ir;
             auto state = static_cast<native_state*>(overlap);
             if (state->cancelled_by_dtor.load(std::memory_order_acquire)) {
                 if (state->is_accept() && res >= 0)
@@ -2269,46 +2315,12 @@ namespace fast_task::net {
                     }
                 }
             }
-            for (auto* ph : to_cancel) {
-                io::io_request cancel_req(nullptr);
-                auto submit_cancel = [&]() {
-                    auto* loc = get_loc();
-                    if (loc && loc->is_task_thread)
-                        io::post_cancel_handle(&cancel_req, ph);
-                    else
-                        io::post_cancel_handle_no_spawn(&cancel_req, ph);
-                };
-                try {
-                    submit_cancel();
-                    int retry_count = 0;
-                    while (ph->is_in_flight() || cancel_req.is_in_flight()) {
-                        if (io::io_reactor::is_stopped()) {
-                            io::io_reactor::wait_for_shutdown_drain(ph);
-                            break;
-                        }
-                        if (retry_count < 32 && ph->is_in_flight() && !cancel_req.is_in_flight()) {
-                            if (retry_count++ > 0)
-                                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                            submit_cancel();
-                        }
-                        if (glob.driver.driver_lock.try_lock()) {
-                            std::unique_lock<fast_task::native::spin_lock> dguard(glob.driver.driver_lock, std::adopt_lock);
-                            io::io_reactor::poll_all(1);
-                            dguard.unlock();
-                            if (glob.driver.driver_needed())
-                                glob.driver.wake_existing_driver_no_spawn();
-                        } else {
-                            std::this_thread::yield();
-                        }
-                    }
-                } catch (...) {
-                    if (io::io_reactor::is_stopped())
-                        io::io_reactor::wait_for_shutdown_drain(ph);
-                }
-            }
+            for (auto* ph : to_cancel)
+                cancel_and_drain_linux(ph);
         }
 
         void handle(io::io_request* h, int32_t res, uint32_t) noexcept {
+            interrupt_unsafe_region ir;
             auto* ph = static_cast<sock_poll_handle*>(h);
 
             task to_resume;

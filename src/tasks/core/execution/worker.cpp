@@ -109,6 +109,8 @@ namespace fast_task {
         curr_task.reset();
         transfer_state.pending.reset();
         pending_timer = fast_task::time_point::min();
+        last_driver_poll = fast_task::time_point::min();
+        driver_poll_tasks = 0;
         pending_unlock_spin = nullptr;
         pending_post_unlock_fn = nullptr;
         pending_post_unlock_arg = nullptr;
