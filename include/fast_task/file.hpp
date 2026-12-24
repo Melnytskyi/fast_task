@@ -11,6 +11,7 @@
 #include "task/future.hpp"
 #include <filesystem>
 #include <istream>
+#include <memory>
 #include <optional>
 #include <ostream>
 #include <vector>
@@ -97,20 +98,77 @@ namespace fast_task::file {
         operation_canceled
     };
 
+    namespace detail {
+        FT_API void io_operation_release(void* slot) noexcept;
+        FT_API void io_operation_cancel(void* slot) noexcept;
+        FT_API void throw_io_error(io_errors error);
+    }
+
+    struct alignas(std::max_align_t) FT_API opaque_file_state {
+        std::byte data[256];
+        void (*destruct)(void*) = nullptr;
+
+        template <class T, class... Args>
+        T* use(Args&&... args) {
+            static_assert(sizeof(opaque_file_state::data) >= sizeof(T), "opaque_file_state inline storage too small for this type");
+            static_assert(alignof(opaque_file_state) >= alignof(T), "opaque_file_state alignment too small for this type");
+            release();
+            T* ptr = new (data) T(std::forward<Args>(args)...);
+            destruct = [](void* self) { reinterpret_cast<T*>(self)->~T(); };
+            return ptr;
+        }
+
+        void release() noexcept {
+            if (destruct) {
+                auto fn = destruct;
+                destruct = nullptr;
+                fn(data);
+            }
+        }
+
+        opaque_file_state() = default;
+        opaque_file_state(const opaque_file_state&) = delete;
+        opaque_file_state& operator=(const opaque_file_state&) = delete;
+        opaque_file_state(opaque_file_state&&) = delete;
+        opaque_file_state& operator=(opaque_file_state&&) = delete;
+
+        ~opaque_file_state() {
+            release();
+        }
+
+        io_errors get_error() const noexcept;
+        uint32_t get_bytes() const noexcept;
+    };
+
     template <class T>
     class io_operation {
-        task slot_;
+        void* slot_ = nullptr;
 
         using try_get_t = std::conditional_t<std::is_same_v<T, void>, bool, std::optional<T>>;
 
     public:
-        explicit io_operation(task slot_) : slot_(slot_) {}
+        explicit io_operation(void* slot) noexcept : slot_(slot) {}
 
         io_operation(const io_operation&) = delete;
         io_operation& operator=(const io_operation&) = delete;
 
-        io_operation(io_operation&& o) noexcept = default;
-        io_operation& operator=(io_operation&& o) noexcept = default;
+        io_operation(io_operation&& o) noexcept : slot_(o.slot_) {
+            o.slot_ = nullptr;
+        }
+
+        io_operation& operator=(io_operation&& o) noexcept {
+            if (this != &o) {
+                detail::io_operation_release(slot_);
+                slot_ = o.slot_;
+                o.slot_ = nullptr;
+            }
+            return *this;
+        }
+
+        ~io_operation() noexcept {
+            detail::io_operation_release(slot_);
+            slot_ = nullptr;
+        }
 
         bool is_done() const noexcept;
         std::optional<io_errors> get_error();
@@ -123,43 +181,52 @@ namespace fast_task::file {
         bool enter_cancel(const task& t, enter_state& state);
 
         void cancel() noexcept {
-            if (slot_ && !slot_.is_ended()) {
-                try {
-                    slot_.notify_cancel();
-                } catch (...) {
-                }
-            }
+            detail::io_operation_cancel(slot_);
         }
     };
 
     template <>
-    bool io_operation<std::vector<uint8_t>>::is_done() const noexcept;
+    FT_API bool io_operation<std::vector<uint8_t>>::is_done() const noexcept;
     template <>
-    std::optional<io_errors> io_operation<std::vector<uint8_t>>::get_error();
+    FT_API std::optional<io_errors> io_operation<std::vector<uint8_t>>::get_error();
     template <>
-    std::optional<std::vector<uint8_t>> io_operation<std::vector<uint8_t>>::try_get();
+    FT_API std::optional<std::vector<uint8_t>> io_operation<std::vector<uint8_t>>::try_get();
     template <>
-    std::vector<uint8_t> io_operation<std::vector<uint8_t>>::get();
+    FT_API std::vector<uint8_t> io_operation<std::vector<uint8_t>>::get();
     template <>
-    bool io_operation<std::vector<uint8_t>>::enter_wait(const task& t, enter_state& state);
+    FT_API bool io_operation<std::vector<uint8_t>>::enter_wait(const task& t, enter_state& state);
     template <>
-    bool io_operation<std::vector<uint8_t>>::enter_wait_until(const task& t, enter_state& state, fast_task::time_point tp);
+    FT_API bool io_operation<std::vector<uint8_t>>::enter_wait_until(const task& t, enter_state& state, fast_task::time_point tp);
     template <>
-    bool io_operation<std::vector<uint8_t>>::enter_cancel(const task& t, enter_state& state);
+    FT_API bool io_operation<std::vector<uint8_t>>::enter_cancel(const task& t, enter_state& state);
     template <>
-    bool io_operation<void>::is_done() const noexcept;
+    FT_API bool io_operation<uint32_t>::is_done() const noexcept;
     template <>
-    std::optional<io_errors> io_operation<void>::get_error();
+    FT_API std::optional<io_errors> io_operation<uint32_t>::get_error();
     template <>
-    bool io_operation<void>::try_get();
+    FT_API std::optional<uint32_t> io_operation<uint32_t>::try_get();
     template <>
-    void io_operation<void>::get();
+    FT_API uint32_t io_operation<uint32_t>::get();
     template <>
-    bool io_operation<void>::enter_wait(const task& t, enter_state& state);
+    FT_API bool io_operation<uint32_t>::enter_wait(const task& t, enter_state& state);
     template <>
-    bool io_operation<void>::enter_wait_until(const task& t, enter_state& state, fast_task::time_point tp);
+    FT_API bool io_operation<uint32_t>::enter_wait_until(const task& t, enter_state& state, fast_task::time_point tp);
     template <>
-    bool io_operation<void>::enter_cancel(const task& t, enter_state& state);
+    FT_API bool io_operation<uint32_t>::enter_cancel(const task& t, enter_state& state);
+    template <>
+    FT_API bool io_operation<void>::is_done() const noexcept;
+    template <>
+    FT_API std::optional<io_errors> io_operation<void>::get_error();
+    template <>
+    FT_API bool io_operation<void>::try_get();
+    template <>
+    FT_API void io_operation<void>::get();
+    template <>
+    FT_API bool io_operation<void>::enter_wait(const task& t, enter_state& state);
+    template <>
+    FT_API bool io_operation<void>::enter_wait_until(const task& t, enter_state& state, fast_task::time_point tp);
+    template <>
+    FT_API bool io_operation<void>::enter_cancel(const task& t, enter_state& state);
 
     namespace detail {
 
@@ -677,6 +744,117 @@ namespace fast_task::file {
                 return cancel_awaiter{{}, *this};
             }
         };
+
+        // Strict zero-alloc lazy awaiters backed by opaque_file_state directly in the coroutine frame.
+        // The operation starts lazily on suspension; an unawaited awaiter is a no-op.
+        template <class Starter>
+        struct [[nodiscard("I/O operations must be awaited")]] file_read_awaiter {
+            Starter start;
+            opaque_file_state state{};
+            uint32_t bytes = 0;
+
+            bool await_ready() const noexcept {
+                return false;
+            }
+
+            template <std::derived_from<task_promise_base> Promise>
+            bool await_suspend(std::coroutine_handle<Promise> h) {
+                return !start(h.promise().task_object, state, bytes);
+            }
+
+            uint32_t await_resume() {
+                const auto err = state.get_error();
+                if (err != io_errors::no_error)
+                    throw_io_error(err);
+                return bytes;
+            }
+        };
+
+        template <class Starter>
+        struct [[nodiscard("I/O operations must be awaited")]] file_safe_read_awaiter {
+            Starter start;
+            opaque_file_state state{};
+            uint32_t bytes = 0;
+
+            bool await_ready() const noexcept {
+                return false;
+            }
+
+            template <std::derived_from<task_promise_base> Promise>
+            bool await_suspend(std::coroutine_handle<Promise> h) {
+                return !start(h.promise().task_object, state, bytes);
+            }
+
+            polyfill::expected<uint32_t, file::io_errors> await_resume() {
+                const auto err = state.get_error();
+                if (err != io_errors::no_error)
+                    return polyfill::unexpected(err);
+                return bytes;
+            }
+        };
+
+        template <class Starter>
+        struct [[nodiscard("I/O operations must be awaited")]] file_void_awaiter {
+            Starter start;
+            opaque_file_state state{};
+
+            bool await_ready() const noexcept {
+                return false;
+            }
+
+            template <std::derived_from<task_promise_base> Promise>
+            bool await_suspend(std::coroutine_handle<Promise> h) {
+                return !start(h.promise().task_object, state);
+            }
+
+            void await_resume() {
+                const auto err = state.get_error();
+                if (err != io_errors::no_error)
+                    throw_io_error(err);
+            }
+        };
+
+        template <class Starter>
+        struct [[nodiscard("I/O operations must be awaited")]] file_safe_void_awaiter {
+            Starter start;
+            opaque_file_state state{};
+
+            bool await_ready() const noexcept {
+                return false;
+            }
+
+            template <std::derived_from<task_promise_base> Promise>
+            bool await_suspend(std::coroutine_handle<Promise> h) {
+                return !start(h.promise().task_object, state);
+            }
+
+            polyfill::expected<void, file::io_errors> await_resume() {
+                const auto err = state.get_error();
+                if (err != io_errors::no_error)
+                    return polyfill::unexpected(err);
+                return {};
+            }
+        };
+
+        template <class Starter>
+        file_read_awaiter<std::decay_t<Starter>> make_file_read_awaiter(Starter&& s) {
+            return file_read_awaiter<std::decay_t<Starter>>{std::forward<Starter>(s)};
+        }
+
+        template <class Starter>
+        file_safe_read_awaiter<std::decay_t<Starter>> make_file_safe_read_awaiter(Starter&& s) {
+            return file_safe_read_awaiter<std::decay_t<Starter>>{std::forward<Starter>(s)};
+        }
+
+        template <class Starter>
+        file_void_awaiter<std::decay_t<Starter>> make_file_void_awaiter(Starter&& s) {
+            return file_void_awaiter<std::decay_t<Starter>>{std::forward<Starter>(s)};
+        }
+
+        template <class Starter>
+        file_safe_void_awaiter<std::decay_t<Starter>> make_file_safe_void_awaiter(Starter&& s) {
+            return file_safe_void_awaiter<std::decay_t<Starter>>{std::forward<Starter>(s)};
+        }
 #endif
     }
 
@@ -745,10 +923,21 @@ namespace fast_task::file {
 
         int64_t size();
 
+        // All asynchronous write operations (fut_write*, fut_append, make_write*, make_append,
+        // async_write*, async_append*, safe_async_write*, safe_async_append*, enter_write*,
+        // enter_append, lazy_async_write*, lazy_async_append*) BORROW the caller's buffer without
+        // copying it. The buffer MUST remain valid and unmodified until the operation completes
+        // (or is canceled and drained).
+        // Borrowed-buffer read overloads likewise borrow `data` until completion and return the
+        // number of bytes read (uint32_t).
         future_ptr<std::vector<uint8_t>> fut_read(uint32_t size);
         future_ptr<std::vector<uint8_t>> fut_read_at(uint64_t offset, uint32_t size);
         future_ptr<std::vector<uint8_t>> fut_read_fixed(uint32_t size);
         future_ptr<std::vector<uint8_t>> fut_read_fixed_at(uint64_t offset, uint32_t size);
+        future_ptr<uint32_t> fut_read(uint8_t* data, uint32_t size);
+        future_ptr<uint32_t> fut_read_at(uint64_t offset, uint8_t* data, uint32_t size);
+        future_ptr<uint32_t> fut_read_fixed(uint8_t* data, uint32_t size);
+        future_ptr<uint32_t> fut_read_fixed_at(uint64_t offset, uint8_t* data, uint32_t size);
         future_ptr<void> fut_write(const uint8_t* data, uint32_t size);
         future_ptr<void> fut_write_at(uint64_t offset, const uint8_t* data, uint32_t size);
         future_ptr<void> fut_append(const uint8_t* data, uint32_t size);
@@ -758,10 +947,26 @@ namespace fast_task::file {
         io_operation<std::vector<uint8_t>> make_read_at(uint64_t offset, uint32_t size);
         io_operation<std::vector<uint8_t>> make_read_fixed(uint32_t size);
         io_operation<std::vector<uint8_t>> make_read_fixed_at(uint64_t offset, uint32_t size);
+        io_operation<uint32_t> make_read(uint8_t* data, uint32_t size);
+        io_operation<uint32_t> make_read_at(uint64_t offset, uint8_t* data, uint32_t size);
+        io_operation<uint32_t> make_read_fixed(uint8_t* data, uint32_t size);
+        io_operation<uint32_t> make_read_fixed_at(uint64_t offset, uint8_t* data, uint32_t size);
 
         io_operation<void> make_write(const uint8_t* data, uint32_t size);
         io_operation<void> make_write_at(uint64_t offset, const uint8_t* data, uint32_t size);
         io_operation<void> make_append(const uint8_t* data, uint32_t size);
+
+        // Strict zero-allocation low-level API (matches net.hpp opaque_network_state + enter_*).
+        // Returns true if completed synchronously (do not suspend), false if suspended and the task
+        // will be resumed on completion. Check state.get_error() after completion.
+        // Caller's buffer is borrowed until completion (or until `state` is destroyed).
+        bool enter_read(const task& t, opaque_file_state& state, uint8_t* data, uint32_t size, uint32_t& out_bytes);
+        bool enter_read_at(const task& t, opaque_file_state& state, uint64_t offset, uint8_t* data, uint32_t size, uint32_t& out_bytes);
+        bool enter_read_fixed(const task& t, opaque_file_state& state, uint8_t* data, uint32_t size, uint32_t& out_bytes);
+        bool enter_read_fixed_at(const task& t, opaque_file_state& state, uint64_t offset, uint8_t* data, uint32_t size, uint32_t& out_bytes);
+        bool enter_write(const task& t, opaque_file_state& state, const uint8_t* data, uint32_t size);
+        bool enter_write_at(const task& t, opaque_file_state& state, uint64_t offset, const uint8_t* data, uint32_t size);
+        bool enter_append(const task& t, opaque_file_state& state, const uint8_t* data, uint32_t size);
 
 #ifdef _WIN32
         using native_file_handle = void*;
@@ -775,6 +980,417 @@ namespace fast_task::file {
         std::string get_path() const;
 
 #if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)
+        inline future_ptr<uint32_t> fut_read(std::span<uint8_t> data) {
+            return fut_read(data.data(), static_cast<uint32_t>(data.size()));
+        }
+
+        inline future_ptr<uint32_t> fut_read_at(uint64_t offset, std::span<uint8_t> data) {
+            return fut_read_at(offset, data.data(), static_cast<uint32_t>(data.size()));
+        }
+
+        inline future_ptr<uint32_t> fut_read_fixed(std::span<uint8_t> data) {
+            return fut_read_fixed(data.data(), static_cast<uint32_t>(data.size()));
+        }
+
+        inline future_ptr<uint32_t> fut_read_fixed_at(uint64_t offset, std::span<uint8_t> data) {
+            return fut_read_fixed_at(offset, data.data(), static_cast<uint32_t>(data.size()));
+        }
+
+        inline io_operation<uint32_t> make_read(std::span<uint8_t> data) {
+            return make_read(data.data(), static_cast<uint32_t>(data.size()));
+        }
+
+        inline io_operation<uint32_t> make_read_at(uint64_t offset, std::span<uint8_t> data) {
+            return make_read_at(offset, data.data(), static_cast<uint32_t>(data.size()));
+        }
+
+        inline io_operation<uint32_t> make_read_fixed(std::span<uint8_t> data) {
+            return make_read_fixed(data.data(), static_cast<uint32_t>(data.size()));
+        }
+
+        inline io_operation<uint32_t> make_read_fixed_at(uint64_t offset, std::span<uint8_t> data) {
+            return make_read_fixed_at(offset, data.data(), static_cast<uint32_t>(data.size()));
+        }
+
+        inline bool enter_read(const task& t, opaque_file_state& state, std::span<uint8_t> data, uint32_t& out_bytes) {
+            return enter_read(t, state, data.data(), static_cast<uint32_t>(data.size()), out_bytes);
+        }
+
+        inline bool enter_read_at(const task& t, opaque_file_state& state, uint64_t offset, std::span<uint8_t> data, uint32_t& out_bytes) {
+            return enter_read_at(t, state, offset, data.data(), static_cast<uint32_t>(data.size()), out_bytes);
+        }
+
+        inline bool enter_read_fixed(const task& t, opaque_file_state& state, std::span<uint8_t> data, uint32_t& out_bytes) {
+            return enter_read_fixed(t, state, data.data(), static_cast<uint32_t>(data.size()), out_bytes);
+        }
+
+        inline bool enter_read_fixed_at(const task& t, opaque_file_state& state, uint64_t offset, std::span<uint8_t> data, uint32_t& out_bytes) {
+            return enter_read_fixed_at(t, state, offset, data.data(), static_cast<uint32_t>(data.size()), out_bytes);
+        }
+
+        inline bool enter_write(const task& t, opaque_file_state& state, std::span<const uint8_t> data) {
+            return enter_write(t, state, data.data(), static_cast<uint32_t>(data.size()));
+        }
+
+        inline bool enter_write_at(const task& t, opaque_file_state& state, uint64_t offset, std::span<const uint8_t> data) {
+            return enter_write_at(t, state, offset, data.data(), static_cast<uint32_t>(data.size()));
+        }
+
+        inline bool enter_append(const task& t, opaque_file_state& state, std::span<const uint8_t> data) {
+            return enter_append(t, state, data.data(), static_cast<uint32_t>(data.size()));
+        }
+
+        inline auto async_read(uint8_t* data, uint32_t size) {
+            return detail::io_handle{make_read(data, size)};
+        }
+
+        inline auto async_read(std::span<uint8_t> data) {
+            return detail::io_handle{make_read(data)};
+        }
+
+        inline auto async_read_at(uint64_t offset, uint8_t* data, uint32_t size) {
+            return detail::io_handle{make_read_at(offset, data, size)};
+        }
+
+        inline auto async_read_at(uint64_t offset, std::span<uint8_t> data) {
+            return detail::io_handle{make_read_at(offset, data)};
+        }
+
+        inline auto async_read_fixed(uint8_t* data, uint32_t size) {
+            return detail::io_handle{make_read_fixed(data, size)};
+        }
+
+        inline auto async_read_fixed(std::span<uint8_t> data) {
+            return detail::io_handle{make_read_fixed(data)};
+        }
+
+        inline auto async_read_fixed_at(uint64_t offset, uint8_t* data, uint32_t size) {
+            return detail::io_handle{make_read_fixed_at(offset, data, size)};
+        }
+
+        inline auto async_read_fixed_at(uint64_t offset, std::span<uint8_t> data) {
+            return detail::io_handle{make_read_fixed_at(offset, data)};
+        }
+
+        inline auto async_read_until(uint8_t* data, uint32_t size, fast_task::time_point time_point) {
+            return detail::io_handle_until{make_read(data, size), time_point};
+        }
+
+        inline auto async_read_until(std::span<uint8_t> data, fast_task::time_point time_point) {
+            return detail::io_handle_until{make_read(data), time_point};
+        }
+
+        inline auto async_read_at_until(uint64_t offset, uint8_t* data, uint32_t size, fast_task::time_point time_point) {
+            return detail::io_handle_until{make_read_at(offset, data, size), time_point};
+        }
+
+        inline auto async_read_at_until(uint64_t offset, std::span<uint8_t> data, fast_task::time_point time_point) {
+            return detail::io_handle_until{make_read_at(offset, data), time_point};
+        }
+
+        inline auto async_read_fixed_until(uint8_t* data, uint32_t size, fast_task::time_point time_point) {
+            return detail::io_handle_until{make_read_fixed(data, size), time_point};
+        }
+
+        inline auto async_read_fixed_until(std::span<uint8_t> data, fast_task::time_point time_point) {
+            return detail::io_handle_until{make_read_fixed(data), time_point};
+        }
+
+        inline auto async_read_fixed_at_until(uint64_t offset, uint8_t* data, uint32_t size, fast_task::time_point time_point) {
+            return detail::io_handle_until{make_read_fixed_at(offset, data, size), time_point};
+        }
+
+        inline auto async_read_fixed_at_until(uint64_t offset, std::span<uint8_t> data, fast_task::time_point time_point) {
+            return detail::io_handle_until{make_read_fixed_at(offset, data), time_point};
+        }
+
+        template <class Rep, class Period>
+        inline auto async_read_for(uint8_t* data, uint32_t size, const std::chrono::duration<Rep, Period>& duration) {
+            return detail::io_handle_until{make_read(data, size), fast_task::deadline_after(duration)};
+        }
+
+        template <class Rep, class Period>
+        inline auto async_read_for(std::span<uint8_t> data, const std::chrono::duration<Rep, Period>& duration) {
+            return detail::io_handle_until{make_read(data), fast_task::deadline_after(duration)};
+        }
+
+        template <class Rep, class Period>
+        inline auto async_read_at_for(uint64_t offset, uint8_t* data, uint32_t size, const std::chrono::duration<Rep, Period>& duration) {
+            return detail::io_handle_until{make_read_at(offset, data, size), fast_task::deadline_after(duration)};
+        }
+
+        template <class Rep, class Period>
+        inline auto async_read_at_for(uint64_t offset, std::span<uint8_t> data, const std::chrono::duration<Rep, Period>& duration) {
+            return detail::io_handle_until{make_read_at(offset, data), fast_task::deadline_after(duration)};
+        }
+
+        template <class Rep, class Period>
+        inline auto async_read_fixed_for(uint8_t* data, uint32_t size, const std::chrono::duration<Rep, Period>& duration) {
+            return detail::io_handle_until{make_read_fixed(data, size), fast_task::deadline_after(duration)};
+        }
+
+        template <class Rep, class Period>
+        inline auto async_read_fixed_for(std::span<uint8_t> data, const std::chrono::duration<Rep, Period>& duration) {
+            return detail::io_handle_until{make_read_fixed(data), fast_task::deadline_after(duration)};
+        }
+
+        template <class Rep, class Period>
+        inline auto async_read_fixed_at_for(uint64_t offset, uint8_t* data, uint32_t size, const std::chrono::duration<Rep, Period>& duration) {
+            return detail::io_handle_until{make_read_fixed_at(offset, data, size), fast_task::deadline_after(duration)};
+        }
+
+        template <class Rep, class Period>
+        inline auto async_read_fixed_at_for(uint64_t offset, std::span<uint8_t> data, const std::chrono::duration<Rep, Period>& duration) {
+            return detail::io_handle_until{make_read_fixed_at(offset, data), fast_task::deadline_after(duration)};
+        }
+
+        inline auto safe_async_read(uint8_t* data, uint32_t size) {
+            return detail::safe_io_handle{make_read(data, size)};
+        }
+
+        inline auto safe_async_read(std::span<uint8_t> data) {
+            return detail::safe_io_handle{make_read(data)};
+        }
+
+        inline auto safe_async_read_at(uint64_t offset, uint8_t* data, uint32_t size) {
+            return detail::safe_io_handle{make_read_at(offset, data, size)};
+        }
+
+        inline auto safe_async_read_at(uint64_t offset, std::span<uint8_t> data) {
+            return detail::safe_io_handle{make_read_at(offset, data)};
+        }
+
+        inline auto safe_async_read_fixed(uint8_t* data, uint32_t size) {
+            return detail::safe_io_handle{make_read_fixed(data, size)};
+        }
+
+        inline auto safe_async_read_fixed(std::span<uint8_t> data) {
+            return detail::safe_io_handle{make_read_fixed(data)};
+        }
+
+        inline auto safe_async_read_fixed_at(uint64_t offset, uint8_t* data, uint32_t size) {
+            return detail::safe_io_handle{make_read_fixed_at(offset, data, size)};
+        }
+
+        inline auto safe_async_read_fixed_at(uint64_t offset, std::span<uint8_t> data) {
+            return detail::safe_io_handle{make_read_fixed_at(offset, data)};
+        }
+
+        inline auto safe_async_read_until(uint8_t* data, uint32_t size, fast_task::time_point time_point) {
+            return detail::safe_io_handle_until{make_read(data, size), time_point};
+        }
+
+        inline auto safe_async_read_until(std::span<uint8_t> data, fast_task::time_point time_point) {
+            return detail::safe_io_handle_until{make_read(data), time_point};
+        }
+
+        inline auto safe_async_read_at_until(uint64_t offset, uint8_t* data, uint32_t size, fast_task::time_point time_point) {
+            return detail::safe_io_handle_until{make_read_at(offset, data, size), time_point};
+        }
+
+        inline auto safe_async_read_at_until(uint64_t offset, std::span<uint8_t> data, fast_task::time_point time_point) {
+            return detail::safe_io_handle_until{make_read_at(offset, data), time_point};
+        }
+
+        inline auto safe_async_read_fixed_until(uint8_t* data, uint32_t size, fast_task::time_point time_point) {
+            return detail::safe_io_handle_until{make_read_fixed(data, size), time_point};
+        }
+
+        inline auto safe_async_read_fixed_until(std::span<uint8_t> data, fast_task::time_point time_point) {
+            return detail::safe_io_handle_until{make_read_fixed(data), time_point};
+        }
+
+        inline auto safe_async_read_fixed_at_until(uint64_t offset, uint8_t* data, uint32_t size, fast_task::time_point time_point) {
+            return detail::safe_io_handle_until{make_read_fixed_at(offset, data, size), time_point};
+        }
+
+        inline auto safe_async_read_fixed_at_until(uint64_t offset, std::span<uint8_t> data, fast_task::time_point time_point) {
+            return detail::safe_io_handle_until{make_read_fixed_at(offset, data), time_point};
+        }
+
+        template <class Rep, class Period>
+        inline auto safe_async_read_for(uint8_t* data, uint32_t size, std::chrono::duration<Rep, Period> timeout) {
+            return detail::safe_io_handle_until{make_read(data, size), fast_task::deadline_after(timeout)};
+        }
+
+        template <class Rep, class Period>
+        inline auto safe_async_read_for(std::span<uint8_t> data, std::chrono::duration<Rep, Period> timeout) {
+            return detail::safe_io_handle_until{make_read(data), fast_task::deadline_after(timeout)};
+        }
+
+        template <class Rep, class Period>
+        inline auto safe_async_read_at_for(uint64_t offset, uint8_t* data, uint32_t size, std::chrono::duration<Rep, Period> timeout) {
+            return detail::safe_io_handle_until{make_read_at(offset, data, size), fast_task::deadline_after(timeout)};
+        }
+
+        template <class Rep, class Period>
+        inline auto safe_async_read_at_for(uint64_t offset, std::span<uint8_t> data, std::chrono::duration<Rep, Period> timeout) {
+            return detail::safe_io_handle_until{make_read_at(offset, data), fast_task::deadline_after(timeout)};
+        }
+
+        template <class Rep, class Period>
+        inline auto safe_async_read_fixed_for(uint8_t* data, uint32_t size, std::chrono::duration<Rep, Period> timeout) {
+            return detail::safe_io_handle_until{make_read_fixed(data, size), fast_task::deadline_after(timeout)};
+        }
+
+        template <class Rep, class Period>
+        inline auto safe_async_read_fixed_for(std::span<uint8_t> data, std::chrono::duration<Rep, Period> timeout) {
+            return detail::safe_io_handle_until{make_read_fixed(data), fast_task::deadline_after(timeout)};
+        }
+
+        template <class Rep, class Period>
+        inline auto safe_async_read_fixed_at_for(uint64_t offset, uint8_t* data, uint32_t size, std::chrono::duration<Rep, Period> timeout) {
+            return detail::safe_io_handle_until{make_read_fixed_at(offset, data, size), fast_task::deadline_after(timeout)};
+        }
+
+        template <class Rep, class Period>
+        inline auto safe_async_read_fixed_at_for(uint64_t offset, std::span<uint8_t> data, std::chrono::duration<Rep, Period> timeout) {
+            return detail::safe_io_handle_until{make_read_fixed_at(offset, data), fast_task::deadline_after(timeout)};
+        }
+
+        // Strict zero-alloc lazy C++20 awaiters (stored inline in the coroutine frame).
+        // Unlike eager async_* (pooled in medium_256_allocator, movable), these start only on
+        // co_await and allocate zero bytes from both the heap and internal pools.
+        inline auto lazy_async_read(uint8_t* data, uint32_t size) {
+            return detail::make_file_read_awaiter([this, data, size](const task& t, opaque_file_state& s, uint32_t& out) {
+                return enter_read(t, s, data, size, out);
+            });
+        }
+
+        inline auto lazy_async_read(std::span<uint8_t> data) {
+            return lazy_async_read(data.data(), static_cast<uint32_t>(data.size()));
+        }
+
+        inline auto lazy_async_read_at(uint64_t offset, uint8_t* data, uint32_t size) {
+            return detail::make_file_read_awaiter([this, offset, data, size](const task& t, opaque_file_state& s, uint32_t& out) {
+                return enter_read_at(t, s, offset, data, size, out);
+            });
+        }
+
+        inline auto lazy_async_read_at(uint64_t offset, std::span<uint8_t> data) {
+            return lazy_async_read_at(offset, data.data(), static_cast<uint32_t>(data.size()));
+        }
+
+        inline auto lazy_async_read_fixed(uint8_t* data, uint32_t size) {
+            return detail::make_file_read_awaiter([this, data, size](const task& t, opaque_file_state& s, uint32_t& out) {
+                return enter_read_fixed(t, s, data, size, out);
+            });
+        }
+
+        inline auto lazy_async_read_fixed(std::span<uint8_t> data) {
+            return lazy_async_read_fixed(data.data(), static_cast<uint32_t>(data.size()));
+        }
+
+        inline auto lazy_async_read_fixed_at(uint64_t offset, uint8_t* data, uint32_t size) {
+            return detail::make_file_read_awaiter([this, offset, data, size](const task& t, opaque_file_state& s, uint32_t& out) {
+                return enter_read_fixed_at(t, s, offset, data, size, out);
+            });
+        }
+
+        inline auto lazy_async_read_fixed_at(uint64_t offset, std::span<uint8_t> data) {
+            return lazy_async_read_fixed_at(offset, data.data(), static_cast<uint32_t>(data.size()));
+        }
+
+        inline auto lazy_async_write(const uint8_t* data, uint32_t size) {
+            return detail::make_file_void_awaiter([this, data, size](const task& t, opaque_file_state& s) {
+                return enter_write(t, s, data, size);
+            });
+        }
+
+        inline auto lazy_async_write(std::span<const uint8_t> data) {
+            return lazy_async_write(data.data(), static_cast<uint32_t>(data.size()));
+        }
+
+        inline auto lazy_async_write_at(uint64_t offset, const uint8_t* data, uint32_t size) {
+            return detail::make_file_void_awaiter([this, offset, data, size](const task& t, opaque_file_state& s) {
+                return enter_write_at(t, s, offset, data, size);
+            });
+        }
+
+        inline auto lazy_async_write_at(uint64_t offset, std::span<const uint8_t> data) {
+            return lazy_async_write_at(offset, data.data(), static_cast<uint32_t>(data.size()));
+        }
+
+        inline auto lazy_async_append(const uint8_t* data, uint32_t size) {
+            return detail::make_file_void_awaiter([this, data, size](const task& t, opaque_file_state& s) {
+                return enter_append(t, s, data, size);
+            });
+        }
+
+        inline auto lazy_async_append(std::span<const uint8_t> data) {
+            return lazy_async_append(data.data(), static_cast<uint32_t>(data.size()));
+        }
+
+        inline auto safe_lazy_async_read(uint8_t* data, uint32_t size) {
+            return detail::make_file_safe_read_awaiter([this, data, size](const task& t, opaque_file_state& s, uint32_t& out) {
+                return enter_read(t, s, data, size, out);
+            });
+        }
+
+        inline auto safe_lazy_async_read(std::span<uint8_t> data) {
+            return safe_lazy_async_read(data.data(), static_cast<uint32_t>(data.size()));
+        }
+
+        inline auto safe_lazy_async_read_at(uint64_t offset, uint8_t* data, uint32_t size) {
+            return detail::make_file_safe_read_awaiter([this, offset, data, size](const task& t, opaque_file_state& s, uint32_t& out) {
+                return enter_read_at(t, s, offset, data, size, out);
+            });
+        }
+
+        inline auto safe_lazy_async_read_at(uint64_t offset, std::span<uint8_t> data) {
+            return safe_lazy_async_read_at(offset, data.data(), static_cast<uint32_t>(data.size()));
+        }
+
+        inline auto safe_lazy_async_read_fixed(uint8_t* data, uint32_t size) {
+            return detail::make_file_safe_read_awaiter([this, data, size](const task& t, opaque_file_state& s, uint32_t& out) {
+                return enter_read_fixed(t, s, data, size, out);
+            });
+        }
+
+        inline auto safe_lazy_async_read_fixed(std::span<uint8_t> data) {
+            return safe_lazy_async_read_fixed(data.data(), static_cast<uint32_t>(data.size()));
+        }
+
+        inline auto safe_lazy_async_read_fixed_at(uint64_t offset, uint8_t* data, uint32_t size) {
+            return detail::make_file_safe_read_awaiter([this, offset, data, size](const task& t, opaque_file_state& s, uint32_t& out) {
+                return enter_read_fixed_at(t, s, offset, data, size, out);
+            });
+        }
+
+        inline auto safe_lazy_async_read_fixed_at(uint64_t offset, std::span<uint8_t> data) {
+            return safe_lazy_async_read_fixed_at(offset, data.data(), static_cast<uint32_t>(data.size()));
+        }
+
+        inline auto safe_lazy_async_write(const uint8_t* data, uint32_t size) {
+            return detail::make_file_safe_void_awaiter([this, data, size](const task& t, opaque_file_state& s) {
+                return enter_write(t, s, data, size);
+            });
+        }
+
+        inline auto safe_lazy_async_write(std::span<const uint8_t> data) {
+            return safe_lazy_async_write(data.data(), static_cast<uint32_t>(data.size()));
+        }
+
+        inline auto safe_lazy_async_write_at(uint64_t offset, const uint8_t* data, uint32_t size) {
+            return detail::make_file_safe_void_awaiter([this, offset, data, size](const task& t, opaque_file_state& s) {
+                return enter_write_at(t, s, offset, data, size);
+            });
+        }
+
+        inline auto safe_lazy_async_write_at(uint64_t offset, std::span<const uint8_t> data) {
+            return safe_lazy_async_write_at(offset, data.data(), static_cast<uint32_t>(data.size()));
+        }
+
+        inline auto safe_lazy_async_append(const uint8_t* data, uint32_t size) {
+            return detail::make_file_safe_void_awaiter([this, data, size](const task& t, opaque_file_state& s) {
+                return enter_append(t, s, data, size);
+            });
+        }
+
+        inline auto safe_lazy_async_append(std::span<const uint8_t> data) {
+            return safe_lazy_async_append(data.data(), static_cast<uint32_t>(data.size()));
+        }
+
         inline auto async_read(uint32_t size) {
             return detail::io_handle{make_read(size)};
         }
@@ -833,37 +1449,37 @@ namespace fast_task::file {
 
         template <class Rep, class Period>
         inline auto async_read_for(uint32_t size, const std::chrono::duration<Rep, Period>& duration) {
-            return detail::io_handle_until{make_read(size), fast_task::clock::now() + duration};
+            return detail::io_handle_until{make_read(size), fast_task::deadline_after(duration)};
         }
 
         template <class Rep, class Period>
         inline auto async_read_at_for(uint64_t offset, uint32_t size, const std::chrono::duration<Rep, Period>& duration) {
-            return detail::io_handle_until{make_read_at(offset, size), fast_task::clock::now() + duration};
+            return detail::io_handle_until{make_read_at(offset, size), fast_task::deadline_after(duration)};
         }
 
         template <class Rep, class Period>
         inline auto async_read_fixed_for(uint32_t size, const std::chrono::duration<Rep, Period>& duration) {
-            return detail::io_handle_until{make_read_fixed(size), fast_task::clock::now() + duration};
+            return detail::io_handle_until{make_read_fixed(size), fast_task::deadline_after(duration)};
         }
 
         template <class Rep, class Period>
         inline auto async_read_fixed_at_for(uint64_t offset, uint32_t size, const std::chrono::duration<Rep, Period>& duration) {
-            return detail::io_handle_until{make_read_fixed_at(offset, size), fast_task::clock::now() + duration};
+            return detail::io_handle_until{make_read_fixed_at(offset, size), fast_task::deadline_after(duration)};
         }
 
         template <class Rep, class Period>
         inline auto async_write_for(const uint8_t* data, uint32_t size, const std::chrono::duration<Rep, Period>& duration) {
-            return detail::io_handle_until{make_write(data, size), fast_task::clock::now() + duration};
+            return detail::io_handle_until{make_write(data, size), fast_task::deadline_after(duration)};
         }
 
         template <class Rep, class Period>
         inline auto async_write_at_for(uint64_t offset, const uint8_t* data, uint32_t size, const std::chrono::duration<Rep, Period>& duration) {
-            return detail::io_handle_until{make_write_at(offset, data, size), fast_task::clock::now() + duration};
+            return detail::io_handle_until{make_write_at(offset, data, size), fast_task::deadline_after(duration)};
         }
 
         template <class Rep, class Period>
         inline auto async_append_for(const uint8_t* data, uint32_t size, const std::chrono::duration<Rep, Period>& duration) {
-            return detail::io_handle_until{make_append(data, size), fast_task::clock::now() + duration};
+            return detail::io_handle_until{make_append(data, size), fast_task::deadline_after(duration)};
         }
 
         inline auto safe_async_read(uint32_t size) {
@@ -924,37 +1540,37 @@ namespace fast_task::file {
 
         template <class Rep, class Period>
         inline auto safe_async_read_for(uint32_t size, std::chrono::duration<Rep, Period> timeout) {
-            return detail::safe_io_handle_until{make_read(size), fast_task::clock::now() + timeout};
+            return detail::safe_io_handle_until{make_read(size), fast_task::deadline_after(timeout)};
         }
 
         template <class Rep, class Period>
         inline auto safe_async_read_at_for(uint64_t offset, uint32_t size, std::chrono::duration<Rep, Period> timeout) {
-            return detail::safe_io_handle_until{make_read_at(offset, size), fast_task::clock::now() + timeout};
+            return detail::safe_io_handle_until{make_read_at(offset, size), fast_task::deadline_after(timeout)};
         }
 
         template <class Rep, class Period>
         inline auto safe_async_read_fixed_for(uint32_t size, std::chrono::duration<Rep, Period> timeout) {
-            return detail::safe_io_handle_until{make_read_fixed(size), fast_task::clock::now() + timeout};
+            return detail::safe_io_handle_until{make_read_fixed(size), fast_task::deadline_after(timeout)};
         }
 
         template <class Rep, class Period>
         inline auto safe_async_read_fixed_at_for(uint64_t offset, uint32_t size, std::chrono::duration<Rep, Period> timeout) {
-            return detail::safe_io_handle_until{make_read_fixed_at(offset, size), fast_task::clock::now() + timeout};
+            return detail::safe_io_handle_until{make_read_fixed_at(offset, size), fast_task::deadline_after(timeout)};
         }
 
         template <class Rep, class Period>
         inline auto safe_async_write_for(const uint8_t* data, uint32_t size, std::chrono::duration<Rep, Period> timeout) {
-            return detail::safe_io_handle_until{make_write(data, size), fast_task::clock::now() + timeout};
+            return detail::safe_io_handle_until{make_write(data, size), fast_task::deadline_after(timeout)};
         }
 
         template <class Rep, class Period>
         inline auto safe_async_write_at_for(uint64_t offset, const uint8_t* data, uint32_t size, std::chrono::duration<Rep, Period> timeout) {
-            return detail::safe_io_handle_until{make_write_at(offset, data, size), fast_task::clock::now() + timeout};
+            return detail::safe_io_handle_until{make_write_at(offset, data, size), fast_task::deadline_after(timeout)};
         }
 
         template <class Rep, class Period>
         inline auto safe_async_append_for(const uint8_t* data, uint32_t size, std::chrono::duration<Rep, Period> timeout) {
-            return detail::safe_io_handle_until{make_append(data, size), fast_task::clock::now() + timeout};
+            return detail::safe_io_handle_until{make_append(data, size), fast_task::deadline_after(timeout)};
         }
 #endif
     };
@@ -1048,18 +1664,18 @@ namespace fast_task::file {
             private:
                 static constexpr size_t buffer_size = 4096;
                 file_handle& _handle;
-                std::vector<char> read_buffer;
-                std::vector<char> write_buffer;
+                char read_buffer[buffer_size];
+                char write_buffer[buffer_size];
 
             protected:
                 std::streamsize xsgetn(char* s, std::streamsize n) override {
                     std::streamsize total_read = 0;
                     while (total_read < n) {
                         if (gptr() == egptr()) {
-                            uint32_t bytes_read = _handle.read(reinterpret_cast<uint8_t*>(read_buffer.data()), buffer_size);
+                            uint32_t bytes_read = _handle.read(reinterpret_cast<uint8_t*>(read_buffer), buffer_size);
                             if (bytes_read == 0)
                                 break;
-                            setg(read_buffer.data(), read_buffer.data(), read_buffer.data() + bytes_read);
+                            setg(read_buffer, read_buffer, read_buffer + bytes_read);
                         }
                         size_t bytes_to_copy = std::min(static_cast<size_t>(n - total_read), static_cast<size_t>(egptr() - gptr()));
                         traits_type::copy(s + total_read, gptr(), bytes_to_copy);
@@ -1092,10 +1708,10 @@ namespace fast_task::file {
 
                 int_type underflow() override {
                     if (gptr() == egptr()) {
-                        uint32_t bytes_read = _handle.read(reinterpret_cast<uint8_t*>(read_buffer.data()), buffer_size);
+                        uint32_t bytes_read = _handle.read(reinterpret_cast<uint8_t*>(read_buffer), buffer_size);
                         if (bytes_read == 0)
                             return traits_type::eof();
-                        setg(read_buffer.data(), read_buffer.data(), read_buffer.data() + bytes_read);
+                        setg(read_buffer, read_buffer, read_buffer + bytes_read);
                     }
                     return traits_type::to_int_type(*gptr());
                 }
@@ -1114,7 +1730,7 @@ namespace fast_task::file {
                     size_t size = static_cast<size_t>(pptr() - pbase());
                     if (size > 0) {
                         _handle.write(reinterpret_cast<const uint8_t*>(pbase()), static_cast<uint32_t>(size));
-                        setp(write_buffer.data(), write_buffer.data() + buffer_size);
+                        setp(write_buffer, write_buffer + buffer_size);
                     }
                     return 0;
                 }
@@ -1150,7 +1766,7 @@ namespace fast_task::file {
                     if (!_handle.seek_pos(static_cast<int64_t>(off), offset_mode, pointer_type))
                         return std::streampos(std::streamoff(-1));
 
-                    setg(read_buffer.data(), read_buffer.data(), read_buffer.data());
+                    setg(read_buffer, read_buffer, read_buffer);
                     return std::streampos(static_cast<std::streamoff>(_handle.tell_pos(pointer_type)));
                 }
 
@@ -1160,9 +1776,9 @@ namespace fast_task::file {
 
             public:
                 explicit async_filebuf(file_handle& fh)
-                    : _handle(fh), read_buffer(buffer_size), write_buffer(buffer_size) {
-                    setg(read_buffer.data(), read_buffer.data(), read_buffer.data());
-                    setp(write_buffer.data(), write_buffer.data() + buffer_size);
+                    : _handle(fh) {
+                    setg(read_buffer, read_buffer, read_buffer);
+                    setp(write_buffer, write_buffer + buffer_size);
                 }
 
                 ~async_filebuf() {
@@ -1175,6 +1791,7 @@ namespace fast_task::file {
 
             class async_iofstream : public std::iostream {
                 file_handle handle;
+                std::unique_ptr<async_filebuf> buf;
 
             public:
                 explicit async_iofstream(
@@ -1211,7 +1828,8 @@ namespace fast_task::file {
                     int prot = default_prot
                 ) : std::iostream(nullptr), handle(file_handle::open(path.string(), to_open_mode(mode), to_open_action(mode), to_flags(mode), to_protection_mode(mode, prot))) {
                     if (handle.is_open()) {
-                        set_rdbuf(new async_filebuf(handle));
+                        buf = std::make_unique<async_filebuf>(handle);
+                        set_rdbuf(buf.get());
                         clear();
                     } else
                         setstate(std::ios_base::badbit);
@@ -1226,21 +1844,22 @@ namespace fast_task::file {
                     pointer_mode pointer_mode = pointer_mode::combined
                 ) : std::iostream(nullptr), handle(file_handle::open(path.string(), open, action, flags, share, pointer_mode)) {
                     if (handle.is_open()) {
-                        set_rdbuf(new async_filebuf(handle));
+                        buf = std::make_unique<async_filebuf>(handle);
+                        set_rdbuf(buf.get());
                         clear();
                     } else
                         setstate(std::ios_base::badbit);
                 }
 
                 ~async_iofstream() {
-                    if (auto* buf = rdbuf()) {
+                    if (buf) {
                         try {
                             if (handle.is_open())
                                 flush();
                         } catch (...) {
                         }
                         set_rdbuf(nullptr);
-                        delete buf;
+                        buf.reset();
                     }
                 }
 
@@ -1252,6 +1871,7 @@ namespace fast_task::file {
             class atomic_async_ofstream : public std::iostream {
                 file_handle handle;
                 std::filesystem::path real_path;
+                std::unique_ptr<async_filebuf> buf;
 
             public:
                 explicit atomic_async_ofstream(const char* str)
@@ -1279,21 +1899,22 @@ namespace fast_task::file {
                       ),
                       real_path(path) {
                     if (handle.is_open()) {
-                        set_rdbuf(new async_filebuf(handle));
+                        buf = std::make_unique<async_filebuf>(handle);
+                        set_rdbuf(buf.get());
                         clear();
                     } else
                         setstate(std::ios_base::badbit);
                 }
 
                 ~atomic_async_ofstream() {
-                    if (auto* buf = rdbuf()) {
+                    if (buf) {
                         try {
                             if (handle.is_open())
                                 flush();
                         } catch (...) {
                         }
                         set_rdbuf(nullptr);
-                        delete buf;
+                        buf.reset();
                     }
                     if (handle.is_open()) {
                         try {

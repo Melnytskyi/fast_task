@@ -69,7 +69,8 @@ namespace fast_task {
         std::atomic<uint64_t> fold_seq{0};
         mutable fast_task::native::spin_lock counter_fold_lock;
 
-        alignas(64) std::array<external_counter_shard, 4> external_shards{};
+        static constexpr size_t external_shard_count = 8;
+        alignas(64) std::array<external_counter_shard, external_shard_count> external_shards{};
 
         alignas(64) std::atomic<uint32_t> idle_waiters{0};
         scheduler_event idle_event;
@@ -96,10 +97,56 @@ namespace fast_task {
         uint32_t pool_gen = 0;
         std::atomic<bool> closing{false};
         std::atomic<bool> slot_released{false};
-        std::atomic<bool> global_queue_nonempty{false};
-        alignas(64) std::atomic<uint32_t> host_waiters{0};
-        std::atomic<uint32_t> driver_host_waiters{0};
-        std::atomic<uint32_t> non_driver_host_waiters{0};
+        alignas(64) std::atomic<bool> global_queue_nonempty{false};
+
+        // Packed 64-bit host waiter counts (single seq_cst RMW per enter/exit, single load for driver):
+        // [0..20]  total host waiters (worker_context::wait)
+        // [21..41] driver-polling host waiters
+        // [42..62] non-driver host waiters
+        static constexpr uint64_t host_total_one = 1ull;
+        static constexpr uint64_t host_driver_one = 1ull << 21;
+        static constexpr uint64_t host_nondriver_one = 1ull << 42;
+        static constexpr uint64_t host_field_mask = (1ull << 21) - 1ull;
+        static constexpr uint64_t host_total_mask = host_field_mask;
+        static constexpr uint64_t host_driver_mask = host_field_mask << 21;
+        static constexpr uint64_t host_nondriver_mask = host_field_mask << 42;
+        alignas(64) std::atomic<uint64_t> host_waiter_word{0};
+
+        void add_host_waiter(bool driver_capable, bool track_total) noexcept {
+            const uint64_t delta = (track_total ? host_total_one : 0ull) |
+                                   (driver_capable ? host_driver_one : host_nondriver_one);
+            host_waiter_word.fetch_add(delta, std::memory_order_seq_cst);
+        }
+
+        void sub_host_waiter(bool driver_capable, bool track_total, std::memory_order order = std::memory_order_seq_cst) noexcept {
+            const uint64_t delta = (track_total ? host_total_one : 0ull) |
+                                   (driver_capable ? host_driver_one : host_nondriver_one);
+            host_waiter_word.fetch_sub(delta, order);
+        }
+
+        uint64_t load_host_waiters(std::memory_order order = std::memory_order_seq_cst) const noexcept {
+            return host_waiter_word.load(order);
+        }
+
+        static constexpr bool has_total_host_waiters(uint64_t word) noexcept {
+            return (word & host_total_mask) != 0;
+        }
+
+        static constexpr bool has_driver_host_waiters(uint64_t word) noexcept {
+            return (word & host_driver_mask) != 0;
+        }
+
+        static constexpr bool has_non_driver_host_waiters(uint64_t word) noexcept {
+            return (word & host_nondriver_mask) != 0;
+        }
+
+        uint32_t driver_host_waiters_count(std::memory_order order = std::memory_order_seq_cst) const noexcept {
+            return static_cast<uint32_t>((host_waiter_word.load(order) >> 21) & host_field_mask);
+        }
+
+        uint32_t non_driver_host_waiters_count(std::memory_order order = std::memory_order_seq_cst) const noexcept {
+            return static_cast<uint32_t>((host_waiter_word.load(order) >> 42) & host_field_mask);
+        }
 
     protected:
         worker_pool_storage() noexcept = default;
@@ -129,19 +176,30 @@ namespace fast_task {
 
     struct FT_API_LOCAL no_registry {};
 
-    template <scheduler::queue_policy Q,
-              scheduler::idle_policy I,
-              scheduler::worker_balancer B,
-              bool IsGlobal,
-              worker_scale S,
-              counter_mode C,
-              driver_mode D>
+    struct FT_API_LOCAL pool_policy_pack {
+        scheduler::queue_policy queue = scheduler::queue_policy::work_stealing_lifo;
+        scheduler::idle_policy idle = scheduler::idle_policy::wait;
+        scheduler::worker_balancer balancer = scheduler::worker_balancer::none;
+        bool is_global = false;
+        worker_scale scale = worker_scale::dynamic;
+        counter_mode counters = counter_mode::enabled;
+        driver_mode driver = driver_mode::enabled;
+
+        constexpr bool is_dynamic() const noexcept {
+            return scale == worker_scale::dynamic;
+        }
+
+        constexpr bool has_registry() const noexcept {
+            return queue == scheduler::queue_policy::work_stealing_lifo && scale != worker_scale::single_fixed;
+        }
+    };
+
+    template <pool_policy_pack P>
     struct FT_API_LOCAL configured_worker_pool_storage : worker_pool_storage {
-        static constexpr bool uses_global_registry =
-            IsGlobal && Q == scheduler::queue_policy::work_stealing_lifo && S != worker_scale::single_fixed;
-        static constexpr bool uses_local_registry =
-            !IsGlobal && Q == scheduler::queue_policy::work_stealing_lifo && S != worker_scale::single_fixed;
-        static constexpr bool uses_local_counter_bank = !IsGlobal && !uses_local_registry;
+        static constexpr pool_policy_pack policy = P;
+        static constexpr bool uses_global_registry = P.is_global && P.has_registry();
+        static constexpr bool uses_local_registry = !P.is_global && P.has_registry();
+        static constexpr bool uses_local_counter_bank = !P.is_global && !uses_local_registry;
         static constexpr bool has_registry = uses_global_registry || uses_local_registry;
 
         using registry_storage_t = std::conditional_t<
@@ -149,9 +207,9 @@ namespace fast_task {
             binded_executor_registry,
             std::conditional_t<uses_local_counter_bank, counter_bank<FT_BINDED_MAX_SLOTS>, no_registry>>;
 
-        queue_storage<Q> queue_data;
+        queue_storage<P.queue> queue_data;
         registry_storage_t registry_data;
-        pool_balancer<B> balancer;
+        pool_balancer<P.balancer> balancer;
 
         configured_worker_pool_storage();
 
@@ -161,18 +219,37 @@ namespace fast_task {
         configured_worker_pool_storage& operator=(configured_worker_pool_storage&&) = delete;
     };
 
-    using global_pool_storage_type = configured_worker_pool_storage<
-        scheduler::queue_policy::work_stealing_lifo,
-        scheduler::idle_policy::wait,
-        scheduler::worker_balancer::none,
-        true,
-        worker_scale::dynamic,
-        counter_mode::enabled,
-        driver_mode::enabled>;
+    using global_pool_storage_type = configured_worker_pool_storage<pool_policy_pack{
+        .queue = scheduler::queue_policy::work_stealing_lifo,
+        .idle = scheduler::idle_policy::wait,
+        .balancer = scheduler::worker_balancer::none,
+        .is_global = true,
+        .scale = worker_scale::dynamic,
+        .counters = counter_mode::enabled,
+        .driver = driver_mode::enabled,
+    }>;
 
     static_assert(sizeof(global_pool_storage_type) <= worker_pool_storage_size, "the global pool storage must fit into worker_pool_storage_size");
-    static_assert(sizeof(configured_worker_pool_storage<scheduler::queue_policy::priority_fifo, scheduler::idle_policy::busy_spin, scheduler::worker_balancer::hill_climb, false, worker_scale::dynamic, counter_mode::enabled, driver_mode::enabled>) <= worker_pool_storage_size, "priority_fifo + busy_spin storage exceeds worker_pool_storage_size");
-    static_assert(sizeof(configured_worker_pool_storage<scheduler::queue_policy::work_stealing_lifo, scheduler::idle_policy::busy_spin, scheduler::worker_balancer::hill_climb, false, worker_scale::dynamic, counter_mode::enabled, driver_mode::enabled>) <= worker_pool_storage_size, "work_stealing_lifo + hill_climb storage exceeds worker_pool_storage_size");
+    static_assert(sizeof(configured_worker_pool_storage<pool_policy_pack{
+                      .queue = scheduler::queue_policy::priority_fifo,
+                      .idle = scheduler::idle_policy::busy_spin,
+                      .balancer = scheduler::worker_balancer::hill_climb,
+                      .is_global = false,
+                      .scale = worker_scale::dynamic,
+                      .counters = counter_mode::enabled,
+                      .driver = driver_mode::enabled,
+                  }>) <= worker_pool_storage_size,
+                  "priority_fifo + busy_spin storage exceeds worker_pool_storage_size");
+    static_assert(sizeof(configured_worker_pool_storage<pool_policy_pack{
+                      .queue = scheduler::queue_policy::work_stealing_lifo,
+                      .idle = scheduler::idle_policy::busy_spin,
+                      .balancer = scheduler::worker_balancer::hill_climb,
+                      .is_global = false,
+                      .scale = worker_scale::dynamic,
+                      .counters = counter_mode::enabled,
+                      .driver = driver_mode::enabled,
+                  }>) <= worker_pool_storage_size,
+                  "work_stealing_lifo + hill_climb storage exceeds worker_pool_storage_size");
     static_assert(alignof(global_pool_storage_type) <= 64, "worker_pool_storage alignment must not exceed a cache line");
 }
 

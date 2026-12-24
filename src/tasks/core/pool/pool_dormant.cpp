@@ -74,6 +74,12 @@ namespace fast_task {
             fast_task::lock_guard guard(glob.pools.dormant_broker.lock);
             if (!glob.pools.dormant_broker.open)
                 return false;
+            if (borrower.threads.dormant() != 0 || borrower.threads.borrowed_in() != 0)
+                return false;
+            const uint16_t cur_active = borrower.threads.active();
+            if (cur_active == 0 ||
+                static_cast<uint32_t>(cur_active) + borrower.threads.dormant() + borrower.threads.pending() + borrower.threads.borrowed_in() >= borrower.threads.max_limit())
+                return false;
             for (uint16_t i = 0; i < pool_table_size; ++i) {
                 auto candidate = acquire_pool_ref(static_cast<uint8_t>(i));
                 if (!candidate || candidate.get() == &borrower)

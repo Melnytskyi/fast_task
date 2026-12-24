@@ -97,7 +97,6 @@ namespace fast_task {
     template <counter_mode C>
     void in_place_run(executors_local& loc, task_object* data) {
         run_scope_guard<C> run_guard(loc);
-        data->increment_awake_check();
         try {
             if (!checkCancellation()) {
                 if (auto* ov = data->on_start_override.load(std::memory_order_acquire))
@@ -151,7 +150,6 @@ namespace fast_task {
     template <counter_mode C>
     void in_coroutine_run(executors_local& loc, task_object* data) {
         run_scope_guard<C> run_guard(loc);
-        data->increment_awake_check();
         try {
             if (!checkCancellation()) {
                 if (auto* ov = data->on_start_override.load(std::memory_order_acquire))
@@ -160,16 +158,19 @@ namespace fast_task {
                     data->vtable->on_start(data->user_data());
                 if (!data->get_is_restartable()) {
                     loc.pending_timer = fast_task::time_point::min();
+                    loc.pending_timer_node = nullptr;
                     complete_and_account<C>(loc, data, true, false, &run_guard);
                 }
             } else {
                 loc.pending_timer = fast_task::time_point::min();
+                loc.pending_timer_node = nullptr;
                 cleanup_aborted_coroutine(data);
                 complete_and_account<C>(loc, data, true, true, &run_guard);
             }
         } catch (const task_cancellation& cancel) {
             forceCancelCancellation(cancel);
             loc.pending_timer = fast_task::time_point::min();
+            loc.pending_timer_node = nullptr;
             cleanup_aborted_coroutine(data);
             complete_and_account<C>(loc, data, true, true, &run_guard);
         } catch (...) {
@@ -189,6 +190,7 @@ namespace fast_task {
                 }
             }
             loc.pending_timer = fast_task::time_point::min();
+            loc.pending_timer_node = nullptr;
             cleanup_aborted_coroutine(data);
             complete_and_account<C>(loc, data, true, true, &run_guard);
         }
@@ -196,16 +198,25 @@ namespace fast_task {
 
     namespace {
         inline void arm_pending_timer(executors_local& loc) {
-            if (loc.pending_timer == fast_task::time_point::min())
+            if (loc.pending_timer == fast_task::time_point::min() ||
+                loc.pending_timer == fast_task::time_point::max()) {
+                loc.pending_timer = fast_task::time_point::min();
+                loc.pending_timer_node = nullptr;
                 return;
-            makeTimeWait(loc.pending_timer);
+            }
+            const auto tp = loc.pending_timer;
+            timer_node* node = loc.pending_timer_node;
             loc.pending_timer = fast_task::time_point::min();
+            loc.pending_timer_node = nullptr;
+            makeTimeWait(tp, node);
         }
 
         inline void unlock_pending_spin(executors_local& loc) noexcept {
             if (loc.pending_unlock_spin) {
                 auto* spin = loc.pending_unlock_spin;
-                loc.pending_unlock_spin = nullptr;
+                loc.pending_timer = fast_task::time_point::min();
+        loc.pending_timer_node = nullptr;
+        loc.pending_unlock_spin = nullptr;
                 interrupt_unsafe_region::lock();
                 spin->unlock();
             }
@@ -340,10 +351,18 @@ namespace fast_task {
                 uint64_t cur = data->control.load(std::memory_order_acquire);
                 for (;;) {
                     const auto st = task_object::extract_status(cur);
-                    if (st == task_object::status_e::ended || st == task_object::status_e::cancelling)
+                    if (st == task_object::status_e::ended || st == task_object::status_e::cancelling) {
+                        if (data->unused.load(std::memory_order_acquire) != nullptr)
+                            cancel_and_free_task_timer(*data);
                         goto end_task;
+                    }
                     uint64_t next = task_object::with_status(cur, task_object::status_e::running) |
                                     static_cast<uint64_t>(task_object::state_f::has_started);
+                    if (mode == task_object::execution_mode::stackless_callback ||
+                        mode == task_object::execution_mode::as_coroutine) {
+                        const uint16_t next_ac = static_cast<uint16_t>(task_object::extract_awake_check(cur) + 1u);
+                        next = task_object::with_awake_check(next, next_ac);
+                    }
                     if (mode != task_object::execution_mode::stackless_callback)
                         next &= ~static_cast<uint64_t>(task_object::state_f::resume_requested);
                     if (data->control.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire))
@@ -351,7 +370,10 @@ namespace fast_task {
                 }
             }
 
-            worker_mode_desk("process task - ", this_task::get_id());
+            if (data->unused.load(std::memory_order_acquire) != nullptr)
+                cancel_and_free_task_timer(*data);
+            if (task::enable_task_naming) [[unlikely]]
+                worker_mode_desk("process task - ", this_task::get_id());
             switch (mode) {
             case task_object::execution_mode::stackfull:
             case task_object::execution_mode::_stackfull_reserved:
@@ -425,6 +447,8 @@ namespace fast_task {
             loc.transfer_state.transfers = 0;
         loc.is_task_thread = false;
         loc.context_in_swap = false;
+        loc.pending_timer = fast_task::time_point::min();
+        loc.pending_timer_node = nullptr;
         loc.pending_unlock_spin = nullptr;
         loc.pending_post_unlock_fn = nullptr;
         loc.pending_post_unlock_arg = nullptr;
@@ -477,8 +501,7 @@ namespace fast_task {
                 if ((cur & static_cast<uint64_t>(task_object::state_f::resume_requested)) != 0) {
                     next &= ~static_cast<uint64_t>(task_object::state_f::resume_requested);
                     iter_yield = true;
-                } else if (mode == task_object::execution_mode::as_coroutine &&
-                           (cur & static_cast<uint64_t>(task_object::state_f::cancellation_requested)) != 0 &&
+                } else if ((cur & static_cast<uint64_t>(task_object::state_f::cancellation_requested)) != 0 &&
                            (cur & static_cast<uint64_t>(task_object::state_f::awaked)) == 0) {
                     next |= static_cast<uint64_t>(task_object::state_f::awaked);
                     iter_yield = true;
@@ -503,14 +526,17 @@ namespace fast_task {
         }
         loc.yield_request = false;
         if (end_of_life) {
-            if (auto* ov = get_data(loc.curr_task).on_start_override.exchange(nullptr, std::memory_order_acq_rel))
-                ov->on_destruct(ov);
+            auto& finished_end = get_data(loc.curr_task);
+            if (finished_end.on_start_override.load(std::memory_order_acquire) != nullptr) {
+                if (auto* ov = finished_end.on_start_override.exchange(nullptr, std::memory_order_acq_rel))
+                    ov->on_destruct(ov);
+            }
             if (should_decrement) {
                 if constexpr (C == counter_mode::enabled) {
-                    task_mark_completed(get_data(loc.curr_task), &loc, acc_pool_slot);
+                    task_mark_completed(finished_end, &loc, acc_pool_slot);
                 } else {
                     if (acc_pool_slot != task_object::unassigned_pool_slot) [[unlikely]]
-                        task_mark_completed(get_data(loc.curr_task), &loc, acc_pool_slot);
+                        task_mark_completed(finished_end, &loc, acc_pool_slot);
                 }
             }
         } else if (do_yield_transfer) {
@@ -520,7 +546,8 @@ namespace fast_task {
         }
 
         loc.curr_task = nullptr;
-        worker_mode_desk("idle ", 0);
+        if (task::enable_task_naming) [[unlikely]]
+            worker_mode_desk("idle ", 0);
         return false;
     }
 

@@ -9,7 +9,7 @@
 namespace fast_task {
     std::shared_ptr<future<void>> future<void>::make_ready() {
         std::shared_ptr<future> future_ = std::make_shared<future>();
-        future_->task_ = task::callback_dummy(nullptr, nullptr, nullptr, nullptr, nullptr);
+        future_->task_ = task::create(nullptr);
         future_->task_.end_dummy([](auto) {});
         future_->has_result = true;
         return future_;

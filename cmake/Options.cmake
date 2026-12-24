@@ -17,6 +17,10 @@ endif()
 option(FAST_TASK_INCLUDE_THREAD_INTERRUPT_CODE "Allows the code to stop the thread and execute custom function on top of its stack, doesn't have effect if FAST_TASK_ENABLE_PREEMPTIVE_SCHEDULER enabled" ${_ft_default_thread_interrupt})
 unset(_ft_default_thread_interrupt)
 option(FAST_TASK_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
+option(FAST_TASK_NATIVE_ARCH "Enable host-specific ISA optimizations (-march=native / AVX2)" OFF)
+set(FAST_TASK_PGO "OFF" CACHE STRING "Profile-Guided Optimization mode: OFF, GENERATE, USE")
+set_property(CACHE FAST_TASK_PGO PROPERTY STRINGS "OFF" "GENERATE" "USE")
+set(FAST_TASK_PGO_DIR "${CMAKE_BINARY_DIR}/pgo-profiles" CACHE PATH "Directory for PGO profile data")
 
 set(FAST_TASK_SANITIZERS "" CACHE STRING
   "Comma- or semicolon-separated sanitizers to enable for fast_task and its tests (e.g. address, undefined, thread, address,undefined).")

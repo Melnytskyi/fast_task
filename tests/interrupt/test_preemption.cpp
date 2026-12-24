@@ -562,3 +562,71 @@ TEST(PreemptionTest, PreemptedExpiredTaskCancelsAtCooperativePointWithoutCrash) 
 
     fast_task::scheduler::shut_down();
 }
+
+namespace {
+    [[gnu::noinline]] compute_result deep_preempt_compute(int depth, uint64_t seed) {
+        volatile uint64_t frame_guard[64];
+        frame_guard[0] = seed ^ static_cast<uint64_t>(depth);
+        frame_guard[63] = seed + static_cast<uint64_t>(depth);
+        if (depth > 0) {
+            auto sub = deep_preempt_compute(depth - 1, seed ^ frame_guard[0]);
+            return compute_result{
+                sub.int_acc ^ frame_guard[0] ^ frame_guard[63],
+                sub.fp_acc + static_cast<double>(depth) * 0.25
+            };
+        }
+        return run_compute_workload(seed, 120000);
+    }
+}
+
+TEST(PreemptionTest, HighFrequencyDeepStackAndFloatingPointPreservation) {
+    if (!fast_task::scheduler::preemption_enabled())
+        GTEST_SKIP() << "Built without FAST_TASK_ENABLE_PREEMPTIVE_SCHEDULER";
+
+    auto pool = fast_task::scheduler::worker_pool::create(single_worker_options(2));
+    ASSERT_TRUE(wait_workers(pool, 2));
+
+    constexpr int kTasks = 8;
+    std::vector<compute_result> expected(kTasks);
+    for (int i = 0; i < kTasks; ++i)
+        expected[i] = deep_preempt_compute(16, static_cast<uint64_t>(i + 1) * 1337ULL);
+
+    std::vector<compute_result> actual(kTasks);
+    std::vector<fast_task::task> tasks;
+    std::atomic<size_t> total_interrupts{0};
+
+    for (int i = 0; i < kTasks; ++i) {
+        auto t = fast_task::task::create(
+            [&, i] {
+                compute_result acc = deep_preempt_compute(16, static_cast<uint64_t>(i + 1) * 1337ULL);
+                const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+                int r = 0;
+                while (std::chrono::steady_clock::now() < until) {
+                    auto cur = deep_preempt_compute(16, static_cast<uint64_t>(i + 1) * 1337ULL);
+                    if (cur.int_acc != acc.int_acc || cur.fp_acc != acc.fp_acc)
+                        acc = cur;
+                    if ((++r & 63) == 0) {
+                        fast_task::interrupt_unsafe_region guard;
+                        (void)std::chrono::steady_clock::now();
+                    }
+                }
+                actual[i] = acc;
+            },
+            nullptr,
+            fast_task::time_point::min(),
+            fast_task::task_priority::background
+        );
+        pool.post(t);
+        tasks.push_back(std::move(t));
+    }
+
+    for (int i = 0; i < kTasks; ++i) {
+        tasks[i].await_task();
+        total_interrupts.fetch_add(tasks[i].get_counter_interrupt(), std::memory_order_relaxed);
+        EXPECT_EQ(actual[i].int_acc, expected[i].int_acc) << "task " << i;
+        EXPECT_DOUBLE_EQ(actual[i].fp_acc, expected[i].fp_acc) << "task " << i;
+    }
+
+    EXPECT_GE(total_interrupts.load(), 1u);
+    fast_task::scheduler::shut_down();
+}

@@ -59,7 +59,7 @@ namespace fast_task::net {
         read_write
     };
 
-    struct alignas(std::max_align_t) opaque_network_state {
+    struct alignas(std::max_align_t) FT_API opaque_network_state {
         std::byte data[384];
         void (*destruct)(void*) = nullptr;
 

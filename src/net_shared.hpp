@@ -119,15 +119,19 @@ namespace fast_task::net {
         if (!port)
             throw std::invalid_argument("Invalid ip4 address");
         uint16_t port_num = parse_port(port + 1);
-        std::string ip(ip_port, port);
-        if (ip == "localhost") {
+        const size_t ip_len = static_cast<size_t>(port - ip_port);
+        if (ip_len == 0 || ip_len >= 64)
+            throw std::invalid_argument("Invalid ip4 address");
+        char ip[64];
+        memcpy(ip, ip_port, ip_len);
+        ip[ip_len] = '\0';
+        if (ip_len == 9 && memcmp(ip, "localhost", 9) == 0) {
             internal_makeIP4(addr_storage, "127.0.0.1", port_num);
             return;
         }
-        char first_ch = ip.empty() ? '\0' : ip[0];
-        if (!std::isdigit((unsigned char)first_ch))
+        if (!std::isdigit((unsigned char)ip[0]))
             throw std::invalid_argument("Invalid ip4 address (only IP literals and localhost accepted; use address::resolve() for hostnames)");
-        internal_makeIP4(addr_storage, ip.c_str(), port_num);
+        internal_makeIP4(addr_storage, ip, port_num);
     }
 
     void internal_makeIP6_port(universal_address& addr_storage, const char* ip_port) {
@@ -153,8 +157,13 @@ namespace fast_task::net {
             memcpy(&addr_storage, &addr6, sizeof(addr6));
             return;
         }
-        std::string ip(ip_port + 1, port);
-        internal_makeIP6(addr_storage, ip.c_str(), port_num);
+        const size_t ip_len = static_cast<size_t>(port - (ip_port + 1));
+        if (ip_len >= 64)
+            throw std::invalid_argument("Invalid ip6:port address");
+        char ip[64];
+        memcpy(ip, ip_port + 1, ip_len);
+        ip[ip_len] = '\0';
+        internal_makeIP6(addr_storage, ip, port_num);
     }
 
     void internal_makeIP_port(universal_address& addr_storage, const char* ip_port) {

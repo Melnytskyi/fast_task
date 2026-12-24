@@ -214,7 +214,7 @@ TEST(DriverContext, DriverPoolsMaskHighSlotsAndRecycling) {
 
         ASSERT_TRUE(eventually([&] {
             return waiter_parked.load(std::memory_order_acquire) &&
-                   fast_task::scheduler::storage_of(high_pool).driver_host_waiters.load(std::memory_order_seq_cst) == 1u;
+                   fast_task::scheduler::storage_of(high_pool).driver_host_waiters_count(std::memory_order_seq_cst) == 1u;
         }));
 
         // Schedule a short timer bound to high_pool so wake_driver_candidate() wakes
@@ -310,9 +310,9 @@ TEST(DriverContext, AllowDriverPollingPropagationAndKB3) {
         });
         const bool saw_non_drv = eventually([&] {
             return in_wait.load(std::memory_order_acquire) &&
-                   fast_task::scheduler::storage_of(no_drv_pool).non_driver_host_waiters.load(std::memory_order_seq_cst) == 1u;
+                   fast_task::scheduler::storage_of(no_drv_pool).non_driver_host_waiters_count(std::memory_order_seq_cst) == 1u;
         });
-        const uint32_t drv_waiters = fast_task::scheduler::storage_of(no_drv_pool).driver_host_waiters.load(std::memory_order_seq_cst);
+        const uint32_t drv_waiters = fast_task::scheduler::storage_of(no_drv_pool).driver_host_waiters_count(std::memory_order_seq_cst);
         no_drv_pool.post(fast_task::task::create([] {}));
         waiter.join();
         ASSERT_TRUE(saw_non_drv);
@@ -386,7 +386,7 @@ TEST(DriverContext, AllowDriverPollingPropagationAndKB3) {
         });
 
         const bool parked_waiter = eventually([&] {
-            return fast_task::scheduler::storage_of(drv_pool).driver_host_waiters.load(std::memory_order_seq_cst) == 1u;
+            return fast_task::scheduler::storage_of(drv_pool).driver_host_waiters_count(std::memory_order_seq_cst) == 1u;
         });
         if (!parked_waiter) {
             fast_task::glob.driver.driver_lock.unlock();
@@ -613,7 +613,7 @@ TEST(DriverContext, KB7IoSubmissionWakesParkedDriverHostWaiter) {
         });
 
         ASSERT_TRUE(eventually([&] {
-            return fast_task::scheduler::storage_of(drv_pool).driver_host_waiters.load(std::memory_order_seq_cst) == 1u;
+            return fast_task::scheduler::storage_of(drv_pool).driver_host_waiters_count(std::memory_order_seq_cst) == 1u;
         }));
         std::this_thread::sleep_for(10ms);
 

@@ -47,19 +47,11 @@ namespace fast_task::scheduler {
 
             host_waiter_guard(worker_pool_storage& p, bool driver_capable_) noexcept
                 : pool(p), driver_capable(driver_capable_) {
-                pool.host_waiters.fetch_add(1, std::memory_order_seq_cst);
-                if (driver_capable)
-                    pool.driver_host_waiters.fetch_add(1, std::memory_order_seq_cst);
-                else
-                    pool.non_driver_host_waiters.fetch_add(1, std::memory_order_seq_cst);
+                pool.add_host_waiter(driver_capable, true);
             }
 
             ~host_waiter_guard() noexcept {
-                if (driver_capable)
-                    pool.driver_host_waiters.fetch_sub(1, std::memory_order_seq_cst);
-                else
-                    pool.non_driver_host_waiters.fetch_sub(1, std::memory_order_seq_cst);
-                pool.host_waiters.fetch_sub(1, std::memory_order_relaxed);
+                pool.sub_host_waiter(driver_capable, true, std::memory_order_seq_cst);
             }
 
             host_waiter_guard(const host_waiter_guard&) = delete;

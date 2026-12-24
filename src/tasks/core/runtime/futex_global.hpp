@@ -63,12 +63,27 @@ namespace fast_task {
             void* check_data = nullptr;
         };
 
+        static constexpr size_t bucket_count = 4096;
+        static constexpr size_t sub_heads = 4;
+
         struct alignas(hardware_destructive_interference_size) bucket {
             fast_task::native::spin_lock lock;
-            wait_node* addresses = nullptr;
-        };
+            wait_node* addresses[sub_heads]{};
 
-        bucket buckets[4096];
+            static size_t sub_index(void* addr) noexcept {
+                size_t h = reinterpret_cast<size_t>(addr);
+                h ^= (h >> 17) ^ (h >> 11) ^ (h >> 5);
+                return (h >> 3) & (sub_heads - 1);
+            }
+
+            wait_node*& head_for(void* addr) noexcept {
+                return addresses[sub_index(addr)];
+            }
+        };
+        static_assert(sizeof(bucket) == hardware_destructive_interference_size,
+                      "futex_global_t::bucket must fit in one cache line");
+
+        bucket buckets[bucket_count];
 
         inline bucket& get_bucket(void* addr) {
             size_t h = reinterpret_cast<size_t>(addr);

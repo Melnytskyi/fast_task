@@ -383,14 +383,14 @@ namespace fast_task {
         return enter_wait(waiter, st);
     }
 
-    task_object* task_object::alloc() {
+    task_object* task_object::alloc_init(const task_vtable* vtable, uint64_t ctrl) {
         auto obj = static_cast<task_object*>(get_alloc_loc().task_cache.allocate());
 
         obj->exdata.store(nullptr, std::memory_order_relaxed);
-        obj->control.store(with_status(0, status_e::created), std::memory_order_relaxed);
+        obj->control.store(ctrl, std::memory_order_relaxed);
         obj->tls_data.store(nullptr, std::memory_order_relaxed);
         obj->unused.store(nullptr, std::memory_order_relaxed);
-        obj->vtable = nullptr;
+        obj->vtable = vtable;
         obj->on_start_override.store(nullptr, std::memory_order_relaxed);
         obj->link_counter.store(1, std::memory_order_relaxed);
         obj->priority = task_priority::high;
@@ -398,6 +398,10 @@ namespace fast_task {
         //obj->reserved_cl0 = 0;
         FT_DEBUG_ONLY(register_object(obj));
         return obj;
+    }
+
+    task_object* task_object::alloc() {
+        return alloc_init(nullptr, with_status(0, status_e::created));
     }
 
     task_object* task_object::use(task_object* obj) noexcept {
@@ -417,13 +421,20 @@ namespace fast_task {
         if (!obj)
             return;
         if (obj->link_counter.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-            const bool started = obj->is_scheduled();
+            if (obj->unused.load(std::memory_order_relaxed) != nullptr)
+                cancel_and_free_task_timer(*obj);
 
-            if (auto* ov = obj->on_start_override.exchange(nullptr, std::memory_order_acq_rel))
-                ov->on_destruct(ov);
+            uint64_t ctrl = obj->control.load(std::memory_order_acquire);
+            const auto init_st = task_object::extract_status(ctrl);
+            const bool started = init_st != task_object::status_e::created;
+
+            if (obj->on_start_override.load(std::memory_order_relaxed) != nullptr) {
+                if (auto* ov = obj->on_start_override.exchange(nullptr, std::memory_order_acq_rel))
+                    ov->on_destruct(ov);
+            }
 
             if (obj->vtable && obj->vtable->on_destruct &&
-                (obj->control.load(std::memory_order_acquire) & static_cast<uint64_t>(task_object::state_f::is_destructed)) == 0)
+                (ctrl & static_cast<uint64_t>(task_object::state_f::is_destructed)) == 0)
                 obj->vtable->on_destruct(obj->user_data());
 
             if (auto* ex = obj->exdata.load(std::memory_order_acquire)) {
@@ -431,8 +442,9 @@ namespace fast_task {
                 obj->exdata.store(nullptr, std::memory_order_relaxed);
             }
 
-            const bool ended = obj->is_ended();
-            if (!ended && started && !obj->get_completed()) {
+            const bool ended = init_st == task_object::status_e::ended;
+            const bool completed = (ctrl & static_cast<uint64_t>(task_object::state_f::completed)) != 0;
+            if (!ended && started && !completed) {
                 uint32_t acc_pool_slot = task_object::unassigned_pool_slot;
                 const bool claimed = obj->claim_completion_for_end(&acc_pool_slot);
                 if (claimed && acc_pool_slot != task_object::unassigned_pool_slot)
@@ -440,6 +452,7 @@ namespace fast_task {
                 obj->publish_ended_and_notify(false, false);
                 if (claimed && acc_pool_slot != task_object::unassigned_pool_slot)
                     task_notify_completed(nullptr, acc_pool_slot);
+                ctrl = obj->control.load(std::memory_order_relaxed);
             }
 
 #ifdef FT_ENABLE_ABORT_IF_NEVER_STARTED
@@ -451,7 +464,10 @@ namespace fast_task {
             if (obj->vtable && obj->vtable->heap_allocated)
                 delete const_cast<task_vtable*>(obj->vtable);
 
-            obj->set_status(task_object::status_e::released);
+            obj->control.store(
+                task_object::with_status(ctrl, task_object::status_e::released),
+                std::memory_order_release
+            );
             get_alloc_loc().task_cache.deallocate(obj);
             FT_DEBUG_ONLY(unregister_object(obj));
         }

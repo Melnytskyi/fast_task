@@ -27,4 +27,31 @@ namespace fast_task::interrupt {
     void FT_API_LOCAL uninstall_timer_handle_local();
 }
 
+namespace fast_task::detail {
+#ifdef FT_ENABLE_PREEMPTIVE_SCHEDULER
+    inline void ir_lock() {
+        interrupt_unsafe_region::lock();
+    }
+
+    inline void ir_unlock() {
+        interrupt_unsafe_region::unlock();
+    }
+
+    using internal_interrupt_unsafe_region = interrupt_unsafe_region;
+#else
+    inline void ir_lock() noexcept {}
+
+    inline void ir_unlock() noexcept {}
+
+    struct FT_API_LOCAL internal_interrupt_unsafe_region {
+        internal_interrupt_unsafe_region() noexcept {}
+        ~internal_interrupt_unsafe_region() noexcept {}
+        internal_interrupt_unsafe_region(const internal_interrupt_unsafe_region&) = delete;
+        internal_interrupt_unsafe_region& operator=(const internal_interrupt_unsafe_region&) = delete;
+        internal_interrupt_unsafe_region(internal_interrupt_unsafe_region&&) = delete;
+        internal_interrupt_unsafe_region& operator=(internal_interrupt_unsafe_region&&) = delete;
+    };
+#endif
+}
+
 #endif

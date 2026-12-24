@@ -9,6 +9,8 @@
 #pragma once
 
 #include <chrono>
+#include <cmath>
+#include <type_traits>
 
 namespace fast_task {
     // Every deadline, timeout and timer tick in the library uses this clock.
@@ -53,6 +55,9 @@ namespace fast_task {
     template <class Rep, class Period>
     inline time_point deadline_after(const std::chrono::duration<Rep, Period>& d) noexcept {
         using input_duration = std::chrono::duration<Rep, Period>;
+        if constexpr (std::is_same_v<input_duration, duration>)
+            return deadline_after(duration(d));
+
         using ld_duration = std::chrono::duration<long double, duration::period>;
 
         const auto now = clock::now();
@@ -64,8 +69,8 @@ namespace fast_task {
             const duration max_rem = (now < time_point{})
                 ? duration::max()
                 : time_point::max() - now;
-            const ld_duration max_rem_ld = std::chrono::duration_cast<ld_duration>(max_rem);
-            if (!(d_ld < max_rem_ld))
+            const long double max_rem_bound = std::nextafter(static_cast<long double>(max_rem.count()), 0.0L);
+            if (!(d_ld.count() <= max_rem_bound))
                 return time_point::max();
             const auto converted = std::chrono::duration_cast<duration>(d);
             if (converted >= max_rem)
@@ -75,8 +80,8 @@ namespace fast_task {
             const duration min_rem = (now > time_point{})
                 ? duration::min()
                 : (time_point::min() + duration(1)) - now;
-            const ld_duration min_rem_ld = std::chrono::duration_cast<ld_duration>(min_rem);
-            if (!(d_ld > min_rem_ld))
+            const long double min_rem_bound = std::nextafter(static_cast<long double>(min_rem.count()), 0.0L);
+            if (!(d_ld.count() >= min_rem_bound))
                 return now + min_rem;
             const auto converted = std::chrono::duration_cast<duration>(d);
             if (converted <= min_rem)

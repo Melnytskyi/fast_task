@@ -30,7 +30,7 @@ namespace fast_task::scheduler {
             for (unsigned retries = 0; retries < max_retries; ++retries) {
                 if (glob.driver.polling.load(std::memory_order_acquire))
                     return false;
-                if (!glob.timing.wheel.empty_of_live_timers())
+                if (!glob.timing.wheel.empty())
                     return false;
                 if (io::io_reactor::has_active_or_pending_io() ||
                     io::io_reactor::has_active_callbacks())
@@ -55,7 +55,7 @@ namespace fast_task::scheduler {
 
                 if (glob.driver.polling.load(std::memory_order_acquire))
                     return false;
-                if (!glob.timing.wheel.empty_of_live_timers())
+                if (!glob.timing.wheel.empty())
                     return false;
                 if (io::io_reactor::has_active_or_pending_io() ||
                     io::io_reactor::has_active_callbacks())
@@ -101,7 +101,7 @@ namespace fast_task::scheduler {
             for (unsigned retries = 0; retries < max_retries; ++retries) {
                 if (glob.driver.polling.load(std::memory_order_acquire))
                     return false;
-                if (!glob.timing.wheel.empty_of_live_timers())
+                if (!glob.timing.wheel.empty())
                     return false;
                 if (io::io_reactor::has_active_or_pending_io() ||
                     io::io_reactor::has_active_callbacks())
@@ -127,7 +127,7 @@ namespace fast_task::scheduler {
 
                 if (glob.driver.polling.load(std::memory_order_acquire))
                     return false;
-                if (!glob.timing.wheel.empty_of_live_timers())
+                if (!glob.timing.wheel.empty())
                     return false;
                 if (io::io_reactor::has_active_or_pending_io() ||
                     io::io_reactor::has_active_callbacks())
@@ -211,7 +211,6 @@ namespace fast_task::scheduler {
             return;
         ensure_global_worker();
         task lgr_task = _task;
-        uint16_t awake_check = 0;
         {
             auto& td = get_data(lgr_task);
             bool was_created = false;
@@ -235,7 +234,6 @@ namespace fast_task::scheduler {
                     return;
                 }
                 was_created = (st == task_object::status_e::created);
-                awake_check = task_object::extract_awake_check(cur);
                 const uint64_t next = task_object::with_status(cur, task_object::status_e::scheduled);
                 if (td.control.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire))
                     break;
@@ -249,12 +247,7 @@ namespace fast_task::scheduler {
             return;
         }
 
-        startTimeController();
-
-        uint64_t ticks = glob.timing.wheel.to_ticks(time_point);
-        glob.timing.wheel.insert(ticks, lgr_task, awake_check, !can_be_scheduled_task_to_hot());
-
-        notify_driver_of_timer(ticks);
+        arm_scheduled_task_timer(lgr_task, time_point, !can_be_scheduled_task_to_hot());
     }
 
     void start(std::list<task>& tasks) {
@@ -359,11 +352,11 @@ namespace fast_task::scheduler {
                             glob.driver.handoff();
                     }
                     if (!has_active_driver_worker() &&
-                        ((glob.timing.enabled.load(std::memory_order_acquire) && !glob.timing.wheel.empty_of_live_timers()) ||
+                        ((glob.timing.enabled.load(std::memory_order_acquire) && !glob.timing.wheel.empty()) ||
                          io::io_reactor::has_active_or_pending_io() ||
                          io::io_reactor::has_active_callbacks() ||
                          io::io_reactor::has_ready_work()))
-                        wait_no_tasks_epoch_until(seen_epoch, fast_task::clock::now() + std::chrono::milliseconds(1));
+                        wait_no_tasks_epoch_until(seen_epoch, fast_task::deadline_after(std::chrono::milliseconds(1)));
                     else
                         wait_no_tasks_epoch(seen_epoch);
                     l.lock();
@@ -512,19 +505,18 @@ namespace fast_task::scheduler {
 
     void clean_up() {
         await_no_tasks();
-        auto& loc = get_alloc_loc();
-        loc.task_cache.release();
-        loc.timing_cache.release();
+        get_alloc_loc().reset();
         auto& global = global_storage();
         global.ops.queue.drain_cold(global);
         glob.allocators.gba.claim_unused();
         glob.allocators.timing_alloc.claim_unused();
+        glob.allocators.small_64.claim_unused();
+        glob.allocators.exec_128.claim_unused();
+        glob.allocators.medium_256.claim_unused();
     }
 
     void local_clean_up() {
-        auto& loc = get_alloc_loc();
-        loc.task_cache.release();
-        loc.timing_cache.release();
+        get_alloc_loc().reset();
     }
 
     bool preemption_enabled() {

@@ -114,13 +114,15 @@ namespace fast_task {
                 continue;
             }
             auto& data = get_data(curr_task);
-            uint32_t acc_pool_slot = task_object::unassigned_pool_slot;
-            const bool claimed = data.claim_completion_for_end(&acc_pool_slot);
-            if (claimed && acc_pool_slot != task_object::unassigned_pool_slot)
-                task_mark_completed(data, nullptr, acc_pool_slot, false);
-            data.publish_ended_and_notify(false, false);
-            if (claimed && acc_pool_slot != task_object::unassigned_pool_slot)
-                task_notify_completed(nullptr, acc_pool_slot);
+            if (data.vtable && data.vtable->on_cancel)
+                data.vtable->on_cancel(data.user_data());
+            if (!task_try_end_cancelled_unstarted(data)) {
+                data.control.fetch_or(
+                    static_cast<uint64_t>(task_object::state_f::cancellation_requested),
+                    std::memory_order_acq_rel
+                );
+                task_finalize_cancelled_unstarted(data);
+            }
         }
 
         if (!storage.is_global &&

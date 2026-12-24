@@ -19,7 +19,20 @@
 
 namespace fast_task {
     namespace {
+        void manual_noop_start(void*) {}
+
+        const task_vtable manual_wait_vtable{
+            nullptr,
+            nullptr,
+            &manual_noop_start,
+            nullptr,
+            nullptr,
+            false
+        };
+
         bool task_needs_global_worker(const task_object& obj) noexcept {
+            if (obj.vtable == &manual_wait_vtable)
+                return false;
             if (obj.is_ended())
                 return false;
             if (!obj.get_pool_assigned())
@@ -38,21 +51,24 @@ namespace fast_task {
 
     bool task::enable_task_naming = false;
 
-    void task::init_pointer(void* heap_state, task_vtable* vtable, bool is_restartable, bool is_on_scheduler) {
-        obj = task_object::alloc();
-        obj->vtable = vtable;
-        obj->set_is_restartable(is_restartable);
-        obj->set_is_on_scheduler(is_on_scheduler);
-        obj->set_is_sbo(false);
+    void task::init_pointer(void* heap_state, const task_vtable* vtable, bool is_restartable, bool is_on_scheduler) {
+        uint64_t ctrl = task_object::with_status(0, task_object::status_e::created);
+        if (is_restartable)
+            ctrl |= static_cast<uint64_t>(task_object::state_f::is_restartable);
+        if (is_on_scheduler)
+            ctrl |= static_cast<uint64_t>(task_object::state_f::is_on_scheduler);
+        obj = task_object::alloc_init(vtable, ctrl);
         *reinterpret_cast<void**>(obj->sbo_buffer) = heap_state;
     }
 
-    void* task::init_inplace(task_vtable* vtable, bool is_restartable, bool is_on_scheduler) {
-        obj = task_object::alloc();
-        obj->vtable = vtable;
-        obj->set_is_restartable(is_restartable);
-        obj->set_is_on_scheduler(is_on_scheduler);
-        obj->set_is_sbo(true);
+    void* task::init_inplace(const task_vtable* vtable, bool is_restartable, bool is_on_scheduler) {
+        uint64_t ctrl = task_object::with_status(0, task_object::status_e::created) |
+                        static_cast<uint64_t>(task_object::state_f::is_sbo);
+        if (is_restartable)
+            ctrl |= static_cast<uint64_t>(task_object::state_f::is_restartable);
+        if (is_on_scheduler)
+            ctrl |= static_cast<uint64_t>(task_object::state_f::is_on_scheduler);
+        obj = task_object::alloc_init(vtable, ctrl);
         return obj->sbo_buffer;
     }
 
@@ -65,7 +81,7 @@ namespace fast_task {
             obj->end_of_life_notify();
     }
 
-    task::task(void* data, task_vtable* vtable, bool is_restartable, bool is_on_scheduler) {
+    task::task(void* data, const task_vtable* vtable, bool is_restartable, bool is_on_scheduler) {
         init_pointer(data, vtable, is_restartable, is_on_scheduler);
     }
 
@@ -237,22 +253,22 @@ namespace fast_task {
                 cb->on_start_override.store(nullptr, std::memory_order_release);
                 auto* vtable = cb->vtable;
                 void* udata = cb->user_data();
-                delete this;
+                pool_delete_medium(this);
                 if (vtable && vtable->on_start)
                     vtable->on_start(udata);
             }
 
             virtual void on_destruct(to_start_override* self) {
-                delete self;
+                pool_delete_medium(static_cast<redefine_start_callback*>(self));
             }
 
             virtual ~redefine_start_callback() = default;
         };
 
-        auto res = new redefine_start_callback();
+        auto res = pool_new_medium<redefine_start_callback>();
         to_start_override* expected_ov = nullptr;
         if (!cd.on_start_override.compare_exchange_strong(expected_ov, res, std::memory_order_acq_rel, std::memory_order_acquire)) {
-            delete res;
+            pool_delete_medium(res);
             throw std::logic_error("task::callback requires the on_start_override variable to be unset");
         }
 
@@ -260,11 +276,11 @@ namespace fast_task {
         switch (task_schedule_for_wait(cd, was_created)) {
         case task_schedule_state::running_or_ended:
             cd.on_start_override.store(nullptr, std::memory_order_release);
-            delete res;
+            pool_delete_medium(res);
             throw std::runtime_error("Task is running or completed and cannot be registered");
         case task_schedule_state::already_scheduled:
             cd.on_start_override.store(nullptr, std::memory_order_release);
-            delete res;
+            pool_delete_medium(res);
             throw std::runtime_error("Task is already in the scheduler queue");
         case task_schedule_state::scheduled:
         case task_schedule_state::cancelled:
@@ -347,6 +363,7 @@ namespace fast_task {
                 break;
             }
         }
+        cancel_and_free_task_timer(*obj);
         if (should_end_unstarted) {
             task_finalize_cancelled_unstarted(*obj);
             return;
@@ -430,20 +447,6 @@ namespace fast_task {
         return obj->is_ended();
     }
 
-    task task::callback_dummy(void* dummy_data, void (*on_start)(void*), void (*on_await)(void*), void (*on_cancel)(void*), void (*on_destruct)(void*), bool is_restartable, bool is_on_scheduler) {
-        auto* vtable = new task_vtable{};
-        vtable->on_await = on_await;
-        vtable->on_cancel = on_cancel;
-        vtable->on_start = on_start;
-        vtable->on_destruct = on_destruct;
-        vtable->heap_allocated = true;
-        return task(dummy_data, vtable, is_restartable, is_on_scheduler);
-    }
-
-    task task::callback_dummy(void* dummy_data, void (*on_await)(void*), void (*on_cancel)(void*), void (*on_destruct)(void*), bool is_restartable, bool is_on_scheduler) {
-        return callback_dummy(dummy_data, nullptr, on_await, on_cancel, on_destruct, is_restartable, is_on_scheduler);
-    }
-
     size_t task::get_id() const noexcept {
         return reinterpret_cast<size_t>(obj) & native_thread_mask;
     }
@@ -462,7 +465,7 @@ namespace fast_task {
                     return;
                 auto* prev = prev_override;
                 cb->on_start_override.store(prev, std::memory_order_release);
-                delete this;
+                pool_delete_small(this);
                 if (prev)
                     prev->callback(cb);
                 else if (cb->vtable && cb->vtable->on_start)
@@ -472,7 +475,7 @@ namespace fast_task {
             void on_destruct(to_start_override* self) override {
                 auto* me = static_cast<coro_retry_override*>(self);
                 auto* prev = me->prev_override;
-                delete me;
+                pool_delete_small(me);
                 if (prev)
                     prev->on_destruct(prev);
             }
@@ -486,7 +489,7 @@ namespace fast_task {
             return {};
         auto& td = get_data(t);
         auto* prev = td.on_start_override.load(std::memory_order_acquire);
-        auto* ov = new coro_retry_override(fn, ctx, prev);
+        auto* ov = pool_new_small<coro_retry_override>(fn, ctx, prev);
         while (!td.on_start_override.compare_exchange_weak(prev, ov, std::memory_order_acq_rel, std::memory_order_acquire))
             ov->prev_override = prev;
         return coro_resume_hook_token{ov};
@@ -499,6 +502,16 @@ namespace fast_task {
         auto* target = static_cast<coro_retry_override*>(tok.handle);
         to_start_override* expected = target;
         if (td.on_start_override.compare_exchange_strong(expected, target->prev_override, std::memory_order_acq_rel, std::memory_order_acquire))
-            delete target;
+            pool_delete_small(target);
+    }
+
+    namespace detail {
+        task make_manual_wait_task() {
+            task res(nullptr, &manual_wait_vtable, false, false);
+            auto& d = get_data(res);
+            uint64_t cur = d.control.load(std::memory_order_relaxed);
+            d.control.store(task_object::with_status(cur, task_object::status_e::suspended), std::memory_order_release);
+            return res;
+        }
     }
 }

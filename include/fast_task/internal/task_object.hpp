@@ -9,6 +9,7 @@ namespace fast_task {
     public:
         virtual void callback(task_object*) = 0;
         virtual void on_destruct(to_start_override*) = 0; //called when task is destructed and requires to_start_override to be freed
+        virtual void mark_started() noexcept {}
 
         virtual ~to_start_override() = default;
     };
@@ -215,6 +216,7 @@ namespace fast_task {
         bool enter_cancel(const task&, enter_state& state);
 
         static task_object* alloc();
+        static task_object* alloc_init(const task_vtable* vtable, uint64_t ctrl);
         static task_object* use(task_object*) noexcept;
         static void free(task_object* obj);
 

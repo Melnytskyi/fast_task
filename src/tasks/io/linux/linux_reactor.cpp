@@ -326,6 +326,14 @@ namespace fast_task::io {
         detail::submit_request(handle, /*allow_spawn=*/true, /*is_resubmit=*/true);
     }
 
+    void post_fsync(io_request* handle, int hFile, bool datasync) {
+        auto& req = detail::linux_io_access::data(handle);
+        req.opcode = detail::operations::fsync;
+        req.fd = hFile;
+        req.flags = datasync ? 1 : 0;
+        detail::submit_request(handle);
+    }
+
     void post_readv(io_request* handle, int hSocket, struct iovec* iovs, uint32_t iovcnt, int32_t flags) {
         auto& req = detail::linux_io_access::data(handle);
         req.opcode = detail::operations::readv;

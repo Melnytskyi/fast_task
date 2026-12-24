@@ -48,12 +48,13 @@ namespace fast_task {
             return acquire_pool_ref_slot(slot_state);
         }
 
-        uint32_t choose_pool_slot_for(executors_local* loc) noexcept {
+        inline pool_ref choose_pool_for(executors_local* loc, uint32_t& out_slot) noexcept {
             pool_ref inherit;
             if (loc && loc->is_task_thread && loc->curr_task) {
                 auto& parent = get_data(loc->curr_task);
-                if (parent.get_pool_assigned())
-                    inherit = resolve_pool_ref(parent.get_pool_slot(), loc);
+                const uint64_t pctrl = parent.control.load(std::memory_order_acquire);
+                if ((pctrl & task_object::ctrl_pool_assigned_bit) != 0)
+                    inherit = resolve_pool_ref(task_object::extract_pool_slot(pctrl), loc);
             }
 
             if (!inherit)
@@ -63,27 +64,36 @@ namespace fast_task {
                 inherit = resolve_pool_ref(loc->owner_pool->slot_token(), loc);
 
             if (inherit && !inherit->closing.load(std::memory_order_acquire) &&
-                (inherit->config.inherit_pool_on_spawn || inherit->config.allow_implicit_start))
-                return inherit->slot_token();
-            return static_cast<uint32_t>(global_pool_index);
+                (inherit->config.inherit_pool_on_spawn || inherit->config.allow_implicit_start)) {
+                out_slot = inherit->slot_token();
+                return inherit;
+            }
+            out_slot = static_cast<uint32_t>(global_pool_index);
+            return pool_ref(&global_storage(), nullptr);
+        }
+
+        uint32_t choose_pool_slot_for(executors_local* loc) noexcept {
+            uint32_t slot = static_cast<uint32_t>(global_pool_index);
+            (void)choose_pool_for(loc, slot);
+            return slot;
         }
 
         inline void ensure_global_for_enqueue(worker_pool_storage& global) {
-            if (global.closing.load(std::memory_order_acquire) ||
-                global.runtime.stop_requested.load(std::memory_order_acquire) ||
-                global.runtime.paused.load(std::memory_order_acquire))
-                return;
             if (global.config.fixed_workers) {
                 if (global.threads.target() == 0 && global.threads.max_limit() != 0)
                     scheduler::ensure_global_worker();
                 return;
             }
+            if (global.threads.active() != 0 || global.threads.target() != 0)
+                return;
+            if (global.closing.load(std::memory_order_acquire) ||
+                global.runtime.stop_requested.load(std::memory_order_acquire) ||
+                global.runtime.paused.load(std::memory_order_acquire))
+                return;
             if (global.threads.dormant() != 0) {
                 global.dormant_event.notify_one();
                 return;
             }
-            if (global.threads.active() != 0 || global.threads.target() != 0)
-                return;
             if (global.threads.live() != 0) {
                 if (!global.explicitly_configured)
                     return;
@@ -143,12 +153,14 @@ namespace fast_task {
             }
 
             uint32_t slot_state = task_object::extract_pool_slot(cur);
-            if (slot_state == task_object::unassigned_pool_slot)
-                slot_state = choose_pool_slot_for(loc);
-            target_pool = resolve_pool_ref(slot_state, loc);
-            if (!target_pool || (!target_pool->is_global && target_pool->closing.load(std::memory_order_acquire))) {
-                slot_state = static_cast<uint32_t>(global_pool_index);
-                target_pool = pool_ref(&global_storage(), nullptr);
+            if (slot_state == task_object::unassigned_pool_slot) {
+                target_pool = choose_pool_for(loc, slot_state);
+            } else {
+                target_pool = resolve_pool_ref(slot_state, loc);
+                if (!target_pool || (!target_pool->is_global && target_pool->closing.load(std::memory_order_acquire))) {
+                    slot_state = static_cast<uint32_t>(global_pool_index);
+                    target_pool = pool_ref(&global_storage(), nullptr);
+                }
             }
 
             const bool want_acc = ((cur & static_cast<uint64_t>(task_object::state_f::exec_accounted)) == 0) &&

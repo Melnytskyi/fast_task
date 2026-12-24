@@ -51,12 +51,13 @@ namespace fast_task::interrupt {
     struct handle;
 
     struct timer_handle {
-        void (*interrupt)() = nullptr;
+        std::atomic<void (*)()> interrupt{nullptr};
         itimerval timer_value = {};
         void* timer_handle_ = nullptr;
         fast_task::native::thread::id thread_id;
         std::atomic_size_t guard_zones{0};
         std::atomic<size_t> enabled_timers{0};
+        std::atomic<long long> quantum_ns{0};
     #if PLATFORM_WINDOWS
         std::shared_ptr<struct handle> handle;
         std::atomic<bool> in_trampoline{false};
@@ -82,7 +83,7 @@ namespace fast_task::interrupt {
 
         ~timer_handle() {
             guard_zones.fetch_add(1, std::memory_order_relaxed);
-            interrupt = nullptr;
+            interrupt.store(nullptr, std::memory_order_release);
             uninstall_timer_handle_local();
     #if !PLATFORM_WINDOWS
             if (timer_created) {
@@ -125,11 +126,21 @@ namespace fast_task {
     }
 
     FT_TLS_NOINLINE void interrupt_unsafe_region::lock() {
+#if PLATFORM_WINDOWS
         interrupt::get_timer().guard_zones.fetch_add(1, std::memory_order_acq_rel);
+#else
+        interrupt::get_timer().guard_zones.fetch_add(1, std::memory_order_relaxed);
+        std::atomic_signal_fence(std::memory_order_acq_rel);
+#endif
     }
 
     FT_TLS_NOINLINE void interrupt_unsafe_region::unlock() {
+#if PLATFORM_WINDOWS
         interrupt::get_timer().guard_zones.fetch_sub(1, std::memory_order_acq_rel);
+#else
+        std::atomic_signal_fence(std::memory_order_acq_rel);
+        interrupt::get_timer().guard_zones.fetch_sub(1, std::memory_order_relaxed);
+#endif
     }
 }
 
@@ -200,7 +211,7 @@ namespace fast_task::interrupt {
         } guard;
         try {
             auto& t = get_timer();
-            auto cb = t.interrupt;
+            auto cb = t.interrupt.load(std::memory_order_acquire);
             const bool should_call = (cb != nullptr && t.guard_zones.load(std::memory_order_acquire) == 0);
             t.in_trampoline.store(false, std::memory_order_release);
             if (cb != nullptr)
@@ -257,14 +268,16 @@ namespace fast_task::interrupt {
                         requeue = true;
                     } else {
                         auto* loc = data->worker_loc.load(std::memory_order_acquire);
-                        auto cb = data->interrupt;
+                        auto cb = data->interrupt.load(std::memory_order_acquire);
                         const bool eligible =
                             cb != nullptr &&
                             loc != nullptr &&
                             loc->is_task_thread &&
                             !loc->context_in_swap &&
                             loc->curr_task != nullptr &&
-                            !fast_task::get_data(loc->curr_task).get_is_on_scheduler();
+                            !fast_task::get_data(loc->curr_task).get_is_on_scheduler() &&
+                            fast_task::get_data(loc->curr_task).exdata.load(std::memory_order_acquire) != nullptr &&
+                            data->guard_zones.load(std::memory_order_acquire) == 0;
                         if (!eligible) {
                             if (cb != nullptr && loc != nullptr && loc->is_task_thread &&
                                 data->enabled_timers.load(std::memory_order_acquire) != 0) {
@@ -318,7 +331,7 @@ namespace fast_task::interrupt {
 
     bool timer_callback(void (*interrupter)()) {
         interrupt_unsafe_region guard;
-        timer.interrupt = interrupter;
+        timer.interrupt.store(interrupter, std::memory_order_release);
         return true;
     }
 
@@ -406,7 +419,7 @@ __attribute__((used, noinline)) void ft_linux_preempt_entry() noexcept {
     try {
         auto& t = fast_task::interrupt::get_timer();
         std::atomic_signal_fence(std::memory_order_acquire);
-        auto cb = t.interrupt;
+        auto cb = t.interrupt.load(std::memory_order_acquire);
         const bool can_call = (cb != nullptr && t.guard_zones.load(std::memory_order_acquire) == 0);
         const bool should_call = can_call && (t.enabled_timers.exchange(0, std::memory_order_acq_rel) != 0);
         t.in_trampoline.store(false, std::memory_order_release);
@@ -510,7 +523,7 @@ namespace fast_task::interrupt {
             try {
                 auto& t = get_timer();
                 std::atomic_signal_fence(std::memory_order_acquire);
-                auto cb = t.interrupt;
+                auto cb = t.interrupt.load(std::memory_order_acquire);
                 const bool can_call = (cb != nullptr && t.guard_zones.load(std::memory_order_acquire) == 0);
                 const bool should_call = can_call && (t.enabled_timers.exchange(0, std::memory_order_acq_rel) != 0);
                 need_rearm = should_call || (cb != nullptr && t.enabled_timers.load(std::memory_order_acquire) != 0);
@@ -546,9 +559,7 @@ namespace fast_task::interrupt {
             return;
         if (t.enabled_timers.load(std::memory_order_acquire) == 0)
             return;
-        const long long orig_ns =
-            static_cast<long long>(t.timer_value.it_value.tv_sec) * 1000000000LL +
-            static_cast<long long>(t.timer_value.it_value.tv_usec) * 1000LL;
+        const long long orig_ns = t.quantum_ns.load(std::memory_order_acquire);
         long long retry_ns = 250000LL;
         if (orig_ns > 0 && orig_ns < retry_ns)
             retry_ns = orig_ns;
@@ -559,7 +570,7 @@ namespace fast_task::interrupt {
 
     void posix_signal_handler([[maybe_unused]] int signum, [[maybe_unused]] siginfo_t* info, void* uctx_raw) {
         auto& t = get_timer();
-        if (t.interrupt == nullptr || t.enabled_timers.load(std::memory_order_acquire) == 0)
+        if (t.interrupt.load(std::memory_order_acquire) == nullptr || t.enabled_timers.load(std::memory_order_acquire) == 0)
             return;
         if (t.in_trampoline.load(std::memory_order_acquire)) {
             rearm_retry_timer_in_signal(t);
@@ -669,7 +680,7 @@ namespace fast_task::interrupt {
 
     bool timer_callback(void (*interrupter)()) {
         interrupt_unsafe_region guard;
-        timer.interrupt = interrupter;
+        timer.interrupt.store(interrupter, std::memory_order_release);
         return true;
     }
 
@@ -681,10 +692,15 @@ namespace fast_task::interrupt {
             *old_value = timer.timer_value;
         if (!new_value) {
             stop_timer();
+            timer.quantum_ns.store(0, std::memory_order_release);
             timer.timer_value = {};
             return true;
         }
         timer.timer_value = *new_value;
+        const long long q_ns =
+            static_cast<long long>(new_value->it_value.tv_sec) * 1000000000LL +
+            static_cast<long long>(new_value->it_value.tv_usec) * 1000LL;
+        timer.quantum_ns.store(q_ns, std::memory_order_release);
         #if defined(__linux__) && defined(__x86_64__)
         if (!timer.alt_stack_installed) {
             constexpr size_t alt_stack_size = 64 * 1024;

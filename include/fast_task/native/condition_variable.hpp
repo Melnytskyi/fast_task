@@ -154,7 +154,7 @@ namespace fast_task::native {
 
         template <class mut>
         cv_status wait_for(mut& mtx, std::chrono::milliseconds ms) {
-            return wait_until(mtx, fast_task::clock::now() + ms);
+            return wait_until(mtx, fast_task::deadline_after(ms));
         }
 
         template <class mut>

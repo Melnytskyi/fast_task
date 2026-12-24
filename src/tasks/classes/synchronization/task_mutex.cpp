@@ -10,6 +10,7 @@
 #include <tasks/core/execution/task_access.hpp>
 #include <tasks/core/runtime/debug_objects.hpp>
 #include <tasks/core/runtime/thread_identity.hpp>
+#include <tasks/util/log.hpp>
 
 #include <cassert>
 
@@ -91,9 +92,14 @@ namespace fast_task {
 
     mutex::~mutex() {
         FT_DEBUG_ONLY(unregister_object(this));
-        if (is_locked()) {
-            assert(false && "Tried to destroy locked mutex");
+        if (futex::has_waiters(&state)) {
+            fast_task::detail::log_emit(fast_task::log_level::error, "sync", "fast_task::mutex destroyed while waited");
+            assert(false && "Tried to destroy waited mutex");
             std::terminate();
+        }
+        if (is_locked()) {
+            fast_task::detail::log_emit(fast_task::log_level::error, "sync", "fast_task::mutex destroyed while locked");
+            assert(false && "Tried to destroy locked mutex");
         }
     }
 

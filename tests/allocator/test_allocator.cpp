@@ -242,3 +242,56 @@ TEST(BlockAllocator, CrossThreadAllocFree) {
 
     SUCCEED();
 }
+
+TEST(BlockAllocator, ConcurrentClaimUnusedAndBatchReuse) {
+    global_task_allocator alloc;
+    std::atomic<bool> stop{false};
+    std::atomic<bool> bad{false};
+    std::vector<std::thread> workers;
+
+    for (size_t t = 0; t < 4; ++t) {
+        workers.emplace_back([&, t]() {
+            tl_pool_alloc_cache<global_task_allocator> cache;
+            cache.shard_hint = t;
+            std::vector<void*> held;
+            held.reserve(600);
+            for (int iter = 0; iter < 15; ++iter) {
+                for (int i = 0; i < 600; ++i) {
+                    void* blk = cache.allocate(alloc);
+                    if (!blk || (reinterpret_cast<uintptr_t>(blk) & 63) != 0) {
+                        bad.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+                    auto* obj = static_cast<task_object*>(blk);
+                    obj->control.store(
+                        static_cast<uint64_t>(task_object::status_e::released) << task_object::ctrl_status_shift,
+                        std::memory_order_relaxed
+                    );
+                    obj->tls_data.store(blk, std::memory_order_relaxed);
+                    std::memset(obj->sbo_buffer, 0xA5, sizeof(obj->sbo_buffer));
+                    held.push_back(blk);
+                }
+                for (void* blk : held)
+                    cache.deallocate(alloc, blk);
+                held.clear();
+            }
+            cache.release(alloc);
+        });
+    }
+
+    std::thread cleaner([&]() {
+        while (!stop.load(std::memory_order_acquire)) {
+            alloc.claim_unused();
+            std::this_thread::yield();
+        }
+    });
+
+    for (auto& w : workers)
+        w.join();
+    stop.store(true, std::memory_order_release);
+    cleaner.join();
+
+    EXPECT_FALSE(bad.load());
+    alloc.claim_unused();
+    EXPECT_EQ(alloc.available(), 0u);
+}

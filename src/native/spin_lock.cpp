@@ -5,8 +5,8 @@
 // http://www.boost.org/LICENSE_1_0.txt)
 
 #include <cassert>
-#include <fast_task/interrupt.hpp>
 #include <fast_task/native/spin_lock.hpp>
+#include <tasks/util/interrupt.hpp>
 #include <thread>
 
 #if defined(__x86_64__) || defined(__i386__) || defined(_M_IX86) || defined(_M_X64)
@@ -41,7 +41,7 @@ namespace fast_task::native {
     spin_lock::~spin_lock() = default;
 
     void spin_lock::lock() {
-        interrupt_unsafe_region::lock();
+        fast_task::detail::ir_lock();
         if (!flag.test(std::memory_order_relaxed) &&
             !flag.test_and_set(std::memory_order_acquire))
             return;
@@ -58,9 +58,11 @@ namespace fast_task::native {
     }
 
     bool spin_lock::try_lock() {
-        interrupt_unsafe_region::lock();
-        if (flag.test(std::memory_order_relaxed) || flag.test_and_set(std::memory_order_acquire)) {
-            interrupt_unsafe_region::unlock();
+        if (flag.test(std::memory_order_relaxed))
+            return false;
+        fast_task::detail::ir_lock();
+        if (flag.test_and_set(std::memory_order_acquire)) {
+            fast_task::detail::ir_unlock();
             return false;
         }
         return true;
@@ -68,7 +70,7 @@ namespace fast_task::native {
 
     void spin_lock::unlock() {
         flag.clear(std::memory_order_release);
-        interrupt_unsafe_region::unlock();
+        fast_task::detail::ir_unlock();
     }
 
     bool spin_lock::is_locked() const noexcept {

@@ -157,3 +157,59 @@ TEST(PoolPolicies, StatsReportTheSelectedPairing) {
     EXPECT_EQ(ppool.stats().queue, fast_task::scheduler::queue_policy::priority_fifo);
     EXPECT_EQ(ppool.stats().idle, fast_task::scheduler::idle_policy::busy_spin);
 }
+
+TEST(PoolPolicies, MultiProducerGlobalQueueNoStarvationDuringYieldStorm) {
+    for (auto qpol : {fast_task::scheduler::queue_policy::work_stealing_lifo,
+                      fast_task::scheduler::queue_policy::priority_fifo}) {
+        fast_task::scheduler::shut_down();
+        auto opts = policy_options(2);
+        opts.queue = qpol;
+        opts.fixed_workers = true;
+        opts.min_workers = 2;
+        opts.max_workers = 2;
+        auto pool = fast_task::scheduler::worker_pool::create(opts);
+        wait_workers(pool, 2);
+
+        std::atomic<bool> stop_yielders{false};
+        std::atomic<int> yielders_done{0};
+        for (int i = 0; i < 4; ++i) {
+            pool.post(fast_task::task::create([&] {
+                while (!stop_yielders.load(std::memory_order_acquire))
+                    fast_task::this_task::yield();
+                yielders_done.fetch_add(1, std::memory_order_release);
+            }));
+        }
+
+        constexpr int kProducers = 4;
+        constexpr int kPerProducer = 250;
+        std::atomic<int> ext_done{0};
+        std::vector<std::thread> producers;
+        for (int p = 0; p < kProducers; ++p) {
+            producers.emplace_back([&] {
+                for (int i = 0; i < kPerProducer; ++i) {
+                    pool.post(fast_task::task::create([&] {
+                        ext_done.fetch_add(1, std::memory_order_release);
+                    }));
+                    if ((i & 7) == 0)
+                        std::this_thread::yield();
+                }
+            });
+        }
+        for (auto& th : producers)
+            th.join();
+
+        const auto deadline = fast_task::clock::now() + std::chrono::seconds(8);
+        while (ext_done.load(std::memory_order_acquire) < kProducers * kPerProducer &&
+               fast_task::clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
+        EXPECT_EQ(ext_done.load(std::memory_order_acquire), kProducers * kPerProducer);
+        stop_yielders.store(true, std::memory_order_release);
+
+        const auto ydeadline = fast_task::clock::now() + std::chrono::seconds(5);
+        while (yielders_done.load(std::memory_order_acquire) < 4 && fast_task::clock::now() < ydeadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        EXPECT_EQ(yielders_done.load(std::memory_order_acquire), 4);
+        fast_task::scheduler::shut_down();
+    }
+}

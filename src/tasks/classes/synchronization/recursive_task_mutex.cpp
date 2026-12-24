@@ -8,6 +8,7 @@
 #include <tasks/core/execution/task_access.hpp>
 #include <tasks/core/runtime/debug_objects.hpp>
 #include <tasks/core/runtime/thread_identity.hpp>
+#include <tasks/util/log.hpp>
 
 #include <cassert>
 
@@ -18,9 +19,14 @@ namespace fast_task {
 
     recursive_mutex::~recursive_mutex() {
         FT_DEBUG_ONLY(unregister_object(this));
-        if (mut.is_locked()) {
-            assert(false && "Mutex destroyed while locked");
+        if (futex::has_waiters(&mut.state)) {
+            fast_task::detail::log_emit(fast_task::log_level::error, "sync", "fast_task::recursive_mutex destroyed while waited");
+            assert(false && "Mutex destroyed while waited");
             std::terminate();
+        }
+        if (mut.is_locked()) {
+            fast_task::detail::log_emit(fast_task::log_level::error, "sync", "fast_task::recursive_mutex destroyed while locked");
+            assert(false && "Mutex destroyed while locked");
         }
     }
 

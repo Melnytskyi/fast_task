@@ -38,8 +38,12 @@ namespace fast_task::io {
         payload_storage payload_{};
         std::atomic<uint16_t> flight_state{0};
         std::atomic<bool> cancel_requested{false};
-        [[maybe_unused]] uint8_t reserved_pad_{0};
+        uint8_t uring_flags_{0};
         uint32_t fd_epoch = 0;
+        io_request* ring_prev_{nullptr};
+        io_request* ring_next_{nullptr};
+        int32_t ring_main_res_{0};
+        uint32_t ring_main_flags_{0};
 
     public:
         explicit io_request(io_callback callback) noexcept;
@@ -77,7 +81,7 @@ namespace fast_task::io {
     };
 
     static_assert(alignof(io_request) >= 4, "io_request alignment too small for user_data tagging");
-    static_assert(sizeof(io_request) == 96, "io_request size must remain 96 bytes");
+    static_assert(sizeof(io_request) == 120, "io_request size must remain 120 bytes");
 
     void post_connect(io_request* handle, int hSocket, const sockaddr* pAddr, socklen_t addrLen);
     void post_fast_connect(io_request* handle, int hSocket, const sockaddr* pAddr, socklen_t addrLen, void* buffer, uint32_t buffer_len);
@@ -94,6 +98,7 @@ namespace fast_task::io {
     void post_read_resubmit(io_request* handle, int hFile, void* pBuffer, uint32_t nBuffer, uint64_t offset);
     void post_write(io_request* handle, int hFile, const void* pBuffer, uint32_t nBuffer, uint64_t offset);
     void post_write_resubmit(io_request* handle, int hFile, const void* pBuffer, uint32_t nBuffer, uint64_t offset);
+    void post_fsync(io_request* handle, int hFile, bool datasync = false);
     void post_readv(io_request* handle, int hSocket, struct iovec* iovs, uint32_t iovcnt, int32_t flags);
     void post_writev(io_request* handle, int hSocket, struct iovec* iovs, uint32_t iovcnt, int32_t flags);
     void post_poll_add(io_request* handle, int fd, short events);

@@ -29,9 +29,7 @@ namespace fast_task {
         scheduler_event(const scheduler_event&) = delete;
         scheduler_event& operator=(const scheduler_event&) = delete;
 
-        bool notify_one() noexcept {
-            std::atomic_thread_fence(std::memory_order_seq_cst);
-
+        bool notify_one_after_fence() noexcept {
             uint64_t state = park.load(std::memory_order_acquire);
             for (;;) {
                 if (pool_park_line::sleepers_in(state) == 0)
@@ -48,6 +46,11 @@ namespace fast_task {
             }
         }
 
+        bool notify_one() noexcept {
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            return notify_one_after_fence();
+        }
+
         bool cascade() noexcept {
             park.clear_pending();
             return notify_one();
@@ -57,7 +60,7 @@ namespace fast_task {
             std::atomic_thread_fence(std::memory_order_seq_cst);
             park.bump_epoch();
             park.clear_pending();
-            if (park.load(std::memory_order_seq_cst) & pool_park_line::sleepers_mask)
+            if (park.load(std::memory_order_acquire) & pool_park_line::sleepers_mask)
                 native_futex_wake(&park.wake_epoch, UINT32_MAX);
         }
 

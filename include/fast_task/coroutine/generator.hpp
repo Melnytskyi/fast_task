@@ -115,7 +115,7 @@ namespace fast_task {
 
                             if (state->values.size() > 40) {
                                 if (!state->producer_signal)
-                                    state->producer_signal = fast_task::task::callback_dummy(nullptr, nullptr, nullptr, nullptr, nullptr);
+                                    state->producer_signal = fast_task::task::create(nullptr);
                                 producer_sig = state->producer_signal;
                             }
                         }
@@ -206,7 +206,7 @@ namespace fast_task {
                     if (!state->values.empty() || state->is_finished)
                         return false;
                     if (!state->consumer_signal)
-                        state->consumer_signal = fast_task::task::callback_dummy(nullptr, nullptr, nullptr, nullptr, nullptr);
+                        state->consumer_signal = fast_task::task::create(nullptr);
                     signal = state->consumer_signal;
                 }
                 if constexpr (std::derived_from<Promise, task_promise_base>) {

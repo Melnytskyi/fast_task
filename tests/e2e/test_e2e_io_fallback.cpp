@@ -1745,8 +1745,11 @@ TEST(IOFallbackT3, FileCancelFollowedByCustomPoolDoesNotLeakGlobalDriverWorker) 
             std::vector<uint8_t> block(4096, 0x3A);
             auto wop = fh.make_write(block.data(), static_cast<uint32_t>(block.size()));
             wop.cancel();
-            while (!wop.is_done())
+            const auto cancel_deadline = fast_task::clock::now() + 5s;
+            while (!wop.is_done() && fast_task::clock::now() < cancel_deadline)
                 co_await fast_task::this_task::async_yield();
+            if (!wop.is_done())
+                co_return false;
             const std::string msg = "D18_OK";
             if (!co_await fh.async_write_at_for(0, reinterpret_cast<const uint8_t*>(msg.data()), static_cast<uint32_t>(msg.size()), 500ms))
                 co_return false;

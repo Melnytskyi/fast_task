@@ -173,7 +173,7 @@ namespace fast_task {
 
         template <class Rep, class Period>
         [[nodiscard]] auto async_wait_for(fast_task::unique_lock<mutex>& lock, const std::chrono::duration<Rep, Period>& duration) {
-            return async_wait_until(lock, fast_task::clock::now() + duration);
+            return async_wait_until(lock, fast_task::deadline_after(duration));
         }
 
         [[nodiscard]] auto async_wait(std::unique_lock<mutex>& lock) {
@@ -186,7 +186,7 @@ namespace fast_task {
 
         template <class Rep, class Period>
         [[nodiscard]] inline auto async_wait_for(std::unique_lock<mutex>& lock, const std::chrono::duration<Rep, Period>& duration) {
-            return async_wait_until(lock, fast_task::clock::now() + duration);
+            return async_wait_until(lock, fast_task::deadline_after(duration));
         }
 #endif
     };
@@ -222,7 +222,7 @@ namespace fast_task {
 
         template <class mut>
         bool wait_for(mut& mtx, std::chrono::milliseconds ms) {
-            return wait_until(mtx, fast_task::clock::now() + ms);
+            return wait_until(mtx, fast_task::deadline_after(ms));
         }
 
         template <class mut>

@@ -14,6 +14,7 @@
 #include <tasks/core/runtime/futex_global.hpp>
 #include <tasks/core/runtime/runtime.hpp>
 #include <tasks/util/cpu_relax.hpp>
+#include <tasks/util/hashed_timing_wheel.hpp>
 #include <tasks/util/macro.hpp>
 #include <thread>
 
@@ -255,7 +256,7 @@ namespace fast_task::futex {
                 if (w->prev_addr)
                     w->prev_addr->next_addr = next_w;
                 else
-                    bucket.addresses = next_w;
+                    bucket.head_for(w->wait_address) = next_w;
 
                 next_w->tail_waiter = (w->tail_waiter == w) ? next_w : w->tail_waiter;
                 next_w->prev_waiter = nullptr;
@@ -266,7 +267,7 @@ namespace fast_task::futex {
                 if (w->prev_addr)
                     w->prev_addr->next_addr = w->next_addr;
                 else
-                    bucket.addresses = w->next_addr;
+                    bucket.head_for(w->wait_address) = w->next_addr;
                 curr = nullptr;
             }
 
@@ -316,7 +317,7 @@ namespace fast_task::futex {
                     if (w->prev_addr)
                         w->prev_addr->next_addr = next_w;
                     else
-                        bucket.addresses = next_w;
+                        bucket.head_for(w->wait_address) = next_w;
 
                     next_w->tail_waiter = (w->tail_waiter == w) ? next_w : w->tail_waiter;
                     next_w->prev_waiter = nullptr;
@@ -326,7 +327,7 @@ namespace fast_task::futex {
                     if (w->prev_addr)
                         w->prev_addr->next_addr = w->next_addr;
                     else
-                        bucket.addresses = w->next_addr;
+                        bucket.head_for(w->wait_address) = w->next_addr;
                 }
             } else {
                 wait_node_t* p = w->prev_waiter;
@@ -382,7 +383,8 @@ namespace fast_task::futex {
         item->prev_waiter = nullptr;
         item->tail_waiter = item;
 
-        wait_node_t* curr = bucket.addresses;
+        wait_node_t*& head = bucket.head_for(item->wait_address);
+        wait_node_t* curr = head;
         while (curr && curr->wait_address != item->wait_address)
             curr = curr->next_addr;
 
@@ -391,10 +393,10 @@ namespace fast_task::futex {
             curr->tail_waiter->next_waiter = item;
             curr->tail_waiter = item;
         } else {
-            item->next_addr = bucket.addresses;
-            if (bucket.addresses)
-                bucket.addresses->prev_addr = item;
-            bucket.addresses = item;
+            item->next_addr = head;
+            if (head)
+                head->prev_addr = item;
+            head = item;
         }
     }
 
@@ -682,7 +684,7 @@ namespace fast_task::futex {
                 if (w->prev_addr)
                     w->prev_addr->next_addr = next_w;
                 else
-                    bucket.addresses = next_w;
+                    bucket.head_for(w->wait_address) = next_w;
                 next_w->tail_waiter = (w->tail_waiter == w) ? next_w : w->tail_waiter;
                 next_w->prev_waiter = nullptr;
             } else {
@@ -691,7 +693,7 @@ namespace fast_task::futex {
                 if (w->prev_addr)
                     w->prev_addr->next_addr = w->next_addr;
                 else
-                    bucket.addresses = w->next_addr;
+                    bucket.head_for(w->wait_address) = w->next_addr;
             }
         } else {
             wait_node_t* p = w->prev_waiter;
@@ -715,7 +717,7 @@ namespace fast_task::futex {
     }
 
     bool ___more_wait_items_on(bucket_t& bucket, void* address, size_t check_count) {
-        wait_node_t* curr = bucket.addresses;
+        wait_node_t* curr = bucket.head_for(address);
         while (curr && curr->wait_address != address)
             curr = curr->next_addr;
 
@@ -735,7 +737,7 @@ namespace fast_task::futex {
 
     //returns one node and true if there's more
     wait_node_t* extract_one(bucket_t& bucket, void* address) {
-        wait_node_t* curr = bucket.addresses;
+        wait_node_t* curr = bucket.head_for(address);
         while (curr && curr->wait_address != address)
             curr = curr->next_addr;
 
@@ -878,14 +880,19 @@ namespace fast_task::futex {
 
         auto loc = get_loc();
         if (loc && loc->is_task_thread && loc->curr_task) {
+            const bool unbounded = (time_point == fast_task::time_point::max());
             get_data(loc->curr_task).reset_wait_flags();
             me.waiter = loc->curr_task;
             me.needs_awake_check = true;
-            me.is_timed_wait = true;
+            me.is_timed_wait = !unbounded;
             me.awake_check = get_data(loc->curr_task).get_awake_check();
             make_wait(bucket, &me);
 
-            loc->pending_timer = time_point;
+            timer_node timer{};
+            if (!unbounded) {
+                loc->pending_timer = time_point;
+                loc->pending_timer_node = &timer;
+            }
             wait_node_cleanup_guard cleanup{me};
             swapCtxUnlock(*guard.release());
             cleanup.dismiss();
@@ -1019,14 +1026,19 @@ namespace fast_task::futex {
 
         auto loc = get_loc();
         if (loc && loc->is_task_thread && loc->curr_task) {
+            const bool unbounded = (time_point == fast_task::time_point::max());
             get_data(loc->curr_task).reset_wait_flags();
             me.waiter = loc->curr_task;
             me.needs_awake_check = true;
-            me.is_timed_wait = true;
+            me.is_timed_wait = !unbounded;
             me.awake_check = get_data(loc->curr_task).get_awake_check();
             make_wait(bucket, &me);
 
-            loc->pending_timer = time_point;
+            timer_node timer{};
+            if (!unbounded) {
+                loc->pending_timer = time_point;
+                loc->pending_timer_node = &timer;
+            }
             wait_node_cleanup_guard cleanup{me};
             if (waiting_node) {
                 loc->pending_post_unlock_fn = &process_pending_wakeup;
@@ -1101,19 +1113,21 @@ namespace fast_task::futex {
             return true;
         }
 
+        const bool unbounded = (time_point == fast_task::time_point::max());
         wait_node_t* me = state.template use<self_remove>();
         get_data(task_obj).set_awaked(false);
         me->wait_address = address;
         me->waiter = task_obj;
         me->needs_awake_check = true;
-        me->is_timed_wait = true;
+        me->is_timed_wait = !unbounded;
         me->awake_check = get_data(task_obj).get_awake_check();
         me->type = node_type::wait;
         me->native_wake.store(0, std::memory_order_relaxed);
         me->node_data = data.data;
         make_wait(bucket, me);
 
-        fast_task::makeTimeWait_extern(task_obj, time_point);
+        if (!unbounded)
+            fast_task::makeTimeWait_extern(task_obj, time_point);
 
         return false;
     }
@@ -1192,6 +1206,7 @@ namespace fast_task::futex {
                 get_data(task_obj).set_time_end(true);
                 already_ready = true;
             } else {
+                const bool unbounded = (time_point == fast_task::time_point::max());
                 wait_node_t* me = state.template use<self_remove>();
                 get_data(task_obj).set_awaked(false);
                 me->wait_address = address;
@@ -1199,14 +1214,15 @@ namespace fast_task::futex {
                 me->next_wait_addr_check_callback = is_unlocked_callback;
                 me->waiter = task_obj;
                 me->needs_awake_check = true;
-                me->is_timed_wait = true;
+                me->is_timed_wait = !unbounded;
                 me->awake_check = get_data(task_obj).get_awake_check();
                 me->type = node_type::unlock_and_wait;
                 me->native_wake.store(0, std::memory_order_relaxed);
                 me->node_data = data.data;
                 make_wait(bucket, me);
 
-                fast_task::makeTimeWait_extern(task_obj, time_point);
+                if (!unbounded)
+                    fast_task::makeTimeWait_extern(task_obj, time_point);
             }
         }
         if (waiting_node)
@@ -1277,6 +1293,7 @@ namespace fast_task::futex {
             return true;
         }
 
+        const bool unbounded = (time_point == fast_task::time_point::max());
         wait_node_t* me = state.template use<self_remove>();
         get_data(task_obj).set_awaked(false);
         me->wait_address = address;
@@ -1288,7 +1305,7 @@ namespace fast_task::futex {
         me->waiter_obj = &get_data(task_obj);
         me->owner_task_id = task_obj.get_id();
         me->needs_awake_check = true;
-        me->is_timed_wait = true;
+        me->is_timed_wait = !unbounded;
         me->lock_acquired = false;
         me->awake_check = get_data(task_obj).get_awake_check();
         me->type = node_type::enter_wait_and_lock;
@@ -1296,7 +1313,8 @@ namespace fast_task::futex {
         me->node_data = data.data;
         make_wait(bucket, me);
 
-        fast_task::makeTimeWait_extern(task_obj, time_point);
+        if (!unbounded)
+            fast_task::makeTimeWait_extern(task_obj, time_point);
 
         return false;
     }
@@ -1313,7 +1331,7 @@ namespace fast_task::futex {
         for (;;) {
             fast_task::unique_lock guard(bucket.lock);
 
-            wait_node_t* curr = bucket.addresses;
+            wait_node_t* curr = bucket.head_for(address);
             while (curr && curr->wait_address != address)
                 curr = curr->next_addr;
 
@@ -1348,7 +1366,7 @@ namespace fast_task::futex {
             if (process_count == 0) {
                 bucket_t& bucket = glob.futex_global.get_bucket(address);
                 fast_task::unique_lock guard(bucket.lock);
-                wait_node_t* curr = bucket.addresses;
+                wait_node_t* curr = bucket.head_for(address);
                 while (curr && curr->wait_address != address)
                     curr = curr->next_addr;
                 pre_release(address, 0, curr != nullptr);
@@ -1363,7 +1381,7 @@ namespace fast_task::futex {
             for (;;) {
                 fast_task::unique_lock guard(bucket.lock);
 
-                wait_node_t* curr = bucket.addresses;
+                wait_node_t* curr = bucket.head_for(address);
                 while (curr && curr->wait_address != address)
                     curr = curr->next_addr;
 
@@ -1425,7 +1443,7 @@ namespace fast_task::futex {
         for (;;) {
             fast_task::unique_lock guard(bucket.lock);
 
-            wait_node_t* curr = bucket.addresses;
+            wait_node_t* curr = bucket.head_for(address);
             while (curr && curr->wait_address != address)
                 curr = curr->next_addr;
 
@@ -1448,7 +1466,7 @@ namespace fast_task::futex {
             size_t extracted = extract_waiters_selected(bucket, curr, remaining_to_wake, select_callback, to_wake_head, to_wake_tail);
 
             bool has_remaining = false;
-            for (wait_node_t* it = bucket.addresses; it; it = it->next_addr) {
+            for (wait_node_t* it = bucket.head_for(address); it; it = it->next_addr) {
                 if (it->wait_address != address)
                     continue;
                 for (wait_node_t* w = it; w; w = w->next_waiter) {
@@ -1479,7 +1497,7 @@ namespace fast_task::futex {
         bucket_t& bucket = glob.futex_global.get_bucket(address);
         fast_task::lock_guard guard(bucket.lock);
 
-        wait_node_t* curr = bucket.addresses;
+        wait_node_t* curr = bucket.head_for(address);
         while (curr && curr->wait_address != address)
             curr = curr->next_addr;
 
@@ -1499,7 +1517,7 @@ namespace fast_task::futex {
     bool FT_API more_wait_items_on(void* address, size_t check_count, node_data key) {
         bucket_t& bucket = glob.futex_global.get_bucket(address);
         fast_task::lock_guard guard(bucket.lock);
-        wait_node_t* curr = bucket.addresses;
+        wait_node_t* curr = bucket.head_for(address);
         while (curr && curr->wait_address != address)
             curr = curr->next_addr;
         return more_than_selector(curr, check_count, key);
@@ -1509,7 +1527,7 @@ namespace fast_task::futex {
         bucket_t& bucket = glob.futex_global.get_bucket(address);
         fast_task::lock_guard guard(bucket.lock);
 
-        wait_node_t* curr = bucket.addresses;
+        wait_node_t* curr = bucket.head_for(address);
         while (curr && curr->wait_address != address)
             curr = curr->next_addr;
 
@@ -1533,7 +1551,7 @@ namespace fast_task::futex {
         bucket_t& bucket = glob.futex_global.get_bucket(address);
         fast_task::lock_guard guard(bucket.lock);
 
-        wait_node_t* curr = bucket.addresses;
+        wait_node_t* curr = bucket.head_for(address);
         while (curr && curr->wait_address != address)
             curr = curr->next_addr;
 
@@ -1562,7 +1580,7 @@ namespace fast_task::futex {
         bucket_t& bucket = glob.futex_global.get_bucket(address);
         fast_task::lock_guard guard(bucket.lock);
 
-        wait_node_t* curr = bucket.addresses;
+        wait_node_t* curr = bucket.head_for(address);
         while (curr && curr->wait_address != address)
             curr = curr->next_addr;
 
@@ -1573,7 +1591,7 @@ namespace fast_task::futex {
         bucket_t& bucket = glob.futex_global.get_bucket(address);
         fast_task::lock_guard guard(bucket.lock);
 
-        wait_node_t* curr = bucket.addresses;
+        wait_node_t* curr = bucket.head_for(address);
         while (curr && curr->wait_address != address)
             curr = curr->next_addr;
 
@@ -1584,7 +1602,7 @@ namespace fast_task::futex {
         bucket_t& bucket = glob.futex_global.get_bucket(address);
         fast_task::lock_guard guard(bucket.lock);
 
-        wait_node_t* curr = bucket.addresses;
+        wait_node_t* curr = bucket.head_for(address);
         while (curr && curr->wait_address != address)
             curr = curr->next_addr;
         auto res = more_than_selector(curr, 0, key);
@@ -1596,7 +1614,7 @@ namespace fast_task::futex {
         bucket_t& bucket = glob.futex_global.get_bucket(address);
         fast_task::lock_guard guard(bucket.lock);
 
-        wait_node_t* curr = bucket.addresses;
+        wait_node_t* curr = bucket.head_for(address);
         while (curr && curr->wait_address != address)
             curr = curr->next_addr;
 
@@ -1615,7 +1633,7 @@ namespace fast_task::futex {
     bool FT_API more_wait_items_on(void* address, size_t check_count) {
         bucket_t& bucket = glob.futex_global.get_bucket(address);
         fast_task::lock_guard guard(bucket.lock);
-        wait_node_t* curr = bucket.addresses;
+        wait_node_t* curr = bucket.head_for(address);
         while (curr && curr->wait_address != address)
             curr = curr->next_addr;
         return ___more_wait_items_on(bucket, address, check_count);
@@ -1625,7 +1643,7 @@ namespace fast_task::futex {
         bucket_t& bucket = glob.futex_global.get_bucket(address);
         fast_task::lock_guard guard(bucket.lock);
 
-        wait_node_t* curr = bucket.addresses;
+        wait_node_t* curr = bucket.head_for(address);
         while (curr && curr->wait_address != address)
             curr = curr->next_addr;
 
@@ -1648,7 +1666,7 @@ namespace fast_task::futex {
         bucket_t& bucket = glob.futex_global.get_bucket(address);
         fast_task::lock_guard guard(bucket.lock);
 
-        wait_node_t* curr = bucket.addresses;
+        wait_node_t* curr = bucket.head_for(address);
         while (curr && curr->wait_address != address)
             curr = curr->next_addr;
 
@@ -1675,7 +1693,7 @@ namespace fast_task::futex {
         bucket_t& bucket = glob.futex_global.get_bucket(address);
         fast_task::lock_guard guard(bucket.lock);
 
-        wait_node_t* curr = bucket.addresses;
+        wait_node_t* curr = bucket.head_for(address);
         while (curr && curr->wait_address != address)
             curr = curr->next_addr;
         auto res = curr != nullptr;
@@ -1687,7 +1705,7 @@ namespace fast_task::futex {
         bucket_t& bucket = glob.futex_global.get_bucket(address);
         fast_task::lock_guard guard(bucket.lock);
 
-        wait_node_t* curr = bucket.addresses;
+        wait_node_t* curr = bucket.head_for(address);
         while (curr && curr->wait_address != address)
             curr = curr->next_addr;
 
@@ -1713,7 +1731,7 @@ namespace fast_task::futex {
         bucket_t& bucket = glob.futex_global.get_bucket(address);
         fast_task::lock_guard guard(bucket.lock);
 
-        wait_node_t* curr = bucket.addresses;
+        wait_node_t* curr = bucket.head_for(address);
         while (curr && curr->wait_address != address)
             curr = curr->next_addr;
 

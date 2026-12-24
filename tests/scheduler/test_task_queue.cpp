@@ -357,3 +357,52 @@ TEST_F(TaskQueueTest, RejectsAlreadyStartedTaskWithoutHang) {
     mtx.unlock();
     ASSERT_TRUE(suspended_task.await_task_until(fast_task::deadline_after(std::chrono::seconds(5))));
 }
+
+TEST_F(TaskQueueTest, QueueWithConditionVariableEnterWaitUntilCancelsCleanly) {
+    fast_task::queue q(2);
+    q.enable();
+    fast_task::mutex mtx;
+    fast_task::condition_variable cv;
+    std::atomic<int> frames_destroyed{0};
+    std::atomic<int> resumed_after_cancel{0};
+
+    for (int iter = 0; iter < 16; ++iter) {
+        std::atomic<bool> about_to_wait{false};
+        auto make_coro = [](fast_task::mutex& m,
+                            fast_task::condition_variable& c,
+                            std::atomic<bool>& entered_flag,
+                            std::atomic<int>& destroyed_total,
+                            std::atomic<int>& resumed_total) -> fast_task::task_coro<void> {
+            struct frame_guard {
+                std::atomic<int>* count;
+                ~frame_guard() {
+                    count->fetch_add(1, std::memory_order_acq_rel);
+                }
+            } guard{&destroyed_total};
+            std::unique_lock lk(m);
+            entered_flag.store(true, std::memory_order_release);
+            (void)co_await c.async_wait_for(lk, std::chrono::seconds(5));
+            resumed_total.fetch_add(1, std::memory_order_acq_rel);
+        };
+        auto coro = make_coro(mtx, cv, about_to_wait, frames_destroyed, resumed_after_cancel);
+        q.add(coro.get_task());
+        const auto wait_deadline = fast_task::clock::now() + std::chrono::seconds(5);
+        bool locked_after_wait = false;
+        while (fast_task::clock::now() < wait_deadline) {
+            if (about_to_wait.load(std::memory_order_acquire) && mtx.try_lock()) {
+                locked_after_wait = true;
+                break;
+            }
+            std::this_thread::yield();
+        }
+        ASSERT_TRUE(locked_after_wait);
+        mtx.unlock();
+        coro.get_task().notify_cancel();
+        ASSERT_TRUE(coro.get_task().await_task_until(fast_task::deadline_after(std::chrono::seconds(5))));
+        EXPECT_TRUE(coro.get_task().is_ended());
+        EXPECT_TRUE(coro.get_task().is_cancellation_requested());
+    }
+    q.wait();
+    EXPECT_EQ(frames_destroyed.load(std::memory_order_acquire), 16);
+    EXPECT_EQ(resumed_after_cancel.load(std::memory_order_acquire), 0);
+}

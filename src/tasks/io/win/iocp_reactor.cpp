@@ -33,7 +33,6 @@ namespace fast_task::io {
 
         struct iocp_reactor_state final : io_backend {
             HANDLE hCompletionPort = NULL;
-            std::vector<OVERLAPPED_ENTRY> entries;
             std::atomic<uint32_t> posted_packets{0};
             std::mutex handles_mtx;
             std::unordered_set<HANDLE> registered_handles;
@@ -42,9 +41,6 @@ namespace fast_task::io {
                 hCompletionPort = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
                 if (hCompletionPort == NULL)
                     throw std::runtime_error("CreateIoCompletionPort failed");
-                unsigned hw = fast_task::native::thread::hardware_concurrency();
-                size_t entries_cap = std::max<size_t>(16, static_cast<size_t>(hw) * 2);
-                entries.resize(std::min<size_t>(entries_cap, static_cast<size_t>(INT32_MAX)));
             }
 
             ~iocp_reactor_state() override {
@@ -88,12 +84,14 @@ namespace fast_task::io {
                 for (;;) {
                     if (!allow_when_stopped && detail::reactor_context().stopped.load(std::memory_order_acquire))
                         break;
+                    constexpr ULONG batch_cap = 64;
+                    OVERLAPPED_ENTRY batch[batch_cap];
                     uint32_t post_snap = posted_packets.load(std::memory_order_acquire);
                     ULONG entries_count = 0;
                     auto status = GetQueuedCompletionStatusEx(
                         hCompletionPort,
-                        entries.data(),
-                        static_cast<ULONG>(entries.size()),
+                        batch,
+                        batch_cap,
                         &entries_count,
                         wait_ms,
                         false
@@ -105,13 +103,13 @@ namespace fast_task::io {
                     }
 
                     for (ULONG i = 0; i < entries_count; ++i) {
-                        const auto& entry = entries[i];
+                        const auto& entry = batch[i];
                         dispatch_entry_noexcept(entry);
                         if (!(entry.lpCompletionKey == WAKEUP_KEY && entry.lpOverlapped == nullptr))
                             processed = true;
                     }
 
-                    if (entries_count < entries.size()) {
+                    if (entries_count < batch_cap) {
                         if (post_snap != 0)
                             posted_packets.compare_exchange_strong(post_snap, 0, std::memory_order_acq_rel, std::memory_order_acquire);
                         break;
@@ -157,20 +155,28 @@ namespace fast_task::io {
                 for (;;) {
                     const uint64_t remaining = detail::reactor_context().active_ops.load(std::memory_order_acquire);
                     DWORD timeout_ms = (remaining > 0) ? 20 : 0;
+                    constexpr ULONG batch_cap = 64;
+                    OVERLAPPED_ENTRY batch[batch_cap];
                     ULONG entries_count = 0;
                     auto status = GetQueuedCompletionStatusEx(
                         hCompletionPort,
-                        entries.data(),
-                        static_cast<ULONG>(entries.size()),
+                        batch,
+                        batch_cap,
                         &entries_count,
                         timeout_ms,
                         false
                     );
                     if (status && entries_count > 0) {
-                        for (ULONG i = 0; i < entries_count; ++i)
-                            dispatch_entry_noexcept(entries[i]);
-                        deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
-                        continue;
+                        bool any_non_wakeup = false;
+                        for (ULONG i = 0; i < entries_count; ++i) {
+                            dispatch_entry_noexcept(batch[i]);
+                            if (!(batch[i].lpCompletionKey == WAKEUP_KEY && batch[i].lpOverlapped == nullptr))
+                                any_non_wakeup = true;
+                        }
+                        if (any_non_wakeup) {
+                            deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+                            continue;
+                        }
                     }
                     if (!status && ::GetLastError() != WAIT_TIMEOUT)
                         break;
@@ -195,7 +201,19 @@ namespace fast_task::io {
                     }
                 }
                 posted_packets.store(0, std::memory_order_release);
-                CloseHandle(hCompletionPort);
+                const uint64_t remaining_ops = detail::reactor_context().active_ops.load(std::memory_order_acquire);
+                const uint64_t remaining_callbacks = detail::reactor_context().active_callbacks.load(std::memory_order_acquire);
+                if (remaining_ops == 0 && remaining_callbacks == 0) {
+                    CloseHandle(hCompletionPort);
+                } else {
+                    fast_task::detail::log_printf(
+                        fast_task::log_level::error,
+                        "io/iocp",
+                        "skipping CloseHandle on IOCP port during shutdown with %llu active ops and %llu active callbacks",
+                        static_cast<unsigned long long>(remaining_ops),
+                        static_cast<unsigned long long>(remaining_callbacks)
+                    );
+                }
                 hCompletionPort = NULL;
             }
 

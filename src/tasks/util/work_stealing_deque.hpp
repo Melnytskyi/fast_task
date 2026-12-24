@@ -115,11 +115,13 @@ public:
 private:
     const std::int64_t _capacity;
     const std::int64_t _mask;
+    std::unique_ptr<std::atomic<T>[]> _buffer;
 
     alignas(hardware_destructive_interference_size) std::atomic<std::int64_t> _top{0};
     alignas(hardware_destructive_interference_size) std::atomic<std::int64_t> _bottom{0};
-
-    std::unique_ptr<std::atomic<T>[]> _buffer;
 };
+
+static_assert(sizeof(work_stealing_deque<void*>) == 3 * hardware_destructive_interference_size,
+              "work_stealing_deque must occupy 3 cache lines without _buffer sharing _bottom's line");
 
 #endif /* LIBRARY_FAST_TASK_SRC_TASKS_UTIL_WORK_STEALING_DEQUE */

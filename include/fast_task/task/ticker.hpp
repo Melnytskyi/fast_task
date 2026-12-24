@@ -64,14 +64,14 @@ namespace fast_task {
             missed_tick_policy policy = missed_tick_policy::skip
         )
             : period_(std::chrono::duration_cast<fast_task::duration>(period)),
-              next_(fast_task::clock::now() + period_),
+              next_(fast_task::deadline_after(period_)),
               policy_(policy) {
             if (period_ <= fast_task::duration::zero())
                 throw std::invalid_argument("fast_task::ticker period must be > 0");
         }
 
         void reset() noexcept {
-            next_ = fast_task::clock::now() + period_;
+            next_ = fast_task::deadline_after(period_);
         }
 
         fast_task::duration period() const noexcept {

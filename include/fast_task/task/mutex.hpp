@@ -61,7 +61,7 @@ namespace fast_task {
 
         template <class Rep, class Period>
         [[nodiscard]] auto async_try_lock_for(const std::chrono::duration<Rep, Period>& duration) {
-            return detail::async_try_lock_until(*this, fast_task::clock::now() + duration);
+            return detail::async_try_lock_until(*this, fast_task::deadline_after(duration));
         }
 #endif
     };
@@ -105,7 +105,7 @@ namespace fast_task {
 
         template <class Rep, class Period>
         [[nodiscard]] auto async_try_lock_for(const std::chrono::duration<Rep, Period>& duration) {
-            return detail::async_try_lock_until(*this, fast_task::clock::now() + duration);
+            return detail::async_try_lock_until(*this, fast_task::deadline_after(duration));
         }
 #endif
     };
@@ -217,12 +217,12 @@ namespace fast_task {
 
         template <class Rep, class Period>
         bool try_read_lock_for(const std::chrono::duration<Rep, Period>& duration) {
-            return try_read_lock_until(fast_task::clock::now() + duration);
+            return try_read_lock_until(fast_task::deadline_after(duration));
         }
 
         template <class Rep, class Period>
         bool try_write_lock_for(const std::chrono::duration<Rep, Period>& duration) {
-            return try_write_lock_until(fast_task::clock::now() + duration);
+            return try_write_lock_until(fast_task::deadline_after(duration));
         }
 #if __cplusplus >= 202002
     private:
@@ -355,7 +355,7 @@ namespace fast_task {
 
         template <class Rep, class Period>
         [[nodiscard]] auto async_try_read_lock_for(const std::chrono::duration<Rep, Period>& duration) {
-            return async_try_read_lock_until(fast_task::clock::now() + duration);
+            return async_try_read_lock_until(fast_task::deadline_after(duration));
         }
 
         [[nodiscard]] auto async_try_write_lock_until(fast_task::time_point time_point) {
@@ -364,7 +364,7 @@ namespace fast_task {
 
         template <class Rep, class Period>
         [[nodiscard]] auto async_try_write_lock_for(const std::chrono::duration<Rep, Period>& duration) {
-            return async_try_write_lock_until(fast_task::clock::now() + duration);
+            return async_try_write_lock_until(fast_task::deadline_after(duration));
         }
 #endif
     };

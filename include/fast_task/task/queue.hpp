@@ -113,7 +113,7 @@ namespace fast_task {
 
         template <class Rep, class Period>
         [[nodiscard]] auto async_wait_for(const std::chrono::duration<Rep, Period>& duration) {
-            return async_wait_until(fast_task::clock::now() + duration);
+            return async_wait_until(fast_task::deadline_after(duration));
         }
 #endif
     };

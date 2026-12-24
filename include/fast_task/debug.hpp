@@ -8,7 +8,6 @@
 #define FAST_TASK_INCLUDE_DEBUG
 
 #include "allocator.hpp"
-#include "internal/task_object.hpp"
 #include "shared.hpp"
 #include "task.hpp"
 #include <cstddef>
@@ -22,6 +21,10 @@
 #include <vector>
 
 #define FT_DEBUG_OPTIONAL UINTPTR_MAX
+
+namespace fast_task {
+    class FT_API_LOCAL to_start_override;
+}
 
 namespace fast_task::debug {
     struct FT_API program_state_dump;

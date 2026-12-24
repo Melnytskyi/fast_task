@@ -21,8 +21,13 @@
 
 namespace fast_task {
     inline size_t external_shard_index() noexcept {
-        const size_t h = std::hash<std::thread::id>{}(std::this_thread::get_id());
-        return ((h ^ (h >> 16)) * 0x9E3779B97F4A7C15ULL) >> 62;
+        static_assert((worker_pool_runtime::external_shard_count & (worker_pool_runtime::external_shard_count - 1)) == 0,
+                      "external_shard_count must be power of two");
+        thread_local const size_t cached = []() noexcept {
+            const size_t h = std::hash<std::thread::id>{}(std::this_thread::get_id());
+            return ((h ^ (h >> 16)) * 0x9E3779B97F4A7C15ULL) & (worker_pool_runtime::external_shard_count - 1);
+        }();
+        return cached;
     }
 
     inline void notify_no_tasks_waiters() noexcept {
@@ -395,6 +400,7 @@ namespace fast_task {
     }
 
     inline void task_finalize_cancelled_unstarted(task_object& td) noexcept {
+        cancel_and_free_task_timer(td);
         if (auto* ov = td.on_start_override.exchange(nullptr, std::memory_order_acq_rel))
             ov->on_destruct(ov);
         if (td.vtable && td.vtable->on_destruct) {
@@ -413,6 +419,8 @@ namespace fast_task {
                 }
             }
         }
+        if (auto* ex = td.exdata.exchange(nullptr, std::memory_order_acq_rel))
+            release_execution_data(ex);
         uint32_t acc_pool_slot = task_object::unassigned_pool_slot;
         const bool claimed = td.claim_completion_for_end(&acc_pool_slot);
         if (claimed && acc_pool_slot != task_object::unassigned_pool_slot)

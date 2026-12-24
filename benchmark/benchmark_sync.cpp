@@ -10,6 +10,7 @@
 #include <fast_task/task.hpp>
 #include <fast_task/task/mutex.hpp>
 #include <fast_task/task/semaphore.hpp>
+#include <fast_task/task/spsc_channel.hpp>
 #include <thread>
 #include <vector>
 
@@ -239,4 +240,28 @@ BENCHMARK(sync_rw_mutex_mixed_readers_writer, sync_mutex_scales) {
     writer.await_task();
     if (counter.load() != scale * 3)
         std::terminate(); //sanity check
+}
+
+BENCHMARK(sync_spsc_channel_throughput, sync_mutex_scales) {
+    fast_task::spsc_channel<uint64_t> ch(1024);
+    uint64_t sum = 0;
+
+    auto prod = fast_task::task::run([&] {
+        for (uint64_t i = 0; i < scale; ++i)
+            ch.send(i);
+    });
+    auto cons = fast_task::task::run([&] {
+        for (uint64_t i = 0; i < scale; ++i) {
+            auto val = ch.recv();
+            if (!val)
+                std::terminate();
+            sum += *val;
+        }
+    });
+
+    prod.await_task();
+    cons.await_task();
+    const uint64_t expected = scale * (scale - 1) / 2;
+    if (sum != expected)
+        std::terminate();
 }

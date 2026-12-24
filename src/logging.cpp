@@ -4,10 +4,13 @@
 // (See accompanying file LICENSE or copy at
 // http://www.boost.org/LICENSE_1_0.txt)
 
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <fast_task/logging.hpp>
 #include <fast_task/native/spin_lock.hpp>
+#include <mutex>
+#include <tasks/util/interrupt.hpp>
 #include <tasks/util/log.hpp>
 
 namespace fast_task {
@@ -41,15 +44,15 @@ namespace fast_task {
 #endif
         }
 
-        struct log_sink_state {
+        struct log_sink_storage {
             native::spin_lock lock;
             log_callback_t cb = default_callback();
             void* user_data = nullptr;
         };
 
-        log_sink_state& get_sink_state() noexcept {
-            static log_sink_state state;
-            return state;
+        log_sink_storage& global_sink() noexcept {
+            static log_sink_storage sink;
+            return sink;
         }
     }
 
@@ -60,46 +63,51 @@ namespace fast_task {
             if (!should_log())
                 return;
             log_callback_t cb = nullptr;
-            void* udata = nullptr;
+            void* ud = nullptr;
             {
-                auto& s = get_sink_state();
-                fast_task::lock_guard guard(s.lock);
-                cb = s.cb;
-                udata = s.user_data;
+                internal_interrupt_unsafe_region ir;
+                std::lock_guard<native::spin_lock> guard(global_sink().lock);
+                cb = global_sink().cb;
+                ud = global_sink().user_data;
             }
-            if (cb)
-                cb(level, component ? component : "core", message ? message : "", udata);
+            if (!cb)
+                return;
+            cb(level, component ? component : "core", message ? message : "", ud);
         }
 
         void log_printf(log_level level, const char* component, const char* fmt, ...) noexcept {
-            if (!should_log())
+            if (!should_log() || !fmt)
                 return;
             log_callback_t cb = nullptr;
-            void* udata = nullptr;
+            void* ud = nullptr;
             {
-                auto& s = get_sink_state();
-                fast_task::lock_guard guard(s.lock);
-                cb = s.cb;
-                udata = s.user_data;
+                internal_interrupt_unsafe_region ir;
+                std::lock_guard<native::spin_lock> guard(global_sink().lock);
+                cb = global_sink().cb;
+                ud = global_sink().user_data;
             }
-            if (!cb || !fmt)
+            if (!cb)
                 return;
 
             char buf[512];
+            buf[0] = '\0';
             va_list args;
             va_start(args, fmt);
-            std::vsnprintf(buf, sizeof(buf), fmt, args);
+            const int rc = std::vsnprintf(buf, sizeof(buf), fmt, args);
             va_end(args);
-            buf[sizeof(buf) - 1] = '\0';
-            cb(level, component ? component : "core", buf, udata);
+            if (rc < 0)
+                buf[0] = '\0';
+            else
+                buf[sizeof(buf) - 1] = '\0';
+            cb(level, component ? component : "core", buf, ud);
         }
     }
 
     void set_log_callback(log_callback_t cb, void* user_data) noexcept {
-        auto& s = get_sink_state();
-        fast_task::lock_guard guard(s.lock);
-        s.cb = cb;
-        s.user_data = cb ? user_data : nullptr;
+        detail::internal_interrupt_unsafe_region ir;
+        std::lock_guard<native::spin_lock> guard(global_sink().lock);
+        global_sink().cb = cb;
+        global_sink().user_data = cb ? user_data : nullptr;
         detail::log_sink_active.store(cb != nullptr, std::memory_order_release);
     }
 

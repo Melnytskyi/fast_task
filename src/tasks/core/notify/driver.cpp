@@ -5,6 +5,7 @@
 // http://www.boost.org/LICENSE_1_0.txt)
 
 #include <bit>
+#include <limits>
 
 #include <tasks/core/execution/executor_wake.hpp>
 #include <tasks/core/execution/executors_local.hpp>
@@ -39,7 +40,7 @@ namespace fast_task {
     }
 
     bool driver_context::driver_needed() const noexcept {
-        return (glob.timing.enabled.load(std::memory_order_acquire) && !glob.timing.wheel.empty_of_live_timers()) ||
+        return (glob.timing.enabled.load(std::memory_order_acquire) && !glob.timing.wheel.empty()) ||
                io::io_reactor::has_active_or_pending_io() ||
                io::io_reactor::has_active_callbacks();
     }
@@ -68,7 +69,7 @@ namespace fast_task {
                                      io::io_reactor::has_active_callbacks();
         const bool had_wheel_at_entry = glob.timing.enabled.load(std::memory_order_acquire) &&
                                         !glob.timing.wheel.empty();
-        if ((!glob.timing.enabled.load(std::memory_order_acquire) || glob.timing.wheel.prune_stale_and_empty()) &&
+        if ((!glob.timing.enabled.load(std::memory_order_acquire) || glob.timing.wheel.empty()) &&
             !io::io_reactor::has_ready_work()) {
             armed_deadline_ticks.store(UINT64_MAX, std::memory_order_seq_cst);
             if (had_io_at_entry)
@@ -77,7 +78,7 @@ namespace fast_task {
             const bool quiescent_driver =
                 !io::io_reactor::has_active_or_pending_io() &&
                 !io::io_reactor::has_active_callbacks() &&
-                (!glob.timing.enabled.load(std::memory_order_acquire) || glob.timing.wheel.empty_of_live_timers());
+                (!glob.timing.enabled.load(std::memory_order_acquire) || glob.timing.wheel.empty());
             if ((had_io_at_entry || (had_wheel_at_entry && quiescent_driver)) &&
                 glob.no_tasks.waiters.load(std::memory_order_relaxed) != 0) {
                 fast_task::shared_lock sg(glob.no_tasks.guard);
@@ -100,13 +101,23 @@ namespace fast_task {
         constexpr size_t BATCH = 64;
         task wake_ups[BATCH];
         task cold_wakes[BATCH];
+        task cancel_wakes[BATCH];
         size_t wake_count = 0;
         size_t cold_count = 0;
+        size_t cancel_count = 0;
 
         auto flush_wake_ups = [&] {
             for (size_t i = 0; i < wake_count; ++i)
                 transfer_task(std::move(wake_ups[i]));
             wake_count = 0;
+        };
+        auto flush_cancel_wakes = [&] {
+            for (size_t i = 0; i < cancel_count; ++i) {
+                task t = std::move(cancel_wakes[i]);
+                if (t)
+                    t.notify_cancel();
+            }
+            cancel_count = 0;
         };
         auto flush_cold = [&] {
             if (cold_count) {
@@ -146,9 +157,24 @@ namespace fast_task {
                 flush_cold();
         };
 
+        auto enqueue_cancel = [&](task&& t) {
+            cancel_wakes[cancel_count++] = std::move(t);
+            if (cancel_count == BATCH)
+                flush_cancel_wakes();
+        };
+
         bool flushed_any = false;
-        auto handle_expired = [&](timing& tmng) {
+        auto handle_expired = [&](timer_fire&& tmng) {
+            if (!tmng.awake_task)
+                return;
             auto& data = get_data(tmng.awake_task);
+            if (tmng.get_cancel_on_fire()) {
+                if (task_object::extract_awake_check(data.control.load(std::memory_order_acquire)) != tmng.check_id)
+                    return;
+                flushed_any = true;
+                enqueue_cancel(std::move(tmng.awake_task));
+                return;
+            }
             bool is_cold = false;
             {
                 uint64_t cur = data.control.load(std::memory_order_acquire);
@@ -177,15 +203,16 @@ namespace fast_task {
 
         auto current_now = fast_task::clock::now();
         if (glob.shutdown.requested.load(std::memory_order_acquire)) {
-            glob.timing.wheel.clear([&](timing& tmng) {
-                if (tmng.check_id == get_data(tmng.awake_task).get_awake_check())
-                    handle_expired(tmng);
+            glob.timing.wheel.clear([&](timer_fire&& tmng) {
+                if (tmng.awake_task && tmng.check_id == get_data(tmng.awake_task).get_awake_check())
+                    handle_expired(std::move(tmng));
             });
         } else
             glob.timing.wheel.collect_expired(current_now, handle_expired);
 
         flush_wake_ups();
         flush_cold();
+        flush_cancel_wakes();
 
         const bool had_io = io::io_reactor::has_active_or_pending_io() ||
                             io::io_reactor::has_active_callbacks() ||
@@ -194,7 +221,7 @@ namespace fast_task {
             io::io_reactor::poll_all(0);
 
         armed_deadline_ticks.store(UINT64_MAX, std::memory_order_seq_cst);
-        const bool wheel_empty = !glob.timing.enabled.load(std::memory_order_acquire) || glob.timing.wheel.prune_stale_and_empty();
+        const bool wheel_empty = !glob.timing.enabled.load(std::memory_order_acquire) || glob.timing.wheel.empty();
         polling_guard.release_now();
         const bool quiescent_driver =
             !io::io_reactor::has_active_or_pending_io() &&
@@ -237,8 +264,11 @@ namespace fast_task {
             if (deadline <= now)
                 timeout_ms = 0;
             else {
-                auto remain = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
-                timeout_ms = static_cast<int>(remain.count()) + 1;
+                auto remain = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+                if (remain >= static_cast<decltype(remain)>(std::numeric_limits<int>::max() - 1))
+                    timeout_ms = std::numeric_limits<int>::max();
+                else
+                    timeout_ms = static_cast<int>(remain) + 1;
             }
         }
 
@@ -293,7 +323,7 @@ namespace fast_task {
         if (!parked.load(std::memory_order_acquire) && !driver_lock.is_locked())
             return;
         wake_token.fetch_add(1, std::memory_order_seq_cst);
-        if (parked.load(std::memory_order_seq_cst))
+        if (parked.load(std::memory_order_acquire))
             io::io_reactor::wake_all();
     }
 
@@ -306,7 +336,7 @@ namespace fast_task {
             if (pool.threads.active() != 0)
                 return true;
             return !pool.runtime.paused.load(std::memory_order_acquire) &&
-                   pool.driver_host_waiters.load(std::memory_order_seq_cst) != 0;
+                   worker_pool_storage::has_driver_host_waiters(pool.load_host_waiters(std::memory_order_seq_cst));
         }
 
         bool try_wake_driver_pool(worker_pool_storage& pool) noexcept {
@@ -326,18 +356,21 @@ namespace fast_task {
                 return pool.threads.active() != 0;
             }
 
-            const bool has_driver_host = pool.driver_host_waiters.load(std::memory_order_seq_cst) != 0;
+            const uint64_t waiters = pool.load_host_waiters(std::memory_order_seq_cst);
+            const bool has_driver_host = worker_pool_storage::has_driver_host_waiters(waiters);
             if (!has_active && !has_driver_host)
                 return false;
 
-            if (pool.non_driver_host_waiters.load(std::memory_order_seq_cst) != 0) {
+            if (worker_pool_storage::has_non_driver_host_waiters(waiters)) {
                 pool.work_event.notify_all();
-                return pool.threads.active() != 0 || pool.driver_host_waiters.load(std::memory_order_seq_cst) != 0;
+                return pool.threads.active() != 0 ||
+                       worker_pool_storage::has_driver_host_waiters(pool.load_host_waiters(std::memory_order_seq_cst));
             }
             if (pool.work_event.notify_one()) {
-                if (pool.non_driver_host_waiters.load(std::memory_order_seq_cst) != 0)
+                if (worker_pool_storage::has_non_driver_host_waiters(pool.load_host_waiters(std::memory_order_seq_cst)))
                     pool.work_event.notify_all();
-                return pool.threads.active() != 0 || pool.driver_host_waiters.load(std::memory_order_seq_cst) != 0;
+                return pool.threads.active() != 0 ||
+                       worker_pool_storage::has_driver_host_waiters(pool.load_host_waiters(std::memory_order_seq_cst));
             }
             return pool.threads.active() != 0;
         }
@@ -373,9 +406,8 @@ namespace fast_task {
                 }
             }
         }
-        {
-            fast_task::shared_lock sg(glob.pools.safety);
-            if (try_wake_driver_pool(global_storage()))
+        if (auto* global_pool = glob.pools.slots[global_pool_index].load(std::memory_order_acquire)) {
+            if (try_wake_driver_pool(*global_pool))
                 return epoch;
         }
         wake_or_spawn_driver_worker();
@@ -426,9 +458,8 @@ namespace fast_task {
                 }
             }
         }
-        {
-            fast_task::shared_lock sg(glob.pools.safety);
-            if (try_pool(global_storage()))
+        if (auto* global_pool = glob.pools.slots[global_pool_index].load(std::memory_order_acquire)) {
+            if (try_pool(*global_pool))
                 return true;
         }
         return false;
@@ -492,11 +523,16 @@ namespace fast_task {
 
     namespace util {
         void driver_notify_io_submission() noexcept {
-            if (glob.driver.driver_needed())
-                glob.driver.ensure_driver();
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (!glob.driver.driver_needed())
+                return;
+            glob.driver.ensure_driver();
         }
 
         void driver_notify_io_submission_no_spawn() noexcept {
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (!glob.driver.driver_needed())
+                return;
             (void)glob.driver.wake_existing_driver_no_spawn();
         }
     }

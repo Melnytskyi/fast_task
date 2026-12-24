@@ -65,20 +65,18 @@ namespace fast_task {
         struct worker_pool_options {
             std::string name;
 
+            // Worker sizing & scaling
             uint16_t min_workers = 1; // 0 is allowed for host-only pools
             uint16_t max_workers = UINT16_MAX;
-            uint16_t initial_workers = 0; // > 0 wins over start_with_worker_per_core
+            uint16_t initial_workers = 0; // > 0 overrides start_with_worker_per_core
             bool start_with_worker_per_core = true;
+            bool fixed_workers = false;
 
+            // Scheduling, idle & balancing policies
+            queue_policy queue = queue_policy::work_stealing_lifo;
+            idle_policy idle = idle_policy::wait;
             preemption_policy policy = preemption_policy::default_policy;
             worker_balancer balancer = worker_balancer::none;
-            bool allow_driver_polling = true;
-            bool prevent_thread_naming = false;
-            bool abort_tasks_on_shutdown = false;
-            bool allow_dormant_sharing = false;
-            bool inherit_pool_on_spawn = false;
-            bool allow_implicit_start = false;
-            bool fixed_workers = false;
             // When false, omits hot-path executing/in_run/completed counter updates (stats() reports 0).
             // Quiescence checks (wait_idle, await_no_tasks, await_end_tasks) track queued work, active worker
             // bursts, timers, active I/O, and active await_end_tasks() waiters; tasks suspended on general
@@ -86,10 +84,15 @@ namespace fast_task {
             // tracked when enable_counters == false.
             bool enable_counters = true;
 
-            queue_policy queue = queue_policy::work_stealing_lifo;
-            idle_policy idle = idle_policy::wait;
-            worker_affinity_options affinity{};
+            // Pool runtime & routing behavior
+            bool allow_driver_polling = true;
+            bool abort_tasks_on_shutdown = false;
+            bool allow_dormant_sharing = false;
+            bool inherit_pool_on_spawn = false;
+            bool allow_implicit_start = false;
+            bool prevent_thread_naming = false;
 
+            worker_affinity_options affinity{};
             worker_hooks hooks{};
         };
 
@@ -162,7 +165,7 @@ namespace fast_task {
 
             template <class Dur_resolution, class Dur_type>
             bool next_for(std::chrono::duration<Dur_resolution, Dur_type> duration) {
-                return next_until(fast_task::clock::now() + duration);
+                return next_until(fast_task::deadline_after(duration));
             }
 
             size_t poll_all();
@@ -173,12 +176,12 @@ namespace fast_task {
 
             template <class Dur_resolution, class Dur_type>
             size_t poll_for(std::chrono::duration<Dur_resolution, Dur_type> duration) {
-                return poll_until(fast_task::clock::now() + duration);
+                return poll_until(fast_task::deadline_after(duration));
             }
 
             template <class Dur_resolution, class Dur_type>
             size_t poll_for(size_t count, std::chrono::duration<Dur_resolution, Dur_type> duration) {
-                return poll_until(count, fast_task::clock::now() + duration);
+                return poll_until(count, fast_task::deadline_after(duration));
             }
         };
 
@@ -222,12 +225,12 @@ namespace fast_task {
 
             template <class Rep, class Period>
             void schedule(task&& t, std::chrono::duration<Rep, Period> duration) {
-                schedule_until(std::move(t), fast_task::clock::now() + duration);
+                schedule_until(std::move(t), fast_task::deadline_after(duration));
             }
 
             template <class Rep, class Period>
             void schedule(const task& t, std::chrono::duration<Rep, Period> duration) {
-                schedule_until(t, fast_task::clock::now() + duration);
+                schedule_until(t, fast_task::deadline_after(duration));
             }
 
             void request_workers(uint16_t target);
@@ -250,12 +253,12 @@ namespace fast_task {
 
         template <class Dur_resolution, class Dur_type>
         void schedule(task&& task, std::chrono::duration<Dur_resolution, Dur_type> duration) {
-            schedule_until(std::move(task), fast_task::clock::now() + duration);
+            schedule_until(std::move(task), fast_task::deadline_after(duration));
         }
 
         template <class Dur_resolution, class Dur_type>
         void schedule(const task& task, std::chrono::duration<Dur_resolution, Dur_type> duration) {
-            schedule_until(task, fast_task::clock::now() + duration);
+            schedule_until(task, fast_task::deadline_after(duration));
         }
 
         void FT_API start(task&& lgr_task);

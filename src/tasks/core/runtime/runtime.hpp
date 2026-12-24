@@ -58,9 +58,6 @@ namespace fast_task {
         shutdown_state shutdown;
 
         alignas(hardware_destructive_interference_size) std::atomic_size_t interrupts = 0;
-#ifndef NDEBUG
-        alignas(hardware_destructive_interference_size) std::atomic_size_t tasks_in_swap = 0;
-#endif
 
         stw_manager stw;
         futex_global_t futex_global;

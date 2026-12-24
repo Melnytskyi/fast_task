@@ -307,3 +307,89 @@ TEST(StwSlots, DormantLeaseAndPauseDuringStw) {
     EXPECT_EQ(violations.load(std::memory_order_acquire), 0);
     fast_task::scheduler::shut_down();
 }
+
+TEST(StwSlots, MultiPoolCrossBorrowingResizePauseAndStw) {
+    fast_task::scheduler::shut_down();
+
+    struct pool_holder {
+        fast_task::scheduler::worker_pool pool;
+        explicit pool_holder(const fast_task::scheduler::worker_pool_options& o)
+            : pool(fast_task::scheduler::worker_pool::create(o)) {}
+    };
+
+    constexpr int kPools = 6;
+    std::vector<std::unique_ptr<pool_holder>> pools;
+    pools.reserve(kPools);
+
+    for (int i = 0; i < kPools; ++i) {
+        fast_task::scheduler::worker_pool_options o;
+        o.start_with_worker_per_core = false;
+        o.min_workers = 0;
+        o.max_workers = 4;
+        o.initial_workers = 2;
+        o.allow_dormant_sharing = true;
+        pools.push_back(std::make_unique<pool_holder>(o));
+    }
+
+    for (int i = 0; i < kPools; ++i) {
+        ASSERT_TRUE(eventually([&pools, i] { return pools[i]->pool.stats().active_workers == 2u; }));
+        if (i % 2 == 0)
+            pools[i]->pool.remove_workers(1);
+    }
+
+    std::atomic<int> completed{0};
+    std::atomic<int> in_stw{0};
+    std::atomic<int> violations{0};
+    std::atomic<bool> stop{false};
+
+    constexpr int kTasksPerPool = 100;
+    for (int p = 0; p < kPools; ++p) {
+        for (int i = 0; i < kTasksPerPool; ++i) {
+            pools[p]->pool.post(fast_task::task::create([&] {
+                if (in_stw.load(std::memory_order_seq_cst) != 0)
+                    violations.fetch_add(1, std::memory_order_relaxed);
+                fast_task::this_task::yield();
+                if (in_stw.load(std::memory_order_seq_cst) != 0)
+                    violations.fetch_add(1, std::memory_order_relaxed);
+                completed.fetch_add(1, std::memory_order_release);
+            }));
+        }
+    }
+
+    std::thread churn([&] {
+        for (int iter = 0; iter < 10 && !stop.load(std::memory_order_acquire); ++iter) {
+            const int lender_idx = iter % kPools;
+            pools[lender_idx]->pool.pause();
+            pools[lender_idx]->pool.set_min_workers(0);
+            pools[lender_idx]->pool.set_max_workers(4);
+            std::this_thread::sleep_for(2ms);
+            pools[lender_idx]->pool.resume();
+            pools[lender_idx]->pool.request_workers(2);
+            std::this_thread::sleep_for(2ms);
+        }
+    });
+
+    for (int s = 0; s < 30; ++s) {
+        fast_task::scheduler::request_stw([&] {
+            const int c = in_stw.fetch_add(1, std::memory_order_seq_cst);
+            if (c != 0)
+                violations.fetch_add(1, std::memory_order_relaxed);
+            std::this_thread::sleep_for(100us);
+            in_stw.fetch_sub(1, std::memory_order_seq_cst);
+        });
+        std::this_thread::sleep_for(1ms);
+    }
+
+    ASSERT_TRUE(eventually([&] { return completed.load(std::memory_order_acquire) == kPools * kTasksPerPool; }, 15000ms));
+    stop.store(true, std::memory_order_release);
+    churn.join();
+    EXPECT_EQ(violations.load(std::memory_order_acquire), 0);
+
+    // Staggered pool destruction while STW runs on surviving pools.
+    for (int p = kPools - 1; p >= 1; --p) {
+        pools.pop_back();
+        fast_task::scheduler::request_stw([] {});
+    }
+    pools.clear();
+    fast_task::scheduler::shut_down();
+}

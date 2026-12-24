@@ -48,7 +48,7 @@ namespace fast_task {
                 cb->on_start_override.store(nullptr, std::memory_order_release);
                 auto* on_start = cb->vtable->on_start;
                 void* user_data = cb->user_data();
-                delete this;
+                pool_delete_small(this);
                 try {
                     on_start(user_data);
                 } catch (...) {
@@ -65,13 +65,27 @@ namespace fast_task {
                 auto* handle = me->tqh;
                 bool was_started = me->started;
                 me->tqh = nullptr;
-                delete me;
+                pool_delete_small(me);
                 if (handle && was_started)
                     __TaskQueue_add_task_leave(handle);
             }
 
+            virtual void mark_started() noexcept override {
+                started = true;
+            }
+
             virtual ~redefine_start_queue() = default;
         };
+
+        void rollback_queue_override(task_object& td, to_start_override* ov) noexcept {
+            to_start_override* expected_ov = ov;
+            if (td.on_start_override.compare_exchange_strong(
+                    expected_ov, nullptr, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                pool_delete_small(static_cast<redefine_start_queue*>(ov));
+            }
+            // Otherwise either on_destruct already deleted the chain (expected_ov == nullptr)
+            // or an outer override owns ov and will release it cleanly.
+        }
 
         bool queue_wait_check_callback(void* addr, void*) {
             return reinterpret_cast<std::atomic_uint8_t*>(addr)->load(std::memory_order_acquire) == 0;
@@ -112,8 +126,8 @@ namespace fast_task {
                         to_cancel.splice(to_cancel.end(), handle->tasks, handle->tasks.begin());
                         continue;
                     }
-                    if (auto* ov = static_cast<redefine_start_queue*>(td.on_start_override.load(std::memory_order_acquire)))
-                        ov->started = true;
+                    if (auto* ov = td.on_start_override.load(std::memory_order_acquire))
+                        ov->mark_started();
                     handle->now_at_execution++;
                     to_dispatch.splice(to_dispatch.end(), handle->tasks, handle->tasks.begin());
                     td.control.fetch_and(~task_object::ctrl_pool_migrating_bit, std::memory_order_release);
@@ -201,10 +215,10 @@ namespace fast_task {
         auto& td = get_data(task);
         if (!td.vtable || !td.vtable->on_start)
             throw std::logic_error("queue::add requires the on_start variable to be set");
-        auto* ov = new redefine_start_queue(tqh);
+        auto* ov = pool_new_small<redefine_start_queue>(tqh);
         to_start_override* expected_ov = nullptr;
         if (!td.on_start_override.compare_exchange_strong(expected_ov, ov, std::memory_order_acq_rel, std::memory_order_acquire)) {
-            delete ov;
+            pool_delete_small(ov);
             throw std::logic_error("queue::add requires the on_start_override variable to be unset");
         }
         return ov;
@@ -271,21 +285,15 @@ namespace fast_task {
             bool was_created = false;
             const auto sched_state = task_schedule_for_wait(td, was_created, /*abort_on_cancelled=*/true, /*caller_holds_migrating=*/true);
             if (sched_state == task_schedule_state::running_or_ended) {
-                to_start_override* expected_ov = ov;
-                if (td.on_start_override.compare_exchange_strong(expected_ov, nullptr, std::memory_order_acq_rel, std::memory_order_acquire))
-                    delete ov;
+                rollback_queue_override(td, ov);
                 throw std::runtime_error("Task is running or completed and cannot be added");
             }
             if (sched_state == task_schedule_state::already_scheduled) {
-                to_start_override* expected_ov = ov;
-                if (td.on_start_override.compare_exchange_strong(expected_ov, nullptr, std::memory_order_acq_rel, std::memory_order_acquire))
-                    delete ov;
+                rollback_queue_override(td, ov);
                 throw std::runtime_error("Task is already in the scheduler queue");
             }
             if (sched_state == task_schedule_state::cancelled) {
-                to_start_override* expected_ov = ov;
-                if (td.on_start_override.compare_exchange_strong(expected_ov, nullptr, std::memory_order_acq_rel, std::memory_order_acquire))
-                    delete ov;
+                rollback_queue_override(td, ov);
                 was_cancelled = true;
             } else {
                 handle->wait_futex.store(1, std::memory_order_release);

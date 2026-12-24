@@ -56,3 +56,35 @@ TEST_F(TaskTimeoutTest, NoTimeoutWhenCompletesEarly) {
     t.await_task();
     EXPECT_TRUE(completed.load());
 }
+
+TEST_F(TaskTimeoutTest, MaxDurationSaturatesCleanlyWithoutEarlyTimeout) {
+    fast_task::mutex m;
+    fast_task::condition_variable cv;
+    bool ready = false;
+    std::atomic<bool> task_ok{false};
+
+    auto t = fast_task::task::create([&] {
+        // Native/cooperative primitives must saturate max durations instead of wrapping negative.
+        fast_task::native::mutex nm;
+        EXPECT_TRUE(nm.try_lock());
+        nm.unlock();
+
+        fast_task::unique_lock<fast_task::mutex> lk(m);
+        const auto dmax = fast_task::deadline_after(std::chrono::nanoseconds::max());
+        EXPECT_EQ(dmax, fast_task::time_point::max());
+
+        bool waited = cv.wait_for(lk, std::chrono::nanoseconds::max(), [&] { return ready; });
+        EXPECT_TRUE(waited);
+        task_ok.store(true, std::memory_order_release);
+    });
+
+    fast_task::scheduler::start(t);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    {
+        fast_task::unique_lock<fast_task::mutex> lk(m);
+        ready = true;
+        cv.notify_one();
+    }
+    t.await_task();
+    EXPECT_TRUE(task_ok.load(std::memory_order_acquire));
+}

@@ -13,6 +13,7 @@
 #include <tasks/core/runtime/debug_objects.hpp>
 #include <tasks/core/runtime/runtime.hpp>
 #include <tasks/core/runtime/thread_identity.hpp>
+#include <tasks/util/hashed_timing_wheel.hpp>
 
 namespace fast_task::this_task {
     size_t get_id() noexcept {
@@ -143,20 +144,31 @@ namespace fast_task::this_task {
 
     void sleep_until(fast_task::time_point time_point) {
         if (auto* loc = get_loc(); loc && loc->is_task_thread) {
-            loc->pending_timer = time_point;
+            if (fast_task::is_no_deadline(time_point) || fast_task::clock::now() >= time_point) {
+                get_data(loc->curr_task).set_time_end(true);
+                return;
+            }
+            timer_node timer{};
+            if (time_point != fast_task::time_point::max()) {
+                loc->pending_timer = time_point;
+                loc->pending_timer_node = &timer;
+            }
             swapCtx();
             resetTimeWait();
         } else
             native::this_thread::sleep_until(time_point);
     }
 
-    bool FT_API enter_sleep_until(enter_state&, fast_task::time_point time_point) {
+    bool FT_API enter_sleep_until(enter_state& st, fast_task::time_point time_point) {
         auto* loc = get_loc();
         if (!loc || !loc->is_task_thread)
             return true;
-        if (fast_task::clock::now() >= time_point)
+        if (fast_task::is_no_deadline(time_point) || fast_task::clock::now() >= time_point)
             return true;
-        loc->pending_timer = time_point;
+        if (time_point != fast_task::time_point::max()) {
+            loc->pending_timer = time_point;
+            loc->pending_timer_node = st.use<timer_node>();
+        }
         return false;
     }
 

@@ -15,6 +15,7 @@
 #include <exception>
 #include <memory>
 #include <new>
+#include <utility>
 
 namespace fast_task {
     enum class task_priority : uint8_t {
@@ -109,8 +110,8 @@ namespace fast_task {
             delete static_cast<State*>(ptr);
         }
 
-        void* init_inplace(task_vtable* vtable, bool is_restartable, bool is_on_scheduler);
-        void init_pointer(void* heap_state, task_vtable* vtable, bool is_restartable, bool is_on_scheduler);
+        void* init_inplace(const task_vtable* vtable, bool is_restartable, bool is_on_scheduler);
+        void init_pointer(void* heap_state, const task_vtable* vtable, bool is_restartable, bool is_on_scheduler);
         void* user_data() const noexcept;
         void end_of_life_notify() const;
 
@@ -120,7 +121,30 @@ namespace fast_task {
         static bool enable_task_naming;
         static constexpr size_t sbo_size = 64; // must match task_object::sbo_buffer size
 
-        task(void* data, task_vtable* vtable, bool is_restartable = false, bool is_on_scheduler = false);
+        task(void* data, const task_vtable* vtable, bool is_restartable = false, bool is_on_scheduler = false);
+
+        template <typename State, typename... Args>
+        static std::pair<task, State*> create_inplace(
+            const task_vtable* vtable,
+            bool is_restartable = false,
+            bool is_on_scheduler = false,
+            Args&&... args
+        ) {
+            static_assert(sizeof(State) <= sbo_size, "State exceeds task SBO buffer (64 bytes)");
+            static_assert(alignof(State) <= alignof(std::max_align_t), "State alignment exceeds task SBO buffer alignment");
+            task res;
+            if constexpr (std::is_nothrow_constructible_v<State, Args&&...>) {
+                void* storage = res.init_inplace(vtable, is_restartable, is_on_scheduler);
+                State* ptr = new (storage) State(std::forward<Args>(args)...);
+                return {std::move(res), ptr};
+            } else {
+                State tmp(std::forward<Args>(args)...);
+                static_assert(std::is_nothrow_move_constructible_v<State>, "SBO State with throwing constructor must be nothrow move-constructible");
+                void* storage = res.init_inplace(vtable, is_restartable, is_on_scheduler);
+                State* ptr = new (storage) State(std::move(tmp));
+                return {std::move(res), ptr};
+            }
+        }
 
         task() noexcept;
         task(std::nullptr_t) noexcept;
@@ -248,8 +272,10 @@ namespace fast_task {
                     ptr.release();
                 }
 
-                res.set_timeout(timeout);
-                res.set_priority(priority);
+                if (timeout != fast_task::time_point::min())
+                    res.set_timeout(timeout);
+                if (priority != task_priority::high)
+                    res.set_priority(priority);
             }
             return res;
         }
@@ -265,12 +291,9 @@ namespace fast_task {
                 it.await_task();
         }
 
-        static task callback_dummy(void* dummy_data, void (*on_start)(void*), void (*on_await)(void*), void (*on_cancel)(void*), void (*on_destruct)(void*), bool is_restartable = false, bool is_on_scheduler = false);
-        static task callback_dummy(void* dummy_data, void (*on_await)(void*), void (*on_cancel)(void*), void (*on_destruct)(void*), bool is_restartable = false, bool is_on_scheduler = false);
-
         template <class Dur_resolution, class Dur_type>
         bool await_task_for(std::chrono::duration<Dur_resolution, Dur_type> duration) const {
-            return await_task_until(fast_task::clock::now() + duration);
+            return await_task_until(fast_task::deadline_after(duration));
         }
     };
 

@@ -55,6 +55,7 @@ namespace fast_task::io {
             poll_add,
             async_cancel,
             sendv_file_postfix,
+            fsync,
         };
 
         enum class op_status : uint8_t {
@@ -121,6 +122,11 @@ namespace fast_task::io {
             uint8_t splice_stage;
         };
 
+        struct file_comp_args {
+            io_request* next;
+            int32_t res;
+        };
+
         struct linux_request_data {
             operations opcode = operations::nop;
             int fd = 0;
@@ -144,6 +150,7 @@ namespace fast_task::io {
                 send_file_v_args send_file_v;
                 uint64_t user_data;
                 void* cancel_target;
+                file_comp_args file_comp;
             };
 
             int32_t flags = 0;
@@ -185,6 +192,26 @@ namespace fast_task::io {
             static std::atomic<bool>& cancel_requested(io_request* req) noexcept {
                 return req->cancel_requested;
             }
+
+            static uint8_t& uring_flags(io_request* req) noexcept {
+                return req->uring_flags_;
+            }
+
+            static io_request*& ring_prev(io_request* req) noexcept {
+                return req->ring_prev_;
+            }
+
+            static io_request*& ring_next(io_request* req) noexcept {
+                return req->ring_next_;
+            }
+
+            static int32_t& ring_main_res(io_request* req) noexcept {
+                return req->ring_main_res_;
+            }
+
+            static uint32_t& ring_main_flags(io_request* req) noexcept {
+                return req->ring_main_flags_;
+            }
         };
 
         static_assert(sizeof(linux_request_data) <= linux_io_access::payload_size, "linux_request_data must fit inside io_request::payload_");
@@ -218,22 +245,19 @@ namespace fast_task::io {
             }
         };
 
-        struct FT_API_LOCAL completed_file_op {
-            io_request* handle;
-            int32_t res;
-        };
-
         struct FT_API_LOCAL file_pool_state {
             std::mutex mtx;
             std::condition_variable cv;
-            std::deque<io_request*> queue;
+            io_request* submit_head = nullptr;
+            io_request* submit_tail = nullptr;
             std::vector<fast_task::native::thread> threads;
             bool starting = false;
             bool started = false;
             bool stop = false;
 
             std::mutex comp_mtx;
-            std::vector<completed_file_op> completions;
+            io_request* comp_head = nullptr;
+            io_request* comp_tail = nullptr;
             std::atomic<uint32_t> ready_completions{0};
         };
 
@@ -241,9 +265,9 @@ namespace fast_task::io {
 
         void file_pool_submit(linux_io_backend& base, file_pool_state& fp, io_request* handle);
         bool file_pool_try_cancel(file_pool_state& fp, io_request* target) noexcept;
-        void file_pool_cancel_fd(file_pool_state& fp, int fd, std::vector<io_request*>& out) noexcept;
-        bool file_pool_drain_completions(file_pool_state& fp, void (*complete_fn)(io_request*, int32_t, uint32_t) noexcept) noexcept;
-        void file_pool_shutdown(file_pool_state& fp, void (*complete_fn)(io_request*, int32_t, uint32_t) noexcept) noexcept;
+        io_request* file_pool_cancel_fd(file_pool_state& fp, int fd) noexcept;
+        bool file_pool_drain_completions(linux_io_backend& base, file_pool_state& fp, void (*complete_fn)(linux_io_backend&, io_request*, int32_t, uint32_t) noexcept) noexcept;
+        void file_pool_shutdown(linux_io_backend& base, file_pool_state& fp, void (*complete_fn)(linux_io_backend&, io_request*, int32_t, uint32_t) noexcept) noexcept;
 
 #if FT_ENABLE_IO_URING
         linux_io_backend* try_create_uring_reactor(int wakeup_eventfd, int& out_err);

@@ -11,6 +11,7 @@
     #include "net_shared.hpp"
 
     #include <ares.h>
+    #include <charconv>
     #include <condition_variable>
     #include <fast_task/file.hpp>
     #include <fast_task/interrupt.hpp>
@@ -25,8 +26,10 @@
     #include <tasks/core/execution/worker.hpp>
     #include <tasks/core/notify/driver.hpp>
     #include <tasks/core/pool/router.hpp>
+    #include <tasks/core/runtime/allocators.hpp>
     #include <tasks/core/runtime/runtime.hpp>
     #include <tasks/io/io_reactor.hpp>
+    #include <tasks/io/linux/linux_io_cancel.hpp>
     #include <tasks/io/linux_io.hpp>
 
 namespace fast_task::net {
@@ -81,15 +84,29 @@ namespace fast_task::net {
     address::address(std::string_view ip_port) {
         if (ip_port.empty())
             ip_port = "[::]:0";
-        std::string ip_port_str(ip_port);
-        internal_makeIP_port(*((universal_address*)data), ip_port_str.c_str());
+        if (ip_port.size() < 64) {
+            char buf[64];
+            memcpy(buf, ip_port.data(), ip_port.size());
+            buf[ip_port.size()] = '\0';
+            internal_makeIP_port(*((universal_address*)data), buf);
+        } else {
+            std::string ip_port_str(ip_port);
+            internal_makeIP_port(*((universal_address*)data), ip_port_str.c_str());
+        }
     }
 
     address::address(std::string_view ip, uint16_t port) {
         if (ip.empty())
             ip = "::";
-        std::string ip_str(ip);
-        internal_makeIP(*((universal_address*)data), ip_str.c_str(), port);
+        if (ip.size() < 64) {
+            char buf[64];
+            memcpy(buf, ip.data(), ip.size());
+            buf[ip.size()] = '\0';
+            internal_makeIP(*((universal_address*)data), buf, port);
+        } else {
+            std::string ip_str(ip);
+            internal_makeIP(*((universal_address*)data), ip_str.c_str(), port);
+        }
     }
 
 
@@ -216,128 +233,75 @@ namespace fast_task::net {
 
     #pragma region TCP
 
-    struct FT_API_LOCAL native_waiter {
-        std::mutex mtx;
-        std::condition_variable cv;
-        bool done = false;
+    using io::detail::cancel_and_drain_linux;
+    using io::detail::native_waiter;
+    using io::detail::wait_native_io;
 
-        void notify() noexcept {
-            std::lock_guard<std::mutex> lk(mtx);
-            done = true;
-            cv.notify_one();
+    static thread_local native_waiter* tl_sync_waiter = nullptr;
+
+    struct sync_waiter_scope {
+        native_waiter* prev;
+
+        explicit sync_waiter_scope(native_waiter* w) noexcept : prev(tl_sync_waiter) {
+            tl_sync_waiter = w;
         }
 
-        bool is_done() noexcept {
-            std::lock_guard<std::mutex> lk(mtx);
-            return done;
-        }
-
-        template <class Rep, class Period>
-        void wait_for(std::chrono::duration<Rep, Period> dur) {
-            std::unique_lock<std::mutex> lk(mtx);
-            cv.wait_for(lk, dur, [&] { return done; });
+        ~sync_waiter_scope() noexcept {
+            tl_sync_waiter = prev;
         }
     };
 
-    static void wait_native_io(native_waiter& w) {
-        while (!w.is_done()) {
-            if (glob.driver.owns_driver_lock()) {
-                interrupt_unsafe_region ir;
-                if (!w.is_done())
-                    io::io_reactor::poll_all(1);
-            } else if (glob.driver.try_claim()) {
-                {
-                    driver_context::lock_guard dguard(glob.driver, std::adopt_lock);
-                    interrupt_unsafe_region ir;
-                    if (!w.is_done())
-                        io::io_reactor::poll_all(1);
-                }
-                if (glob.driver.driver_needed())
-                    glob.driver.wake_existing_driver_no_spawn();
-            } else {
-                w.wait_for(std::chrono::milliseconds(1));
+    template <class EnterFn>
+    static void wait_sync_net_op(EnterFn&& enter_fn) {
+        auto* loc = get_loc();
+        if (loc && loc->is_task_thread) {
+            if (!enter_fn(loc->curr_task))
+                swapCtx();
+        } else {
+            native_waiter w;
+            bool ready = false;
+            {
+                sync_waiter_scope scope(&w);
+                ready = enter_fn(task{});
             }
+            if (!ready)
+                wait_native_io(w);
         }
     }
 
-    static void cancel_and_drain_linux(io::io_request* target) noexcept {
-        if (!target || !target->is_in_flight())
-            return;
-        target->request_cancel();
-        io::io_request cancel_req(nullptr);
-        auto submit_cancel = [&]() {
-            auto* loc = get_loc();
-            if (loc && loc->is_task_thread)
-                io::post_cancel_handle(&cancel_req, target);
-            else
-                io::post_cancel_handle_no_spawn(&cancel_req, target);
-        };
-        auto wait_or_drain_stopped = [&]() -> bool {
-            if (io::io_reactor::wait_for_shutdown_drain(target)) {
-                if (cancel_req.is_in_flight())
-                    io::io_reactor::wait_for_shutdown_drain(&cancel_req);
-                return true;
-            }
-            if (io::io_reactor::is_shutdown_drained())
-                return true;
-            if (glob.driver.owns_driver_lock()) {
-                interrupt_unsafe_region ir;
-                (void)io::io_reactor::poll_for_cancel();
-            } else if (glob.driver.try_claim()) {
-                driver_context::lock_guard dguard(glob.driver, std::adopt_lock);
-                interrupt_unsafe_region ir;
-                (void)io::io_reactor::poll_for_cancel();
-            } else {
-                std::this_thread::yield();
-            }
-            return io::io_reactor::is_shutdown_drained();
-        };
-        try {
-            submit_cancel();
-        } catch (...) {
-            if (io::io_reactor::is_stopped()) {
-                while (target->is_in_flight() || cancel_req.is_in_flight()) {
-                    if (wait_or_drain_stopped())
-                        break;
-                }
-            }
+    static struct iovec* alloc_iovecs(size_t count, size_t inline_cap, struct iovec* inline_buf, uint8_t& tier) {
+        if (count <= inline_cap) {
+            tier = 0;
+            return inline_buf;
+        }
+        const size_t bytes = count * sizeof(struct iovec);
+        if (bytes <= exec_128_allocator::block_size - sizeof(uint16_t)) {
+            tier = 1;
+            return static_cast<struct iovec*>(alloc_pool_128());
+        }
+        if (bytes <= medium_256_allocator::block_size - sizeof(uint16_t)) {
+            tier = 2;
+            return static_cast<struct iovec*>(alloc_pool_256());
+        }
+        tier = 3;
+        return new struct iovec[count];
+    }
+
+    static void free_iovecs(struct iovec*& ptr, uint8_t& tier) noexcept {
+        if (tier == 0 || !ptr) {
+            tier = 0;
             return;
         }
-        int retry_count = 0;
-        while (target->is_in_flight() || cancel_req.is_in_flight()) {
-            if (retry_count < 32 && target->is_in_flight() && !cancel_req.is_in_flight() && !io::io_reactor::is_shutdown_drained()) {
-                ++retry_count;
-                try {
-                    submit_cancel();
-                } catch (...) {
-                }
-            }
-            if (io::io_reactor::is_stopped()) {
-                if (wait_or_drain_stopped())
-                    break;
-                continue;
-            }
-            if (glob.driver.owns_driver_lock()) {
-                interrupt_unsafe_region ir;
-                if (target->is_in_flight() || cancel_req.is_in_flight())
-                    io::io_reactor::poll_all(1);
-            } else if (glob.driver.try_claim()) {
-                {
-                    driver_context::lock_guard dguard(glob.driver, std::adopt_lock);
-                    interrupt_unsafe_region ir;
-                    if (target->is_in_flight() || cancel_req.is_in_flight())
-                        io::io_reactor::poll_all(1);
-                }
-                if (glob.driver.driver_needed())
-                    glob.driver.wake_existing_driver_no_spawn();
-            } else {
-                const auto wait_deadline = fast_task::clock::now() + std::chrono::milliseconds(1);
-                if (cancel_req.is_in_flight())
-                    cancel_req.wait_completed_until(wait_deadline);
-                else if (target->is_in_flight())
-                    target->wait_completed_until(wait_deadline);
-            }
-        }
+        struct iovec* p = ptr;
+        const uint8_t t = tier;
+        ptr = nullptr;
+        tier = 0;
+        if (t == 1)
+            free_pool_128(p);
+        else if (t == 2)
+            free_pool_256(p);
+        else
+            delete[] p;
     }
 
     struct FT_API_LOCAL native_state : public io::io_request {
@@ -349,7 +313,7 @@ namespace fast_task::net {
         std::atomic<bool> cancelled_by_dtor{false};
 
         native_state(io::io_callback cb)
-            : io::io_request(cb) {
+            : io::io_request(cb), waiter(tl_sync_waiter) {
         }
 
         void cancel_and_wait() noexcept {
@@ -364,7 +328,7 @@ namespace fast_task::net {
         }
     };
 
-    static_assert(sizeof(native_state) <= 144, "native_state exceeded 144 bytes");
+    static_assert(sizeof(native_state) <= 160, "native_state exceeded 160 bytes");
 
     tcp_error opaque_network_state::get_error() const noexcept {
         if (!destruct)
@@ -486,6 +450,21 @@ namespace fast_task::net {
         std::atomic<int> sock{-1};
 
     public:
+        static void* operator new(size_t size) {
+            if (size <= small_64_allocator::block_size - sizeof(uint16_t))
+                return alloc_pool_64();
+            return ::operator new(size);
+        }
+
+        static void operator delete(void* p, size_t size) noexcept {
+            if (!p)
+                return;
+            if (size <= small_64_allocator::block_size - sizeof(uint16_t))
+                free_pool_64(p);
+            else
+                ::operator delete(p);
+        }
+
         manager(int s) : sock(s) {}
 
         ~manager() {
@@ -556,285 +535,90 @@ namespace fast_task::net {
     std::optional<tcp_socket> tcp_socket::connect(const address& ip_port, const tcp_configuration& config) {
         std::optional<tcp_socket> res;
         opaque_network_state state;
-
-        auto* loc = get_loc();
-        if (loc && loc->is_task_thread) {
-            if (!tcp_socket::enter_connect(loc->curr_task, state, res, ip_port, config)) {
-                swapCtx();
-            }
-        } else {
-            std::mutex mtx;
-            std::condition_variable cv;
-            bool done = false;
-
-            auto t = task::create([&] {
-                std::lock_guard lock(mtx);
-                done = true;
-                cv.notify_one();
-            });
-
-            if (!tcp_socket::enter_connect(t, state, res, ip_port, config)) {
-                scheduler::ensure_global_worker();
-                std::unique_lock lock(mtx);
-                cv.wait(lock, [&] { return done; });
-            }
-        }
+        wait_sync_net_op([&](const task& t) {
+            return tcp_socket::enter_connect(t, state, res, ip_port, config);
+        });
         return res;
     }
 
     std::optional<tcp_socket> tcp_socket::connect(const address& ip_port, uint8_t* data, int32_t& size, const tcp_configuration& config) {
         std::optional<tcp_socket> res;
         opaque_network_state state;
-
-        auto* loc = get_loc();
-        if (loc && loc->is_task_thread) {
-            if (!tcp_socket::enter_connect(loc->curr_task, state, res, ip_port, data, size, config)) {
-                swapCtx();
-            }
-        } else {
-            std::mutex mtx;
-            std::condition_variable cv;
-            bool done = false;
-
-            auto t = task::create([&] {
-                std::lock_guard lock(mtx);
-                done = true;
-                cv.notify_one();
-            });
-
-            if (!tcp_socket::enter_connect(t, state, res, ip_port, data, size, config)) {
-                scheduler::ensure_global_worker();
-                std::unique_lock lock(mtx);
-                cv.wait(lock, [&] { return done; });
-            }
-        }
+        wait_sync_net_op([&](const task& t) {
+            return tcp_socket::enter_connect(t, state, res, ip_port, data, size, config);
+        });
         return res;
     }
 
     int32_t tcp_socket::recv(std::span<uint8_t> data) {
         opaque_network_state state;
         int32_t bytes_read = 0;
-
-        auto* loc = get_loc();
-        if (loc && loc->is_task_thread) {
-            if (!tcp_socket::enter_recv(loc->curr_task, state, bytes_read, data)) {
-                swapCtx();
-            }
-        } else {
-            std::mutex mtx;
-            std::condition_variable cv;
-            bool done = false;
-
-            auto t = task::create([&] {
-                std::lock_guard lock(mtx);
-                done = true;
-                cv.notify_one();
-            });
-
-            if (!tcp_socket::enter_recv(t, state, bytes_read, data)) {
-                scheduler::ensure_global_worker();
-                std::unique_lock lock(mtx);
-                cv.wait(lock, [&] { return done; });
-            }
-        }
+        wait_sync_net_op([&](const task& t) {
+            return tcp_socket::enter_recv(t, state, bytes_read, data);
+        });
         return bytes_read;
     }
 
     int32_t tcp_socket::recvv(std::span<std::span<uint8_t>> data) {
         opaque_network_state state;
         int32_t bytes_read = 0;
-
-        auto* loc = get_loc();
-        if (loc && loc->is_task_thread) {
-            if (!tcp_socket::enter_recvv(loc->curr_task, state, bytes_read, data)) {
-                swapCtx();
-            }
-        } else {
-            std::mutex mtx;
-            std::condition_variable cv;
-            bool done = false;
-
-            auto t = task::create([&] {
-                std::lock_guard lock(mtx);
-                done = true;
-                cv.notify_one();
-            });
-
-            if (!tcp_socket::enter_recvv(t, state, bytes_read, data)) {
-                scheduler::ensure_global_worker();
-                std::unique_lock lock(mtx);
-                cv.wait(lock, [&] { return done; });
-            }
-        }
+        wait_sync_net_op([&](const task& t) {
+            return tcp_socket::enter_recvv(t, state, bytes_read, data);
+        });
         return bytes_read;
     }
 
     int32_t tcp_socket::send(std::span<const uint8_t> data) {
         opaque_network_state state;
         int32_t res = 0;
-
-        auto* loc = get_loc();
-        if (loc && loc->is_task_thread) {
-            if (!tcp_socket::enter_send(loc->curr_task, state, res, data)) {
-                swapCtx();
-            }
-        } else {
-            std::mutex mtx;
-            std::condition_variable cv;
-            bool done = false;
-
-            auto t = task::create([&] {
-                std::lock_guard lock(mtx);
-                done = true;
-                cv.notify_one();
-            });
-
-            if (!tcp_socket::enter_send(t, state, res, data)) {
-                scheduler::ensure_global_worker();
-                std::unique_lock lock(mtx);
-                cv.wait(lock, [&] { return done; });
-            }
-        }
+        wait_sync_net_op([&](const task& t) {
+            return tcp_socket::enter_send(t, state, res, data);
+        });
         return res;
     }
 
     int32_t tcp_socket::sendv(std::span<const std::span<const uint8_t>> data) {
         opaque_network_state state;
         int32_t res = 0;
-
-        auto* loc = get_loc();
-        if (loc && loc->is_task_thread) {
-            if (!tcp_socket::enter_sendv(loc->curr_task, state, res, data)) {
-                swapCtx();
-            }
-        } else {
-            std::mutex mtx;
-            std::condition_variable cv;
-            bool done = false;
-            auto t = task::create([&] {
-                std::lock_guard lock(mtx);
-                done = true;
-                cv.notify_one();
-            });
-
-            if (!tcp_socket::enter_sendv(t, state, res, data)) {
-                scheduler::ensure_global_worker();
-                std::unique_lock lock(mtx);
-                cv.wait(lock, [&] { return done; });
-            }
-        }
+        wait_sync_net_op([&](const task& t) {
+            return tcp_socket::enter_sendv(t, state, res, data);
+        });
         return res;
     }
 
     int32_t tcp_socket::send_file(const char* file_path, size_t file_path_len, uint32_t data_len, uint64_t offset, uint32_t chunks_size) {
         opaque_network_state state;
         int32_t res = 0;
-
-        auto* loc = get_loc();
-        if (loc && loc->is_task_thread) {
-            if (!tcp_socket::enter_send_file(loc->curr_task, state, res, file_path, file_path_len, data_len, offset, chunks_size)) {
-                swapCtx();
-            }
-        } else {
-            std::mutex mtx;
-            std::condition_variable cv;
-            bool done = false;
-            auto t = task::create([&] {
-                std::lock_guard lock(mtx);
-                done = true;
-                cv.notify_one();
-            });
-
-            if (!tcp_socket::enter_send_file(t, state, res, file_path, file_path_len, data_len, offset, chunks_size)) {
-                scheduler::ensure_global_worker();
-                std::unique_lock lock(mtx);
-                cv.wait(lock, [&] { return done; });
-            }
-        }
+        wait_sync_net_op([&](const task& t) {
+            return tcp_socket::enter_send_file(t, state, res, file_path, file_path_len, data_len, offset, chunks_size);
+        });
         return res;
     }
 
     int32_t tcp_socket::send_file(class fast_task::file::file_handle& file, uint32_t data_len, uint64_t offset, uint32_t chunks_size) {
         opaque_network_state state;
         int32_t res = 0;
-
-        auto* loc = get_loc();
-        if (loc && loc->is_task_thread) {
-            if (!tcp_socket::enter_send_file(loc->curr_task, state, res, file, data_len, offset, chunks_size)) {
-                swapCtx();
-            }
-        } else {
-            std::mutex mtx;
-            std::condition_variable cv;
-            bool done = false;
-            auto t = task::create([&] {
-                std::lock_guard lock(mtx);
-                done = true;
-                cv.notify_one();
-            });
-
-            if (!tcp_socket::enter_send_file(t, state, res, file, data_len, offset, chunks_size)) {
-                scheduler::ensure_global_worker();
-                std::unique_lock lock(mtx);
-                cv.wait(lock, [&] { return done; });
-            }
-        }
+        wait_sync_net_op([&](const task& t) {
+            return tcp_socket::enter_send_file(t, state, res, file, data_len, offset, chunks_size);
+        });
         return res;
     }
 
     int32_t tcp_socket::sendv_file(const std::span<const uint8_t> prefix, const std::span<const uint8_t> postfix, const char* file_path, size_t file_path_len, uint32_t data_len, uint64_t offset, uint32_t chunks_size) {
         opaque_network_state state;
         int32_t res = 0;
-
-        auto* loc = get_loc();
-        if (loc && loc->is_task_thread) {
-            if (!tcp_socket::enter_sendv_file(loc->curr_task, state, res, prefix, postfix, file_path, file_path_len, data_len, offset, chunks_size)) {
-                swapCtx();
-            }
-        } else {
-            std::mutex mtx;
-            std::condition_variable cv;
-            bool done = false;
-            auto t = task::create([&] {
-                std::lock_guard lock(mtx);
-                done = true;
-                cv.notify_one();
-            });
-
-            if (!tcp_socket::enter_sendv_file(t, state, res, prefix, postfix, file_path, file_path_len, data_len, offset, chunks_size)) {
-                scheduler::ensure_global_worker();
-                std::unique_lock lock(mtx);
-                cv.wait(lock, [&] { return done; });
-            }
-        }
+        wait_sync_net_op([&](const task& t) {
+            return tcp_socket::enter_sendv_file(t, state, res, prefix, postfix, file_path, file_path_len, data_len, offset, chunks_size);
+        });
         return res;
     }
 
     int32_t tcp_socket::sendv_file(const std::span<const uint8_t> prefix, const std::span<const uint8_t> postfix, class fast_task::file::file_handle& file, uint32_t data_len, uint64_t offset, uint32_t chunks_size) {
         opaque_network_state state;
         int32_t res = 0;
-
-        auto* loc = get_loc();
-        if (loc && loc->is_task_thread) {
-            if (!tcp_socket::enter_sendv_file(loc->curr_task, state, res, prefix, postfix, file, data_len, offset, chunks_size)) {
-                swapCtx();
-            }
-        } else {
-            std::mutex mtx;
-            std::condition_variable cv;
-            bool done = false;
-            auto t = task::create([&] {
-                std::lock_guard lock(mtx);
-                done = true;
-                cv.notify_one();
-            });
-
-            if (!tcp_socket::enter_sendv_file(t, state, res, prefix, postfix, file, data_len, offset, chunks_size)) {
-                scheduler::ensure_global_worker();
-                std::unique_lock lock(mtx);
-                cv.wait(lock, [&] { return done; });
-            }
-        }
+        wait_sync_net_op([&](const task& t) {
+            return tcp_socket::enter_sendv_file(t, state, res, prefix, postfix, file, data_len, offset, chunks_size);
+        });
         return res;
     }
 
@@ -974,29 +758,23 @@ namespace fast_task::net {
     }
 
     bool tcp_socket::enter_recvv(const task& t, opaque_network_state& state, int32_t& bytes_read, std::span<std::span<uint8_t>> data) {
-        static constexpr size_t max_inline_buffers = (sizeof(opaque_network_state::data) - sizeof(native_state) - sizeof(struct iovec*) - sizeof(bool)) / sizeof(struct iovec);
+        static constexpr size_t max_inline_buffers = (sizeof(opaque_network_state::data) - sizeof(native_state) - sizeof(struct iovec*) - sizeof(uint8_t)) / sizeof(struct iovec);
 
         struct FT_API_LOCAL recvv_state : public native_state {
             struct iovec inline_bufs[max_inline_buffers];
             struct iovec* bufs = nullptr;
-            bool uses_heap = false;
+            uint8_t alloc_tier = 0;
 
             recvv_state(io::io_callback mgr) : native_state(mgr) {
                 on_complete = [](void* base) {
                     auto s = static_cast<recvv_state*>(base);
-                    if (s->uses_heap) {
-                        delete[] s->bufs;
-                        s->uses_heap = false;
-                    }
+                    free_iovecs(s->bufs, s->alloc_tier);
                 };
             }
 
             ~recvv_state() {
                 cancel_and_wait();
-                if (uses_heap) {
-                    delete[] bufs;
-                    uses_heap = false;
-                }
+                free_iovecs(bufs, alloc_tier);
             }
         };
         static_assert(sizeof(recvv_state) <= sizeof(opaque_network_state::data), "recvv_state exceeded opaque_network_state::data");
@@ -1007,13 +785,7 @@ namespace fast_task::net {
         }
 
         auto& n_state = *state.use<recvv_state>(socket_completion_mgr());
-
-        if (data.size() <= max_inline_buffers)
-            n_state.bufs = n_state.inline_bufs;
-        else {
-            n_state.bufs = new struct iovec[data.size()];
-            n_state.uses_heap = true;
-        }
+        n_state.bufs = alloc_iovecs(data.size(), max_inline_buffers, n_state.inline_bufs, n_state.alloc_tier);
 
         size_t buf_count = 0;
         for (const auto& span : data) {
@@ -1039,34 +811,28 @@ namespace fast_task::net {
         auto& ns = *state.use<native_state>(socket_completion_mgr());
         ns.awaiting_task = t;
         ns.out_processed_bytes = &bytes_sent;
-        io::post_send(&ns, handle->get_socket(), (char*)data.data(), data.size(), 0);
+        io::post_send(&ns, handle->get_socket(), (char*)data.data(), data.size(), MSG_NOSIGNAL);
         return false;
     }
 
     bool tcp_socket::enter_sendv(const task& t, opaque_network_state& state, int32_t& bytes_sent, std::span<const std::span<const uint8_t>> data) {
-        static constexpr size_t max_inline_buffers = (sizeof(opaque_network_state::data) - sizeof(native_state) - sizeof(struct iovec*) - sizeof(bool)) / sizeof(struct iovec);
+        static constexpr size_t max_inline_buffers = (sizeof(opaque_network_state::data) - sizeof(native_state) - sizeof(struct iovec*) - sizeof(uint8_t)) / sizeof(struct iovec);
 
         struct FT_API_LOCAL sendv_state : public native_state {
             struct iovec inline_bufs[max_inline_buffers];
             struct iovec* bufs = nullptr;
-            bool uses_heap = false;
+            uint8_t alloc_tier = 0;
 
             sendv_state(io::io_callback mgr) : native_state(mgr) {
                 on_complete = [](void* base) {
                     auto s = static_cast<sendv_state*>(base);
-                    if (s->uses_heap) {
-                        delete[] s->bufs;
-                        s->uses_heap = false;
-                    }
+                    free_iovecs(s->bufs, s->alloc_tier);
                 };
             }
 
             ~sendv_state() {
                 cancel_and_wait();
-                if (uses_heap) {
-                    delete[] bufs;
-                    uses_heap = false;
-                }
+                free_iovecs(bufs, alloc_tier);
             }
         };
         static_assert(sizeof(sendv_state) <= sizeof(opaque_network_state::data), "sendv_state exceeded opaque_network_state::data");
@@ -1077,13 +843,7 @@ namespace fast_task::net {
         }
 
         auto& n_state = *state.use<sendv_state>(socket_completion_mgr());
-
-        if (data.size() <= max_inline_buffers)
-            n_state.bufs = n_state.inline_bufs;
-        else {
-            n_state.bufs = new struct iovec[data.size()];
-            n_state.uses_heap = true;
-        }
+        n_state.bufs = alloc_iovecs(data.size(), max_inline_buffers, n_state.inline_bufs, n_state.alloc_tier);
 
         size_t buf_count = 0;
         for (const auto& span : data) {
@@ -1100,6 +860,69 @@ namespace fast_task::net {
         return false;
     }
 
+    namespace {
+        struct sendfile_pipe_pool {
+            struct pipe_pair {
+                int rfd = -1;
+                int wfd = -1;
+            };
+            static constexpr size_t max_cached = 64;
+            std::mutex mtx;
+            pipe_pair pool[max_cached];
+            size_t count = 0;
+
+            ~sendfile_pipe_pool() {
+                std::lock_guard<std::mutex> lk(mtx);
+                while (count > 0) {
+                    const auto p = pool[--count];
+                    if (p.rfd != -1)
+                        ::close(p.rfd);
+                    if (p.wfd != -1)
+                        ::close(p.wfd);
+                }
+            }
+
+            bool acquire(int& rfd, int& wfd) noexcept {
+                {
+                    std::lock_guard<std::mutex> lk(mtx);
+                    if (count > 0) {
+                        const auto p = pool[--count];
+                        rfd = p.rfd;
+                        wfd = p.wfd;
+                        return true;
+                    }
+                }
+                int fds[2];
+                if (::pipe2(fds, O_CLOEXEC) == -1)
+                    return false;
+                rfd = fds[0];
+                wfd = fds[1];
+                return true;
+            }
+
+            void release(int rfd, int wfd, bool reusable) noexcept {
+                if (rfd == -1 && wfd == -1)
+                    return;
+                if (reusable && rfd != -1 && wfd != -1) {
+                    std::lock_guard<std::mutex> lk(mtx);
+                    if (count < max_cached) {
+                        pool[count++] = {rfd, wfd};
+                        return;
+                    }
+                }
+                if (rfd != -1)
+                    ::close(rfd);
+                if (wfd != -1)
+                    ::close(wfd);
+            }
+        };
+
+        sendfile_pipe_pool& sf_pipe_pool() noexcept {
+            static sendfile_pipe_pool p;
+            return p;
+        }
+    }
+
     struct FT_API_LOCAL transmit_file_state : public native_state {
         int file_handle = -1;
         int pipe_rfd = -1;
@@ -1113,14 +936,11 @@ namespace fast_task::net {
                     ::close(s->file_handle);
                     s->file_handle = -1;
                 }
-                if (s->pipe_rfd != -1) {
-                    ::close(s->pipe_rfd);
-                    s->pipe_rfd = -1;
-                }
-                if (s->pipe_wfd != -1) {
-                    ::close(s->pipe_wfd);
-                    s->pipe_wfd = -1;
-                }
+                const int rfd = s->pipe_rfd;
+                const int wfd = s->pipe_wfd;
+                s->pipe_rfd = -1;
+                s->pipe_wfd = -1;
+                sf_pipe_pool().release(rfd, wfd, s->error == 0);
             };
         }
 
@@ -1130,14 +950,11 @@ namespace fast_task::net {
                 ::close(file_handle);
                 file_handle = -1;
             }
-            if (pipe_rfd != -1) {
-                ::close(pipe_rfd);
-                pipe_rfd = -1;
-            }
-            if (pipe_wfd != -1) {
-                ::close(pipe_wfd);
-                pipe_wfd = -1;
-            }
+            const int rfd = pipe_rfd;
+            const int wfd = pipe_wfd;
+            pipe_rfd = -1;
+            pipe_wfd = -1;
+            sf_pipe_pool().release(rfd, wfd, false);
         }
     };
 
@@ -1155,8 +972,15 @@ namespace fast_task::net {
             ns.error = EINVAL;
             return true;
         }
-        std::string path_str(file_path, file_path_len);
-        ns.file_handle = ::open(path_str.c_str(), O_RDONLY | O_CLOEXEC);
+        if (file_path_len < 512) {
+            char path_buf[512];
+            memcpy(path_buf, file_path, file_path_len);
+            path_buf[file_path_len] = '\0';
+            ns.file_handle = ::open(path_buf, O_RDONLY | O_CLOEXEC);
+        } else {
+            std::string path_str(file_path, file_path_len);
+            ns.file_handle = ::open(path_str.c_str(), O_RDONLY | O_CLOEXEC);
+        }
         if (ns.file_handle == -1) {
             bytes_sent = -1;
             ns.error = errno;
@@ -1164,16 +988,13 @@ namespace fast_task::net {
         }
         ns.close_file_on_complete = true;
 
-        int pipe_fds[2];
-        if (::pipe2(pipe_fds, O_CLOEXEC) == -1) {
+        if (!sf_pipe_pool().acquire(ns.pipe_rfd, ns.pipe_wfd)) {
             ::close(ns.file_handle);
             ns.file_handle = -1;
             bytes_sent = -1;
             ns.error = errno;
             return true;
         }
-        ns.pipe_rfd = pipe_fds[0];
-        ns.pipe_wfd = pipe_fds[1];
 
         io::post_sendfile(&ns, handle->get_socket(), ns.file_handle, ns.pipe_rfd, ns.pipe_wfd, data_len ? data_len : UINT32_MAX, offset);
         return false;
@@ -1196,14 +1017,11 @@ namespace fast_task::net {
             return true;
         }
 
-        int pipe_fds[2];
-        if (::pipe2(pipe_fds, O_CLOEXEC) == -1) {
+        if (!sf_pipe_pool().acquire(ns.pipe_rfd, ns.pipe_wfd)) {
             bytes_sent = -1;
             ns.error = errno;
             return true;
         }
-        ns.pipe_rfd = pipe_fds[0];
-        ns.pipe_wfd = pipe_fds[1];
 
         io::post_sendfile(&ns, handle->get_socket(), ns.file_handle, ns.pipe_rfd, ns.pipe_wfd, data_len ? data_len : UINT32_MAX, offset);
         return false;
@@ -1237,8 +1055,15 @@ namespace fast_task::net {
             ns.error = EINVAL;
             return true;
         }
-        std::string path_str(file_path, file_path_len);
-        ns.file_handle = ::open(path_str.c_str(), O_RDONLY | O_CLOEXEC);
+        if (file_path_len < 512) {
+            char path_buf[512];
+            memcpy(path_buf, file_path, file_path_len);
+            path_buf[file_path_len] = '\0';
+            ns.file_handle = ::open(path_buf, O_RDONLY | O_CLOEXEC);
+        } else {
+            std::string path_str(file_path, file_path_len);
+            ns.file_handle = ::open(path_str.c_str(), O_RDONLY | O_CLOEXEC);
+        }
         if (ns.file_handle == -1) {
             bytes_sent = -1;
             ns.error = errno;
@@ -1246,16 +1071,13 @@ namespace fast_task::net {
         }
         ns.close_file_on_complete = true;
 
-        int pipe_fds[2];
-        if (::pipe2(pipe_fds, O_CLOEXEC) == -1) {
+        if (!sf_pipe_pool().acquire(ns.pipe_rfd, ns.pipe_wfd)) {
             ::close(ns.file_handle);
             ns.file_handle = -1;
             bytes_sent = -1;
             ns.error = errno;
             return true;
         }
-        ns.pipe_rfd = pipe_fds[0];
-        ns.pipe_wfd = pipe_fds[1];
 
         io::post_sendv_file(&ns, handle->get_socket(), ns.file_handle, ns.pipe_rfd, ns.pipe_wfd, data_len ? data_len : UINT32_MAX, offset, ns.prefix_data, ns.prefix_len, ns.postfix_data, ns.postfix_len);
         return false;
@@ -1283,14 +1105,11 @@ namespace fast_task::net {
             return true;
         }
 
-        int pipe_fds[2];
-        if (::pipe2(pipe_fds, O_CLOEXEC) == -1) {
+        if (!sf_pipe_pool().acquire(ns.pipe_rfd, ns.pipe_wfd)) {
             bytes_sent = -1;
             ns.error = errno;
             return true;
         }
-        ns.pipe_rfd = pipe_fds[0];
-        ns.pipe_wfd = pipe_fds[1];
 
         io::post_sendv_file(&ns, handle->get_socket(), ns.file_handle, ns.pipe_rfd, ns.pipe_wfd, data_len ? data_len : UINT32_MAX, offset, ns.prefix_data, ns.prefix_len, ns.postfix_data, ns.postfix_len);
         return false;
@@ -1359,6 +1178,21 @@ namespace fast_task::net {
         std::atomic<int> sock{-1};
 
     public:
+        static void* operator new(size_t size) {
+            if (size <= small_64_allocator::block_size - sizeof(uint16_t))
+                return alloc_pool_64();
+            return ::operator new(size);
+        }
+
+        static void operator delete(void* p, size_t size) noexcept {
+            if (!p)
+                return;
+            if (size <= small_64_allocator::block_size - sizeof(uint16_t))
+                free_pool_64(p);
+            else
+                ::operator delete(p);
+        }
+
         manager(int s) : sock(s) {}
 
         ~manager() {
@@ -1455,27 +1289,9 @@ namespace fast_task::net {
     std::optional<tcp_socket> tcp_listener::accept() {
         std::optional<tcp_socket> res;
         opaque_network_state state;
-
-        auto* loc = get_loc();
-        if (loc && loc->is_task_thread) {
-            if (!enter_accept(loc->curr_task, state, res)) {
-                swapCtx();
-            }
-        } else {
-            std::mutex mtx;
-            std::condition_variable cv;
-            bool done = false;
-            auto t = task::create([&] {
-                std::lock_guard lock(mtx);
-                done = true;
-                cv.notify_one();
-            });
-            if (!enter_accept(t, state, res)) {
-                scheduler::ensure_global_worker();
-                std::unique_lock lock(mtx);
-                cv.wait(lock, [&] { return done; });
-            }
-        }
+        wait_sync_net_op([&](const task& t) {
+            return enter_accept(t, state, res);
+        });
         return res;
     }
 
@@ -1542,6 +1358,21 @@ namespace fast_task::net {
         std::atomic<int> sock{-1};
 
     public:
+        static void* operator new(size_t size) {
+            if (size <= small_64_allocator::block_size - sizeof(uint16_t))
+                return alloc_pool_64();
+            return ::operator new(size);
+        }
+
+        static void operator delete(void* p, size_t size) noexcept {
+            if (!p)
+                return;
+            if (size <= small_64_allocator::block_size - sizeof(uint16_t))
+                free_pool_64(p);
+            else
+                ::operator delete(p);
+        }
+
         udp_handle(int s) : sock(s) {}
 
         ~udp_handle() {
@@ -1652,7 +1483,7 @@ namespace fast_task::net {
         int32_t bytes_io = 0;
         struct iovec iov{};
         struct msghdr msg{};
-        sockaddr_storage sender_addr{};
+        sockaddr_in6 sender_addr{};
 
         udp_recv_state(io::io_callback h, address* sender, uint32_t* bytes, uint8_t* data, size_t size)
             : native_state(h), out_sender(sender), out_bytes(bytes) {
@@ -1681,7 +1512,7 @@ namespace fast_task::net {
         int32_t bytes_io = 0;
         struct iovec iov{};
         struct msghdr msg{};
-        sockaddr_storage dest_addr{};
+        sockaddr_in6 dest_addr{};
 
         udp_send_state(io::io_callback h, uint32_t* bytes, const uint8_t* data, size_t size, const address* to = nullptr)
             : native_state(h), out_bytes(bytes) {
@@ -1702,14 +1533,18 @@ namespace fast_task::net {
             };
         }
     };
+    static_assert(sizeof(udp_send_state) <= sizeof(opaque_network_state::data), "udp_send_state exceeded opaque_network_state::data");
 
     struct FT_API_LOCAL udp_recvv_state : public native_state {
+        static constexpr size_t inline_cap = 6;
         address* out_sender;
         uint32_t* out_bytes;
-        int32_t bytes_io = 0;
         struct iovec* bufs = nullptr;
         struct msghdr msg{};
-        sockaddr_storage sender_addr{};
+        sockaddr_in6 sender_addr{};
+        int32_t bytes_io = 0;
+        uint8_t alloc_tier = 0;
+        struct iovec inline_bufs[inline_cap];
 
         udp_recvv_state(io::io_callback h, address* sender, uint32_t* bytes)
             : native_state(h), out_sender(sender), out_bytes(bytes) {
@@ -1724,24 +1559,26 @@ namespace fast_task::net {
                     *s->out_bytes = s->bytes_io >= 0 ? static_cast<uint32_t>(s->bytes_io) : 0;
                 if (s->out_sender && s->error == 0)
                     *s->out_sender = to_address((void*)&s->sender_addr);
-                delete[] s->bufs;
-                s->bufs = nullptr;
+                free_iovecs(s->bufs, s->alloc_tier);
             };
         }
 
         ~udp_recvv_state() {
             cancel_and_wait();
-            delete[] bufs;
-            bufs = nullptr;
+            free_iovecs(bufs, alloc_tier);
         }
     };
+    static_assert(sizeof(udp_recvv_state) <= sizeof(opaque_network_state::data), "udp_recvv_state exceeded opaque_network_state::data");
 
     struct FT_API_LOCAL udp_sendv_state : public native_state {
+        static constexpr size_t inline_cap = 6;
         uint32_t* out_bytes;
-        int32_t bytes_io = 0;
         struct iovec* bufs = nullptr;
         struct msghdr msg{};
-        sockaddr_storage dest_addr{};
+        sockaddr_in6 dest_addr{};
+        int32_t bytes_io = 0;
+        uint8_t alloc_tier = 0;
+        struct iovec inline_bufs[inline_cap];
 
         udp_sendv_state(io::io_callback h, uint32_t* bytes, const address* to = nullptr)
             : native_state(h), out_bytes(bytes) {
@@ -1755,17 +1592,43 @@ namespace fast_task::net {
                 auto s = static_cast<udp_sendv_state*>(base);
                 if (s->out_bytes)
                     *s->out_bytes = s->bytes_io >= 0 ? static_cast<uint32_t>(s->bytes_io) : 0;
-                delete[] s->bufs;
-                s->bufs = nullptr;
+                free_iovecs(s->bufs, s->alloc_tier);
             };
         }
 
         ~udp_sendv_state() {
             cancel_and_wait();
-            delete[] bufs;
-            bufs = nullptr;
+            free_iovecs(bufs, alloc_tier);
         }
     };
+    static_assert(sizeof(udp_sendv_state) <= sizeof(opaque_network_state::data), "udp_sendv_state exceeded opaque_network_state::data");
+
+    struct FT_API_LOCAL udp_peer_iov_state : public native_state {
+        static constexpr size_t inline_cap = 8;
+        uint32_t* out_bytes;
+        struct iovec* bufs = nullptr;
+        struct msghdr msg{};
+        int32_t bytes_io = 0;
+        uint8_t alloc_tier = 0;
+        struct iovec inline_bufs[inline_cap];
+
+        udp_peer_iov_state(io::io_callback h, uint32_t* bytes)
+            : native_state(h), out_bytes(bytes) {
+            out_processed_bytes = &bytes_io;
+            on_complete = [](void* base) {
+                auto s = static_cast<udp_peer_iov_state*>(base);
+                if (s->out_bytes)
+                    *s->out_bytes = s->bytes_io >= 0 ? static_cast<uint32_t>(s->bytes_io) : 0;
+                free_iovecs(s->bufs, s->alloc_tier);
+            };
+        }
+
+        ~udp_peer_iov_state() {
+            cancel_and_wait();
+            free_iovecs(bufs, alloc_tier);
+        }
+    };
+    static_assert(sizeof(udp_peer_iov_state) <= sizeof(opaque_network_state::data), "udp_peer_iov_state exceeded opaque_network_state::data");
 
     udp_socket::udp_socket() = default;
     udp_socket::udp_socket(udp_socket&&) = default;
@@ -1788,54 +1651,18 @@ namespace fast_task::net {
     uint32_t udp_socket::recv(std::span<uint8_t> data, address& sender) {
         uint32_t bytes_read = 0;
         opaque_network_state state;
-
-        auto* loc = get_loc();
-        if (loc && loc->is_task_thread) {
-            if (!enter_recv(loc->curr_task, state, bytes_read, data, sender)) {
-                swapCtx();
-            }
-        } else {
-            std::mutex mtx;
-            std::condition_variable cv;
-            bool done = false;
-            auto t = task::create([&] {
-                std::lock_guard lock(mtx);
-                done = true;
-                cv.notify_one();
-            });
-            if (!enter_recv(t, state, bytes_read, data, sender)) {
-                scheduler::ensure_global_worker();
-                std::unique_lock lock(mtx);
-                cv.wait(lock, [&] { return done; });
-            }
-        }
+        wait_sync_net_op([&](const task& t) {
+            return enter_recv(t, state, bytes_read, data, sender);
+        });
         return bytes_read;
     }
 
     uint32_t udp_socket::send(std::span<const uint8_t> data, const address& to) {
         uint32_t bytes_sent = 0;
         opaque_network_state state;
-
-        auto* loc = get_loc();
-        if (loc && loc->is_task_thread) {
-            if (!enter_send(loc->curr_task, state, bytes_sent, data, to)) {
-                swapCtx();
-            }
-        } else {
-            std::mutex mtx;
-            std::condition_variable cv;
-            bool done = false;
-            auto t = task::create([&] {
-                std::lock_guard lock(mtx);
-                done = true;
-                cv.notify_one();
-            });
-            if (!enter_send(t, state, bytes_sent, data, to)) {
-                scheduler::ensure_global_worker();
-                std::unique_lock lock(mtx);
-                cv.wait(lock, [&] { return done; });
-            }
-        }
+        wait_sync_net_op([&](const task& t) {
+            return enter_send(t, state, bytes_sent, data, to);
+        });
         return bytes_sent;
     }
 
@@ -1843,54 +1670,18 @@ namespace fast_task::net {
         uint32_t bytes_read = 0;
         opaque_network_state state;
         std::span<std::span<uint8_t>> mbufs{const_cast<std::span<uint8_t>*>(buffers.data()), buffers.size()};
-
-        auto* loc = get_loc();
-        if (loc && loc->is_task_thread) {
-            if (!enter_recvv(loc->curr_task, state, bytes_read, mbufs, sender)) {
-                swapCtx();
-            }
-        } else {
-            std::mutex mtx;
-            std::condition_variable cv;
-            bool done = false;
-            auto t = task::create([&] {
-                std::lock_guard lock(mtx);
-                done = true;
-                cv.notify_one();
-            });
-            if (!enter_recvv(t, state, bytes_read, mbufs, sender)) {
-                scheduler::ensure_global_worker();
-                std::unique_lock lock(mtx);
-                cv.wait(lock, [&] { return done; });
-            }
-        }
+        wait_sync_net_op([&](const task& t) {
+            return enter_recvv(t, state, bytes_read, mbufs, sender);
+        });
         return (int32_t)bytes_read;
     }
 
     int32_t udp_socket::sendv(std::span<const std::span<const uint8_t>> data, const address& to) {
         uint32_t bytes_sent = 0;
         opaque_network_state state;
-
-        auto* loc = get_loc();
-        if (loc && loc->is_task_thread) {
-            if (!enter_sendv(loc->curr_task, state, bytes_sent, data, to)) {
-                swapCtx();
-            }
-        } else {
-            std::mutex mtx;
-            std::condition_variable cv;
-            bool done = false;
-            auto t = task::create([&] {
-                std::lock_guard lock(mtx);
-                done = true;
-                cv.notify_one();
-            });
-            if (!enter_sendv(t, state, bytes_sent, data, to)) {
-                scheduler::ensure_global_worker();
-                std::unique_lock lock(mtx);
-                cv.wait(lock, [&] { return done; });
-            }
-        }
+        wait_sync_net_op([&](const task& t) {
+            return enter_sendv(t, state, bytes_sent, data, to);
+        });
         return (int32_t)bytes_sent;
     }
 
@@ -1982,7 +1773,7 @@ namespace fast_task::net {
             return true;
         }
         auto& ns = *state.use<udp_recvv_state>(common_net_completion_mgr(), &sender, &bytes_read);
-        ns.bufs = new struct iovec[buffers.size()];
+        ns.bufs = alloc_iovecs(buffers.size(), udp_recvv_state::inline_cap, ns.inline_bufs, ns.alloc_tier);
         size_t count = 0;
         for (const auto& span : buffers) {
             if (!span.empty()) {
@@ -2004,7 +1795,7 @@ namespace fast_task::net {
             return true;
         }
         auto& ns = *state.use<udp_sendv_state>(common_net_completion_mgr(), &bytes_sent, &to);
-        ns.bufs = new struct iovec[data.size()];
+        ns.bufs = alloc_iovecs(data.size(), udp_sendv_state::inline_cap, ns.inline_bufs, ns.alloc_tier);
         size_t count = 0;
         for (const auto& span : data) {
             if (!span.empty()) {
@@ -2053,44 +1844,18 @@ namespace fast_task::net {
     uint32_t udp_peer::recv(std::span<uint8_t> data) {
         uint32_t bytes_read = 0;
         opaque_network_state state;
-        auto* loc = get_loc();
-        if (loc && loc->is_task_thread) {
-            if (!enter_recv(loc->curr_task, state, bytes_read, data)) {
-                swapCtx();
-            }
-        } else {
-            std::mutex mtx;
-            std::condition_variable cv;
-            bool done = false;
-            auto t = task::create([&] { std::lock_guard lock(mtx); done = true; cv.notify_one(); });
-            if (!enter_recv(t, state, bytes_read, data)) {
-                scheduler::ensure_global_worker();
-                std::unique_lock lock(mtx);
-                cv.wait(lock, [&] { return done; });
-            }
-        }
+        wait_sync_net_op([&](const task& t) {
+            return enter_recv(t, state, bytes_read, data);
+        });
         return bytes_read;
     }
 
     uint32_t udp_peer::send(std::span<const uint8_t> data) {
         uint32_t bytes_sent = 0;
         opaque_network_state state;
-        auto* loc = get_loc();
-        if (loc && loc->is_task_thread) {
-            if (!enter_send(loc->curr_task, state, bytes_sent, data)) {
-                swapCtx();
-            }
-        } else {
-            std::mutex mtx;
-            std::condition_variable cv;
-            bool done = false;
-            auto t = task::create([&] { std::lock_guard lock(mtx); done = true; cv.notify_one(); });
-            if (!enter_send(t, state, bytes_sent, data)) {
-                scheduler::ensure_global_worker();
-                std::unique_lock lock(mtx);
-                cv.wait(lock, [&] { return done; });
-            }
-        }
+        wait_sync_net_op([&](const task& t) {
+            return enter_send(t, state, bytes_sent, data);
+        });
         return bytes_sent;
     }
 
@@ -2098,44 +1863,18 @@ namespace fast_task::net {
         uint32_t bytes_read = 0;
         opaque_network_state state;
         std::span<std::span<uint8_t>> mbufs{const_cast<std::span<uint8_t>*>(buffers.data()), buffers.size()};
-        auto* loc = get_loc();
-        if (loc && loc->is_task_thread) {
-            if (!enter_recvv(loc->curr_task, state, bytes_read, mbufs)) {
-                swapCtx();
-            }
-        } else {
-            std::mutex mtx;
-            std::condition_variable cv;
-            bool done = false;
-            auto t = task::create([&] { std::lock_guard lock(mtx); done = true; cv.notify_one(); });
-            if (!enter_recvv(t, state, bytes_read, mbufs)) {
-                scheduler::ensure_global_worker();
-                std::unique_lock lock(mtx);
-                cv.wait(lock, [&] { return done; });
-            }
-        }
+        wait_sync_net_op([&](const task& t) {
+            return enter_recvv(t, state, bytes_read, mbufs);
+        });
         return (int32_t)bytes_read;
     }
 
     int32_t udp_peer::sendv(std::span<const std::span<const uint8_t>> data) {
         uint32_t bytes_sent = 0;
         opaque_network_state state;
-        auto* loc = get_loc();
-        if (loc && loc->is_task_thread) {
-            if (!enter_sendv(loc->curr_task, state, bytes_sent, data)) {
-                swapCtx();
-            }
-        } else {
-            std::mutex mtx;
-            std::condition_variable cv;
-            bool done = false;
-            auto t = task::create([&] { std::lock_guard lock(mtx); done = true; cv.notify_one(); });
-            if (!enter_sendv(t, state, bytes_sent, data)) {
-                scheduler::ensure_global_worker();
-                std::unique_lock lock(mtx);
-                cv.wait(lock, [&] { return done; });
-            }
-        }
+        wait_sync_net_op([&](const task& t) {
+            return enter_sendv(t, state, bytes_sent, data);
+        });
         return (int32_t)bytes_sent;
     }
 
@@ -2182,8 +1921,8 @@ namespace fast_task::net {
             bytes_read = 0;
             return true;
         }
-        auto& ns = *state.use<udp_recvv_state>(common_net_completion_mgr(), nullptr, &bytes_read);
-        ns.bufs = new struct iovec[buffers.size()];
+        auto& ns = *state.use<udp_peer_iov_state>(common_net_completion_mgr(), &bytes_read);
+        ns.bufs = alloc_iovecs(buffers.size(), udp_peer_iov_state::inline_cap, ns.inline_bufs, ns.alloc_tier);
         size_t count = 0;
         for (const auto& span : buffers) {
             if (!span.empty()) {
@@ -2204,8 +1943,8 @@ namespace fast_task::net {
             bytes_sent = 0;
             return true;
         }
-        auto& ns = *state.use<udp_sendv_state>(common_net_completion_mgr(), &bytes_sent);
-        ns.bufs = new struct iovec[data.size()];
+        auto& ns = *state.use<udp_peer_iov_state>(common_net_completion_mgr(), &bytes_sent);
+        ns.bufs = alloc_iovecs(data.size(), udp_peer_iov_state::inline_cap, ns.inline_bufs, ns.alloc_tier);
         size_t count = 0;
         for (const auto& span : data) {
             if (!span.empty()) {
@@ -2236,35 +1975,52 @@ namespace fast_task::net {
     #pragma endregion
     #pragma region DNS
 
-    struct FT_API_LOCAL resolve_impl : public std::enable_shared_from_this<resolve_impl> {
+    struct FT_API_LOCAL resolve_impl {
         ares_channel channel = nullptr;
         address* out_single = nullptr;
         std::vector<address>* out_multi = nullptr;
         int* out_error = nullptr;
         task awaiting_task;
+        native_waiter* waiter = nullptr;
 
         std::recursive_mutex mut;
+        std::atomic<uint32_t> refs{1};
         address::family preferred_family = address::family::none;
         bool done = false;
         bool in_ares_call = false;
 
+        resolve_impl() : waiter(tl_sync_waiter) {}
+
+        void add_ref() noexcept {
+            refs.fetch_add(1, std::memory_order_relaxed);
+        }
+
+        void release_ref() noexcept {
+            if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1)
+                pool_delete_small(this);
+        }
+
         struct FT_API_LOCAL sock_poll_handle : public io::io_request {
-            std::shared_ptr<resolve_impl> owner;
+            resolve_impl* owner;
             ares_socket_t fd;
             int events;
             bool is_active;
+            bool cancel_pending;
             sock_poll_handle* next;
 
             sock_poll_handle(resolve_impl*, ares_socket_t f)
-                : io::io_request(&iocp_callback), fd(f), events(0), is_active(false), next(nullptr) {}
+                : io::io_request(&iocp_callback), owner(nullptr), fd(f), events(0), is_active(false), cancel_pending(false), next(nullptr) {}
 
             static void iocp_callback(io::io_request* h, int32_t res, uint32_t flags) noexcept {
                 auto* ph = static_cast<sock_poll_handle*>(h);
-                std::shared_ptr<resolve_impl> keep_alive = std::move(ph->owner);
-                if (keep_alive)
+                resolve_impl* keep_alive = ph->owner;
+                ph->owner = nullptr;
+                if (keep_alive) {
                     keep_alive->handle(h, res, flags);
-                else
+                    keep_alive->release_ref();
+                } else {
                     ph->mark_completed();
+                }
             }
         };
 
@@ -2279,25 +2035,33 @@ namespace fast_task::net {
             }
             while (active_polls) {
                 auto* next = active_polls->next;
-                delete active_polls;
+                pool_delete_medium(active_polls);
                 active_polls = next;
             }
         }
 
         void add_poll(sock_poll_handle* ph) {
             ph->is_active = true;
-            ph->owner = shared_from_this();
-            io::post_poll_add(ph, ph->fd, ph->events);
+            add_ref();
+            ph->owner = this;
+            try {
+                io::post_poll_add(ph, ph->fd, ph->events);
+            } catch (...) {
+                ph->is_active = false;
+                ph->owner = nullptr;
+                release_ref();
+                throw;
+            }
         }
 
         void cancel_from_dtor() noexcept {
-            std::vector<sock_poll_handle*> to_cancel;
             {
                 std::lock_guard<std::recursive_mutex> lk(mut);
                 out_single = nullptr;
                 out_multi = nullptr;
                 out_error = nullptr;
                 awaiting_task = nullptr;
+                waiter = nullptr;
                 if (!done) {
                     done = true;
                     if (channel && !in_ares_call) {
@@ -2307,16 +2071,42 @@ namespace fast_task::net {
                         in_ares_call = false;
                         channel = nullptr;
                     }
+                }
+                for (auto* ph = active_polls; ph; ph = ph->next) {
+                    ph->events = 0;
+                    ph->request_cancel();
+                    ph->cancel_pending = (ph->is_active || ph->is_in_flight());
+                }
+            }
+            for (;;) {
+                sock_poll_handle* next_ph = nullptr;
+                {
+                    std::lock_guard<std::recursive_mutex> lk(mut);
                     for (auto* ph = active_polls; ph; ph = ph->next) {
-                        ph->events = 0;
-                        ph->request_cancel();
-                        if (ph->is_active || ph->is_in_flight())
-                            to_cancel.push_back(ph);
+                        if (ph->cancel_pending) {
+                            ph->cancel_pending = false;
+                            next_ph = ph;
+                            break;
+                        }
+                    }
+                }
+                if (!next_ph)
+                    break;
+                cancel_and_drain_linux(next_ph);
+            }
+            {
+                std::lock_guard<std::recursive_mutex> lk(mut);
+                for (auto* ph = active_polls; ph; ph = ph->next) {
+                    if (!ph->is_in_flight()) {
+                        ph->is_active = false;
+                        if (ph->owner) {
+                            resolve_impl* o = ph->owner;
+                            ph->owner = nullptr;
+                            o->release_ref();
+                        }
                     }
                 }
             }
-            for (auto* ph : to_cancel)
-                cancel_and_drain_linux(ph);
         }
 
         void handle(io::io_request* h, int32_t res, uint32_t) noexcept {
@@ -2324,6 +2114,7 @@ namespace fast_task::net {
             auto* ph = static_cast<sock_poll_handle*>(h);
 
             task to_resume;
+            native_waiter* w_to_notify = nullptr;
             try {
                 std::lock_guard<std::recursive_mutex> lk(mut);
                 ph->is_active = false;
@@ -2360,6 +2151,8 @@ namespace fast_task::net {
                         channel = nullptr;
                     }
                     to_resume = std::move(awaiting_task);
+                    w_to_notify = waiter;
+                    waiter = nullptr;
                     out_single = nullptr;
                     out_multi = nullptr;
                     out_error = nullptr;
@@ -2377,6 +2170,8 @@ namespace fast_task::net {
                     if (out_error)
                         *out_error = ENOMEM;
                     to_resume = std::move(awaiting_task);
+                    w_to_notify = waiter;
+                    waiter = nullptr;
                     out_single = nullptr;
                     out_multi = nullptr;
                     out_error = nullptr;
@@ -2390,25 +2185,30 @@ namespace fast_task::net {
                     transfer_task(std::move(to_resume));
                 } catch (...) {
                 }
+            } else if (w_to_notify) {
+                w_to_notify->notify();
             }
         }
     };
 
     struct FT_API_LOCAL resolve_state : public native_state {
-        std::shared_ptr<resolve_impl> impl;
+        resolve_impl* impl = nullptr;
 
-        resolve_state() : native_state(nullptr), impl(std::make_shared<resolve_impl>()) {
+        resolve_state() : native_state(nullptr), impl(pool_new_small<resolve_impl>()) {
             impl->out_error = &error;
         }
 
         ~resolve_state() {
-            if (impl)
+            if (impl) {
                 impl->cancel_from_dtor();
+                impl->release_ref();
+                impl = nullptr;
+            }
         }
     };
     static_assert(sizeof(resolve_state) <= sizeof(opaque_network_state::data), "resolve_state exceeded opaque_network_state::data");
 
-    static void ares_sock_state_cb(void* data, ares_socket_t socket_fd, int readable, int writable) {
+    static void ares_sock_state_cb(void* data, ares_socket_t socket_fd, int readable, int writable) noexcept {
         auto* impl = static_cast<resolve_impl*>(data);
 
         int events = 0;
@@ -2417,64 +2217,94 @@ namespace fast_task::net {
         if (writable)
             events |= POLLOUT;
 
-        resolve_impl::sock_poll_handle* handle = nullptr;
-        for (auto* ph = impl->active_polls; ph; ph = ph->next) {
-            if (ph->fd == socket_fd) {
-                handle = ph;
-                break;
+        bool need_cleanup_fd = false;
+        try {
+            std::lock_guard<std::recursive_mutex> lk(impl->mut);
+            resolve_impl::sock_poll_handle* handle = nullptr;
+            for (auto* ph = impl->active_polls; ph; ph = ph->next) {
+                if (ph->fd == socket_fd) {
+                    handle = ph;
+                    break;
+                }
             }
-        }
 
-        if (events == 0) {
-            if (handle) {
-                handle->events = 0;
-                if (handle->is_active)
-                    handle->request_cancel();
+            if (events == 0) {
+                if (handle) {
+                    handle->events = 0;
+                    if (handle->is_active)
+                        handle->request_cancel();
+                }
+                need_cleanup_fd = true;
+            } else if (!impl->done) {
+                if (!handle) {
+                    handle = pool_new_medium<resolve_impl::sock_poll_handle>(impl, socket_fd);
+                    handle->next = impl->active_polls;
+                    impl->active_polls = handle;
+                }
+                handle->events = events;
+                if (!handle->is_active)
+                    impl->add_poll(handle);
             }
-            io::cleanup_fd(socket_fd);
-        } else {
-            if (!handle) {
-                handle = new resolve_impl::sock_poll_handle(impl, socket_fd);
-                handle->next = impl->active_polls;
-                impl->active_polls = handle;
-            }
-            handle->events = events;
-            if (!handle->is_active) {
-                impl->add_poll(handle);
+        } catch (...) {
+            try {
+                std::lock_guard<std::recursive_mutex> lk(impl->mut);
+                if (impl->out_error)
+                    *impl->out_error = ENOMEM;
+                impl->done = true;
+            } catch (...) {
             }
         }
+        if (need_cleanup_fd)
+            io::cleanup_fd(socket_fd);
     }
 
-    static void ares_addrinfo_cb(void* arg, int status, int /*timeouts*/, struct ares_addrinfo* result) {
+    static void ares_addrinfo_cb(void* arg, int status, int /*timeouts*/, struct ares_addrinfo* result) noexcept {
         auto* impl = static_cast<resolve_impl*>(arg);
-
-        if (status == ARES_SUCCESS && result) {
-            for (auto* node = result->nodes; node; node = node->ai_next) {
-                if (impl->preferred_family != address::family::none) {
-                    address::family nf = address::family::none;
-                    if (node->ai_family == AF_INET)
-                        nf = address::family::ipv4;
-                    else if (node->ai_family == AF_INET6)
-                        nf = address::family::ipv6;
-                    if (nf != impl->preferred_family)
-                        continue;
-                }
-                address addr = to_address(node->ai_addr);
-                if (impl->out_single) {
-                    *impl->out_single = addr;
-                    impl->out_single = nullptr;
-                    break;
-                } else if (impl->out_multi) {
-                    impl->out_multi->push_back(addr);
-                }
+        struct addrinfo_guard {
+            struct ares_addrinfo* ptr;
+            ~addrinfo_guard() noexcept {
+                if (ptr)
+                    ares_freeaddrinfo(ptr);
             }
-            ares_freeaddrinfo(result);
-        } else if (status != ARES_SUCCESS) {
-            if (impl->out_error)
-                *impl->out_error = status;
-        }
+        } result_guard{result};
 
-        impl->done = true;
+        try {
+            std::lock_guard<std::recursive_mutex> lk(impl->mut);
+            if (status == ARES_SUCCESS && result) {
+                for (auto* node = result->nodes; node; node = node->ai_next) {
+                    if (impl->preferred_family != address::family::none) {
+                        address::family nf = address::family::none;
+                        if (node->ai_family == AF_INET)
+                            nf = address::family::ipv4;
+                        else if (node->ai_family == AF_INET6)
+                            nf = address::family::ipv6;
+                        if (nf != impl->preferred_family)
+                            continue;
+                    }
+                    address addr = to_address(node->ai_addr);
+                    if (impl->out_single) {
+                        *impl->out_single = addr;
+                        impl->out_single = nullptr;
+                        break;
+                    } else if (impl->out_multi) {
+                        impl->out_multi->push_back(addr);
+                    }
+                }
+            } else if (status != ARES_SUCCESS) {
+                if (impl->out_error)
+                    *impl->out_error = status;
+            }
+
+            impl->done = true;
+        } catch (...) {
+            try {
+                std::lock_guard<std::recursive_mutex> lk(impl->mut);
+                if (impl->out_error)
+                    *impl->out_error = ENOMEM;
+                impl->done = true;
+            } catch (...) {
+            }
+        }
     }
 
     static bool enter_resolve_impl( //TODO add timeout handling
@@ -2489,20 +2319,40 @@ namespace fast_task::net {
     ) {
         init_networking();
         auto* rs = state.use<resolve_state>();
-        auto& impl = rs->impl;
+        auto* impl = rs->impl;
         impl->out_single = out_single;
         impl->out_multi = out_multi;
         impl->preferred_family = preferred_family;
 
-        std::string host_str(host);
-        std::string service_str;
+        char host_stack[256];
+        std::string host_heap;
+        const char* host_ptr = nullptr;
+        if (host.size() < sizeof(host_stack)) {
+            memcpy(host_stack, host.data(), host.size());
+            host_stack[host.size()] = '\0';
+            host_ptr = host_stack;
+        } else {
+            host_heap.assign(host.data(), host.size());
+            host_ptr = host_heap.c_str();
+        }
+
+        char service_stack[32];
+        std::string service_heap;
         const char* service_ptr = nullptr;
         if (port_override != 0) {
-            service_str = std::to_string(port_override);
-            service_ptr = service_str.c_str();
+            auto [end_ptr, ec] = std::to_chars(service_stack, service_stack + sizeof(service_stack) - 1, port_override);
+            (void)ec;
+            *end_ptr = '\0';
+            service_ptr = service_stack;
         } else if (!service.empty()) {
-            service_str.assign(service.data(), service.size());
-            service_ptr = service_str.c_str();
+            if (service.size() < sizeof(service_stack)) {
+                memcpy(service_stack, service.data(), service.size());
+                service_stack[service.size()] = '\0';
+                service_ptr = service_stack;
+            } else {
+                service_heap.assign(service.data(), service.size());
+                service_ptr = service_heap.c_str();
+            }
         }
 
         std::lock_guard<std::recursive_mutex> lk(impl->mut);
@@ -2510,7 +2360,7 @@ namespace fast_task::net {
         struct ares_options options{};
         int optmask = ARES_OPT_SOCK_STATE_CB;
         options.sock_state_cb = ares_sock_state_cb;
-        options.sock_state_cb_data = impl.get();
+        options.sock_state_cb_data = impl;
 
         if (ares_init_options(&impl->channel, &options, optmask) != ARES_SUCCESS) {
             rs->error = EINVAL;
@@ -2529,7 +2379,7 @@ namespace fast_task::net {
         hints.ai_socktype = SOCK_STREAM;
 
         impl->in_ares_call = true;
-        ares_getaddrinfo(impl->channel, host_str.c_str(), service_ptr, &hints, ares_addrinfo_cb, impl.get());
+        ares_getaddrinfo(impl->channel, host_ptr, service_ptr, &hints, ares_addrinfo_cb, impl);
         impl->in_ares_call = false;
 
         if (impl->done) {
@@ -2568,22 +2418,9 @@ namespace fast_task::net {
                              address::family preferred_family) {
         address res;
         opaque_network_state state;
-        auto* loc = get_loc();
-        if (loc && loc->is_task_thread) {
-            if (!enter_resolve(loc->curr_task, state, res, host, service, preferred_family)) {
-                swapCtx();
-            }
-        } else {
-            std::mutex mtx;
-            std::condition_variable cv;
-            bool done = false;
-            auto t = task::create([&] { std::lock_guard lock(mtx); done = true; cv.notify_one(); });
-            if (!enter_resolve(t, state, res, host, service, preferred_family)) {
-                scheduler::ensure_global_worker();
-                std::unique_lock lock(mtx);
-                cv.wait(lock, [&] { return done; });
-            }
-        }
+        wait_sync_net_op([&](const task& t) {
+            return enter_resolve(t, state, res, host, service, preferred_family);
+        });
         return res;
     }
 
@@ -2591,22 +2428,9 @@ namespace fast_task::net {
                              address::family preferred_family) {
         address res;
         opaque_network_state state;
-        auto* loc = get_loc();
-        if (loc && loc->is_task_thread) {
-            if (!enter_resolve(loc->curr_task, state, res, host, service, port, preferred_family)) {
-                swapCtx();
-            }
-        } else {
-            std::mutex mtx;
-            std::condition_variable cv;
-            bool done = false;
-            auto t = task::create([&] { std::lock_guard lock(mtx); done = true; cv.notify_one(); });
-            if (!enter_resolve(t, state, res, host, service, port, preferred_family)) {
-                scheduler::ensure_global_worker();
-                std::unique_lock lock(mtx);
-                cv.wait(lock, [&] { return done; });
-            }
-        }
+        wait_sync_net_op([&](const task& t) {
+            return enter_resolve(t, state, res, host, service, port, preferred_family);
+        });
         return res;
     }
 
@@ -2614,22 +2438,9 @@ namespace fast_task::net {
                                                    address::family preferred_family) {
         std::vector<address> res;
         opaque_network_state state;
-        auto* loc = get_loc();
-        if (loc && loc->is_task_thread) {
-            if (!enter_resolve_multiple(loc->curr_task, state, res, host, service, preferred_family)) {
-                swapCtx();
-            }
-        } else {
-            std::mutex mtx;
-            std::condition_variable cv;
-            bool done = false;
-            auto t = task::create([&] { std::lock_guard lock(mtx); done = true; cv.notify_one(); });
-            if (!enter_resolve_multiple(t, state, res, host, service, preferred_family)) {
-                scheduler::ensure_global_worker();
-                std::unique_lock lock(mtx);
-                cv.wait(lock, [&] { return done; });
-            }
-        }
+        wait_sync_net_op([&](const task& t) {
+            return enter_resolve_multiple(t, state, res, host, service, preferred_family);
+        });
         return res;
     }
 
@@ -2637,22 +2448,9 @@ namespace fast_task::net {
                                                    uint16_t port, address::family preferred_family) {
         std::vector<address> res;
         opaque_network_state state;
-        auto* loc = get_loc();
-        if (loc && loc->is_task_thread) {
-            if (!enter_resolve_multiple(loc->curr_task, state, res, host, service, port, preferred_family)) {
-                swapCtx();
-            }
-        } else {
-            std::mutex mtx;
-            std::condition_variable cv;
-            bool done = false;
-            auto t = task::create([&] { std::lock_guard lock(mtx); done = true; cv.notify_one(); });
-            if (!enter_resolve_multiple(t, state, res, host, service, port, preferred_family)) {
-                scheduler::ensure_global_worker();
-                std::unique_lock lock(mtx);
-                cv.wait(lock, [&] { return done; });
-            }
-        }
+        wait_sync_net_op([&](const task& t) {
+            return enter_resolve_multiple(t, state, res, host, service, port, preferred_family);
+        });
         return res;
     }
 

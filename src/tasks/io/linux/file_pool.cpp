@@ -17,22 +17,26 @@
 
 namespace fast_task::io::detail {
     namespace {
-        void file_pool_worker_loop(linux_io_backend& base, file_pool_state& fp) {
+        void file_pool_worker_loop(linux_io_backend& base, file_pool_state& fp) noexcept {
             for (;;) {
                 io_request* h = nullptr;
                 {
                     std::unique_lock<std::mutex> lk(fp.mtx);
                     fp.cv.wait(lk, [&] {
-                        return fp.stop || !fp.queue.empty();
+                        return fp.stop || fp.submit_head != nullptr;
                     });
-                    if (fp.stop && fp.queue.empty())
+                    if (fp.stop && !fp.submit_head)
                         return;
-                    h = fp.queue.front();
-                    fp.queue.pop_front();
+                    h = fp.submit_head;
+                    auto& fc = linux_io_access::data(h).file_comp;
+                    fp.submit_head = fc.next;
+                    if (!fp.submit_head)
+                        fp.submit_tail = nullptr;
+                    fc.next = nullptr;
                 }
 
                 int32_t res = 0;
-                const auto& req = linux_io_access::data(h);
+                auto& req = linux_io_access::data(h);
                 if (linux_io_access::cancel_requested(h).load(std::memory_order_acquire) ||
                     !base.is_fd_epoch_current(req.fd, linux_io_access::fd_epoch(h))) {
                     res = -ECANCELED;
@@ -40,7 +44,13 @@ namespace fast_task::io::detail {
                     const int fd = req.fd;
                     const uint64_t off = req.offset;
                     const uint32_t len = req.b.len;
-                    if (req.opcode == operations::read) {
+                    if (req.opcode == operations::fsync) {
+                        int rc;
+                        do {
+                            rc = req.flags ? ::fdatasync(fd) : ::fsync(fd);
+                        } while (rc < 0 && errno == EINTR);
+                        res = (rc == 0) ? 0 : -errno;
+                    } else if (req.opcode == operations::read) {
                         void* buf = const_cast<void*>(req.b.buf);
                         ssize_t n;
                         do {
@@ -71,9 +81,15 @@ namespace fast_task::io::detail {
                     }
                 }
 
+                req.file_comp.next = nullptr;
+                req.file_comp.res = res;
                 {
                     std::lock_guard<std::mutex> clk(fp.comp_mtx);
-                    fp.completions.push_back({h, res});
+                    if (fp.comp_tail)
+                        linux_io_access::data(fp.comp_tail).file_comp.next = h;
+                    else
+                        fp.comp_head = h;
+                    fp.comp_tail = h;
                     fp.ready_completions.fetch_add(1, std::memory_order_release);
                 }
                 wake_eventfd(base.wakeup_eventfd);
@@ -125,57 +141,93 @@ namespace fast_task::io::detail {
                     throw;
                 }
             }
-            fp.queue.push_back(handle);
+            linux_io_access::data(handle).file_comp.next = nullptr;
+            if (fp.submit_tail)
+                linux_io_access::data(fp.submit_tail).file_comp.next = handle;
+            else
+                fp.submit_head = handle;
+            fp.submit_tail = handle;
         }
         fp.cv.notify_one();
     }
 
     bool file_pool_try_cancel(file_pool_state& fp, io_request* target) noexcept {
         std::lock_guard<std::mutex> lk(fp.mtx);
-        for (auto it = fp.queue.begin(); it != fp.queue.end(); ++it) {
-            if (*it == target) {
-                fp.queue.erase(it);
+        io_request* prev = nullptr;
+        io_request* cur = fp.submit_head;
+        while (cur) {
+            io_request* next = linux_io_access::data(cur).file_comp.next;
+            if (cur == target) {
+                if (prev)
+                    linux_io_access::data(prev).file_comp.next = next;
+                else
+                    fp.submit_head = next;
+                if (cur == fp.submit_tail)
+                    fp.submit_tail = prev;
+                linux_io_access::data(cur).file_comp.next = nullptr;
                 return true;
             }
+            prev = cur;
+            cur = next;
         }
         return false;
     }
 
-    void file_pool_cancel_fd(file_pool_state& fp, int fd, std::vector<io_request*>& out) noexcept {
+    io_request* file_pool_cancel_fd(file_pool_state& fp, int fd) noexcept {
         if (fd < 0)
-            return;
+            return nullptr;
+        io_request* out_head = nullptr;
+        io_request* out_tail = nullptr;
         std::lock_guard<std::mutex> lk(fp.mtx);
-        for (auto it = fp.queue.begin(); it != fp.queue.end();) {
-            io_request* req = *it;
-            if (req && linux_io_access::data(req).fd == fd) {
-                try {
-                    out.push_back(req);
-                    it = fp.queue.erase(it);
-                } catch (...) {
-                    linux_io_access::cancel_requested(req).store(true, std::memory_order_release);
-                    ++it;
-                }
+        io_request* prev = nullptr;
+        io_request* cur = fp.submit_head;
+        while (cur) {
+            auto& d = linux_io_access::data(cur);
+            io_request* next = d.file_comp.next;
+            if (d.fd == fd) {
+                if (prev)
+                    linux_io_access::data(prev).file_comp.next = next;
+                else
+                    fp.submit_head = next;
+                if (cur == fp.submit_tail)
+                    fp.submit_tail = prev;
+                d.file_comp.next = nullptr;
+                if (out_tail)
+                    linux_io_access::data(out_tail).file_comp.next = cur;
+                else
+                    out_head = cur;
+                out_tail = cur;
             } else {
-                ++it;
+                prev = cur;
             }
+            cur = next;
         }
+        return out_head;
     }
 
-    bool file_pool_drain_completions(file_pool_state& fp, void (*complete_fn)(io_request*, int32_t, uint32_t) noexcept) noexcept {
-        std::vector<completed_file_op> batch;
+    bool file_pool_drain_completions(linux_io_backend& base, file_pool_state& fp, void (*complete_fn)(linux_io_backend&, io_request*, int32_t, uint32_t) noexcept) noexcept {
+        io_request* head = nullptr;
         {
             std::lock_guard<std::mutex> lk(fp.comp_mtx);
-            if (fp.completions.empty())
+            if (!fp.comp_head)
                 return false;
-            batch.swap(fp.completions);
+            head = fp.comp_head;
+            fp.comp_head = nullptr;
+            fp.comp_tail = nullptr;
             fp.ready_completions.store(0, std::memory_order_release);
         }
-        for (const auto& item : batch)
-            complete_fn(item.handle, item.res, 0);
+        while (head) {
+            auto& fc = linux_io_access::data(head).file_comp;
+            io_request* next = fc.next;
+            const int32_t res = fc.res;
+            fc.next = nullptr;
+            complete_fn(base, head, res, 0);
+            head = next;
+        }
         return true;
     }
 
-    void file_pool_shutdown(file_pool_state& fp, void (*complete_fn)(io_request*, int32_t, uint32_t) noexcept) noexcept {
+    void file_pool_shutdown(linux_io_backend& base, file_pool_state& fp, void (*complete_fn)(linux_io_backend&, io_request*, int32_t, uint32_t) noexcept) noexcept {
         {
             std::lock_guard<std::mutex> lk(fp.mtx);
             fp.stop = true;
@@ -188,25 +240,42 @@ namespace fast_task::io::detail {
         fp.threads.clear();
 
         if (complete_fn) {
-            std::deque<io_request*> pending;
+            io_request* pending = nullptr;
             {
                 std::lock_guard<std::mutex> lk(fp.mtx);
-                pending.swap(fp.queue);
+                pending = fp.submit_head;
+                fp.submit_head = nullptr;
+                fp.submit_tail = nullptr;
             }
-            for (io_request* h : pending)
-                complete_fn(h, -ECANCELED, 0);
+            while (pending) {
+                auto& fc = linux_io_access::data(pending).file_comp;
+                io_request* next = fc.next;
+                fc.next = nullptr;
+                complete_fn(base, pending, -ECANCELED, 0);
+                pending = next;
+            }
 
-            std::vector<completed_file_op> leftover;
+            io_request* leftover = nullptr;
             {
                 std::lock_guard<std::mutex> lk(fp.comp_mtx);
-                leftover.swap(fp.completions);
+                leftover = fp.comp_head;
+                fp.comp_head = nullptr;
+                fp.comp_tail = nullptr;
                 fp.ready_completions.store(0, std::memory_order_release);
             }
-            for (const auto& item : leftover)
-                complete_fn(item.handle, item.res, 0);
+            while (leftover) {
+                auto& fc = linux_io_access::data(leftover).file_comp;
+                io_request* next = fc.next;
+                const int32_t res = fc.res;
+                fc.next = nullptr;
+                complete_fn(base, leftover, res, 0);
+                leftover = next;
+            }
         } else {
-            fp.completions.clear();
-            fp.queue.clear();
+            fp.comp_head = nullptr;
+            fp.comp_tail = nullptr;
+            fp.submit_head = nullptr;
+            fp.submit_tail = nullptr;
             fp.ready_completions.store(0, std::memory_order_release);
         }
     }

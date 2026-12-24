@@ -6,6 +6,9 @@
 
 #include <gtest/gtest.h>
 #include <fast_task.hpp>
+#include <fast_task/c_api.h>
+#include <fast_task/internal/task_object.hpp>
+#include <stdexcept>
 #include <type_traits>
 
 namespace {
@@ -70,4 +73,145 @@ TEST(AbiLayoutTest, LogCallbackRoutesAndResets) {
     fast_task::set_log_callback(nullptr);
     fast_task::reset_log_callback();
     EXPECT_EQ(cap.count, 0);
+}
+
+TEST(AbiLayoutTest, TaskInplaceVtableAndSboLifecycle) {
+    struct small_state {
+        std::atomic<int>* started;
+        std::atomic<int>* awaited;
+        std::atomic<int>* cancelled;
+        std::atomic<int>* destructed;
+        int tag;
+    };
+    static_assert(sizeof(small_state) <= fast_task::task::sbo_size);
+
+    static const fast_task::task_vtable vtable{
+        .on_await = [](void* raw) noexcept {
+            static_cast<small_state*>(raw)->awaited->fetch_add(1, std::memory_order_relaxed);
+        },
+        .on_cancel = [](void* raw) noexcept {
+            static_cast<small_state*>(raw)->cancelled->fetch_add(1, std::memory_order_relaxed);
+        },
+        .on_start = [](void* raw) {
+            auto* s = static_cast<small_state*>(raw);
+            s->started->fetch_add(s->tag, std::memory_order_relaxed);
+        },
+        .on_exception = nullptr,
+        .on_destruct = [](void* raw) noexcept {
+            auto* s = static_cast<small_state*>(raw);
+            s->destructed->fetch_add(1, std::memory_order_relaxed);
+            s->~small_state();
+        },
+        .heap_allocated = false
+    };
+
+    std::atomic<int> started{0};
+    std::atomic<int> awaited{0};
+    std::atomic<int> cancelled{0};
+    std::atomic<int> destructed{0};
+
+    {
+        auto [t, st] = fast_task::task::create_inplace<small_state>(&vtable, false, false, &started, &awaited, &cancelled, &destructed, 5);
+        ASSERT_NE(st, nullptr);
+        fast_task::scheduler::start(t);
+        t.await_task();
+    }
+    EXPECT_EQ(started.load(), 5);
+    EXPECT_GE(awaited.load(), 1);
+    EXPECT_EQ(cancelled.load(), 0);
+    EXPECT_EQ(destructed.load(), 1);
+
+    // Cancel unstarted queued inplace task triggers on_cancel and on_destruct without running on_start
+    {
+        fast_task::scheduler::worker_pool_options po;
+        po.initial_workers = 1;
+        po.min_workers = 1;
+        po.max_workers = 1;
+        po.start_with_worker_per_core = false;
+        auto pool = fast_task::scheduler::worker_pool::create(po);
+        pool.pause();
+        auto [t, st] = fast_task::task::create_inplace<small_state>(&vtable, false, false, &started, &awaited, &cancelled, &destructed, 9);
+        ASSERT_NE(st, nullptr);
+        pool.post(t);
+        t.await_notify_cancel();
+        pool.resume();
+    }
+    EXPECT_EQ(started.load(), 5);
+    EXPECT_EQ(cancelled.load(), 1);
+    EXPECT_EQ(destructed.load(), 2);
+    fast_task::scheduler::shut_down();
+
+    // Designated initializer compatibility check for worker_pool_options (M-13)
+    fast_task::scheduler::worker_pool_options grouped{
+        .min_workers = 1,
+        .max_workers = 2,
+        .initial_workers = 1,
+        .start_with_worker_per_core = false,
+        .queue = fast_task::scheduler::queue_policy::work_stealing_lifo,
+        .idle = fast_task::scheduler::idle_policy::wait,
+        .enable_counters = true,
+    };
+    EXPECT_EQ(grouped.min_workers, 1u);
+    EXPECT_EQ(grouped.max_workers, 2u);
+    EXPECT_EQ(grouped.initial_workers, 1u);
+    EXPECT_FALSE(grouped.start_with_worker_per_core);
+    EXPECT_EQ(grouped.queue, fast_task::scheduler::queue_policy::work_stealing_lifo);
+    EXPECT_EQ(grouped.idle, fast_task::scheduler::idle_policy::wait);
+    EXPECT_TRUE(grouped.enable_counters);
+}
+
+TEST(AbiLayoutTest, CApiVtableForwardsOnExceptionAndDestruct) {
+    struct c_ex_state {
+        std::atomic<int>* caught;
+        std::atomic<int>* destructed;
+        std::string* msg_out;
+    };
+    static_assert(sizeof(c_ex_state) <= FT_TASK_SBO_SIZE);
+
+    ft_task_vtable_t vt{};
+    vt.on_start = [](void*) {
+        throw std::runtime_error("c_vtable_boom");
+    };
+    vt.on_exception = [](void* raw, const char* what) {
+        auto* s = static_cast<c_ex_state*>(raw);
+        if (s->msg_out && what)
+            *s->msg_out = what;
+        s->caught->fetch_add(1, std::memory_order_acq_rel);
+    };
+    vt.on_destruct = [](void* raw) {
+        static_cast<c_ex_state*>(raw)->destructed->fetch_add(1, std::memory_order_acq_rel);
+    };
+
+    std::atomic<int> caught1{0};
+    std::atomic<int> destructed1{0};
+    std::string msg1;
+    c_ex_state st1{&caught1, &destructed1, &msg1};
+    {
+        ft_task_t* t = ft_task_create_with_vtable(&vt, &st1, false, false);
+        ASSERT_NE(t, nullptr);
+        ASSERT_EQ(ft_scheduler_start(t), FT_STATUS_OK);
+        ASSERT_EQ(ft_task_await(t), FT_STATUS_OK);
+        ft_task_release(t);
+    }
+
+    std::atomic<int> caught2{0};
+    std::atomic<int> destructed2{0};
+    std::string msg2;
+    {
+        c_ex_state init{&caught2, &destructed2, &msg2};
+        void* out_ptr = nullptr;
+        ft_task_t* t = ft_task_create_inplace(&vt, &init, sizeof(init), false, false, &out_ptr);
+        ASSERT_NE(t, nullptr);
+        ASSERT_NE(out_ptr, nullptr);
+        ASSERT_EQ(ft_scheduler_start(t), FT_STATUS_OK);
+        ASSERT_EQ(ft_task_await(t), FT_STATUS_OK);
+        ft_task_release(t);
+    }
+    ft_scheduler_shut_down();
+    EXPECT_EQ(caught1.load(), 1);
+    EXPECT_EQ(destructed1.load(), 1);
+    EXPECT_EQ(msg1, "c_vtable_boom");
+    EXPECT_EQ(caught2.load(), 1);
+    EXPECT_EQ(destructed2.load(), 1);
+    EXPECT_EQ(msg2, "c_vtable_boom");
 }

@@ -77,7 +77,44 @@ namespace fast_task {
         }
     }
 
-    allocators_local_t::allocators_local_t() = default;
+    void* alloc_pool_64() {
+        return get_alloc_loc().small_64_cache.allocate(glob.allocators.small_64);
+    }
+
+    void free_pool_64(void* p) noexcept {
+        if (alloc_globals_alive)
+            get_alloc_loc().small_64_cache.deallocate(glob.allocators.small_64, p);
+    }
+
+    void* alloc_pool_128() {
+        return get_alloc_loc().exec_128_cache.allocate(glob.allocators.exec_128);
+    }
+
+    void free_pool_128(void* p) noexcept {
+        if (alloc_globals_alive)
+            get_alloc_loc().exec_128_cache.deallocate(glob.allocators.exec_128, p);
+    }
+
+    void* alloc_pool_256() {
+        return get_alloc_loc().medium_256_cache.allocate(glob.allocators.medium_256);
+    }
+
+    void free_pool_256(void* p) noexcept {
+        if (alloc_globals_alive)
+            get_alloc_loc().medium_256_cache.deallocate(glob.allocators.medium_256, p);
+    }
+
+    allocators_local_t::allocators_local_t() {
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(this);
+        uint64_t h = (static_cast<uint64_t>(addr) >> 6) * 0x9E3779B97F4A7C15ULL;
+        h ^= h >> 32;
+        shard_hint = static_cast<size_t>(h);
+        task_cache.cache.shard_hint = shard_hint;
+        timing_cache.cache.shard_hint = shard_hint;
+        small_64_cache.shard_hint = shard_hint;
+        exec_128_cache.shard_hint = shard_hint;
+        medium_256_cache.shard_hint = shard_hint;
+    }
 
     void allocators_local_t::drain_all() {
         if (!try_enter_alloc_release())
@@ -85,19 +122,26 @@ namespace fast_task {
         auto& local = get_alloc_loc();
         local.task_cache.release();
         local.timing_cache.release();
+        local.small_64_cache.release(glob.allocators.small_64);
+        local.exec_128_cache.release(glob.allocators.exec_128);
+        local.medium_256_cache.release(glob.allocators.medium_256);
         leave_alloc_release();
     }
 
     void allocators_local_t::reset() {
         if (!try_enter_alloc_release()) {
-            task_cache.free_list = nullptr;
-            task_cache.free_count = 0;
-            timing_cache.free_list = nullptr;
-            timing_cache.free_count = 0;
+            task_cache.cache.discard_local();
+            timing_cache.cache.discard_local();
+            small_64_cache.discard_local();
+            exec_128_cache.discard_local();
+            medium_256_cache.discard_local();
             return;
         }
         task_cache.release();
         timing_cache.release();
+        small_64_cache.release(glob.allocators.small_64);
+        exec_128_cache.release(glob.allocators.exec_128);
+        medium_256_cache.release(glob.allocators.medium_256);
         leave_alloc_release();
     }
 

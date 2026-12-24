@@ -9,6 +9,7 @@
 #include <tasks/core/execution/task_access.hpp>
 #include <tasks/core/runtime/debug_objects.hpp>
 #include <tasks/core/runtime/thread_identity.hpp>
+#include <tasks/util/log.hpp>
 
 #include <cassert>
 
@@ -60,6 +61,7 @@ namespace fast_task {
     semaphore::~semaphore() {
         FT_DEBUG_ONLY(unregister_object(this));
         if (futex::has_waiters(&values.state)) {
+            fast_task::detail::log_emit(fast_task::log_level::error, "sync", "fast_task::semaphore destroyed while waited");
             assert(false && "Semaphore destroyed while waited");
             std::terminate();
         }

@@ -19,44 +19,71 @@ static void task_spawn_empty_task_create_start_await() {
     };
 
     std::cout << "# task_spawn_empty_task_create_start_await\n\n";
-    std::cout << "|Scale        |   Create/ms  |   Start/ms   |     Await/ms    |     Total/ms    |   Tasks/s  |\n";
-    std::cout << "|:------------|-------------:|-------------:|----------------:|----------------:|-----------:|\n";
+    std::cout << "|Scale        |   Create/ms  |   Start/ms   |     Await/ms    |     Total/ms    |   Tasks/s  |";
+    print_bench_extra_headers();
+    std::cout << "\n|:------------|-------------:|-------------:|----------------:|----------------:|-----------:|";
+    print_bench_extra_separators();
+    std::cout << '\n';
 
     warm_up();
 
+    const size_t sample_count = std::max<size_t>(1, bench_samples());
     for (auto const& sp : scales) {
-        double create_ms = 0, start_ms = 0, await_ms = 0;
+        std::vector<double> create_times(sample_count, 0.0);
+        std::vector<double> start_times(sample_count, 0.0);
+        std::vector<double> await_times(sample_count, 0.0);
+        std::vector<double> total_times(sample_count, 0.0);
 
-        {
-            std::vector<fast_task::task> tasks;
-            tasks.reserve(sp.iterations);
+        bench_perf_session perf;
+        perf.open();
 
-            benchmark_timer timer;
-            for (uint64_t i = 0; i < sp.iterations; ++i)
-                tasks.push_back(fast_task::task::create([]{ /* empty */ }));
-            create_ms = timer.elapsed_ms();
+        for (size_t i = 0; i < sample_count; ++i) {
+            double create_ms = 0, start_ms = 0, await_ms = 0;
+            {
+                std::vector<fast_task::task> tasks;
+                tasks.reserve(sp.iterations);
 
-            timer.reset();
-            for (auto& t : tasks)
-                t.start();
-            start_ms = timer.elapsed_ms();
+                perf.resume();
+                benchmark_timer timer;
+                for (uint64_t j = 0; j < sp.iterations; ++j)
+                    tasks.push_back(fast_task::task::create([] { /* empty */ }));
+                create_ms = timer.elapsed_ms();
 
-            timer.reset();
-            for (auto& t : tasks)
-                t.await_task();
-            await_ms = timer.elapsed_ms();
+                timer.reset();
+                for (auto& t : tasks)
+                    t.start();
+                start_ms = timer.elapsed_ms();
+
+                timer.reset();
+                for (auto& t : tasks)
+                    t.await_task();
+                await_ms = timer.elapsed_ms();
+                perf.pause();
+            }
+            create_times[i] = create_ms;
+            start_times[i] = start_ms;
+            await_times[i] = await_ms;
+            total_times[i] = create_ms + start_ms + await_ms;
         }
 
+        const auto perf_stats = perf.finish();
+        const double avg_create = avg_bench_time(create_times);
+        const double avg_start = avg_bench_time(start_times);
+        const double avg_await = avg_bench_time(await_times);
+        const double avg_total = avg_create + avg_start + avg_await;
+
         // clang-format off
-    std::cout << '|' << std::left << std::setw(13) << sp.label 
-              << '|' << std::right << std::fixed << std::setw(14) << std::setprecision(2) << create_ms
-              << '|' << std::setw(14) << std::right << std::fixed << std::setprecision(2) << start_ms
-              << '|' << std::setw(17) << std::right << std::fixed << std::setprecision(2) << await_ms
-              << '|' << std::setw(17) << std::right << std::fixed << std::setprecision(2) << create_ms + (start_ms + await_ms)
-              << '|' << std::setw(12) << std::right << std::fixed <<std::setprecision(2) << (sp.iterations / ((create_ms + start_ms + await_ms) / 1000.0));
+        std::cout << '|' << std::left << std::setw(13) << sp.label
+                  << '|' << std::right << std::fixed << std::setw(14) << std::setprecision(2) << avg_create
+                  << '|' << std::setw(14) << std::right << std::fixed << std::setprecision(2) << avg_start
+                  << '|' << std::setw(17) << std::right << std::fixed << std::setprecision(2) << avg_await
+                  << '|' << std::setw(17) << std::right << std::fixed << std::setprecision(2) << avg_total
+                  << '|' << std::setw(12) << std::right << std::fixed << std::setprecision(2) << (sp.iterations / (avg_total / 1000.0))
+                  << '|';
         // clang-format on
 
-        std::cout << "|\n";
+        print_bench_extra_cells(sp.iterations, sample_count, total_times.data(), &perf_stats);
+        std::cout << '\n';
     }
 }
 

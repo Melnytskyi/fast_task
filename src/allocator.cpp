@@ -9,19 +9,19 @@
 
 namespace fast_task {
     void* allocate(std::size_t bytes) {
-        interrupt_unsafe_region region;
+        fast_task::detail::internal_interrupt_unsafe_region region;
         return std::malloc(bytes);
     }
 
     void free(void* p) {
-        interrupt_unsafe_region region;
+        fast_task::detail::internal_interrupt_unsafe_region region;
         std::free(p);
     }
 
     void* allocate_aligned(std::size_t bytes, std::size_t alignment) {
         if (alignment == 0 || (alignment & (alignment - 1)) != 0)
             return nullptr;
-        interrupt_unsafe_region region;
+        fast_task::detail::internal_interrupt_unsafe_region region;
 #ifdef _WIN32
         return _aligned_malloc(bytes == 0 ? 1 : bytes, alignment);
 #else
@@ -35,7 +35,7 @@ namespace fast_task {
     }
 
     void free_aligned(void* p) {
-        interrupt_unsafe_region region;
+        fast_task::detail::internal_interrupt_unsafe_region region;
 #ifdef _WIN32
         _aligned_free(p);
 #else
@@ -45,7 +45,7 @@ namespace fast_task {
 }
 
 void* operator new(std::size_t n, fast_task::allocator_tag) noexcept(false) {
-    fast_task::interrupt_unsafe_region region;
+    fast_task::detail::internal_interrupt_unsafe_region region;
     void* p = std::malloc(n == 0 ? 1 : n);
     if (!p)
         throw std::bad_alloc();
@@ -53,12 +53,12 @@ void* operator new(std::size_t n, fast_task::allocator_tag) noexcept(false) {
 }
 
 void operator delete(void* p, fast_task::allocator_tag) noexcept {
-    fast_task::interrupt_unsafe_region region;
+    fast_task::detail::internal_interrupt_unsafe_region region;
     std::free(p);
 }
 
 void* operator new[](std::size_t s, fast_task::allocator_tag) noexcept(false) {
-    fast_task::interrupt_unsafe_region region;
+    fast_task::detail::internal_interrupt_unsafe_region region;
     void* p = std::malloc(s == 0 ? 1 : s);
     if (!p)
         throw std::bad_alloc();
@@ -66,7 +66,7 @@ void* operator new[](std::size_t s, fast_task::allocator_tag) noexcept(false) {
 }
 
 void operator delete[](void* p, fast_task::allocator_tag) noexcept {
-    fast_task::interrupt_unsafe_region region;
+    fast_task::detail::internal_interrupt_unsafe_region region;
     std::free(p);
 }
 

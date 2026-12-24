@@ -27,7 +27,7 @@ namespace fast_task::this_task {
 
     template <class Dur_resolution, class Dur_type>
     void sleep_for(std::chrono::duration<Dur_resolution, Dur_type> duration) {
-        sleep_until(fast_task::clock::now() + duration);
+        sleep_until(fast_task::deadline_after(duration));
     }
     
     void FT_API check_cancellation();
@@ -106,7 +106,7 @@ namespace fast_task::this_task {
 
     template <class Rep, class Period>
     [[nodiscard]] inline auto async_sleep_for(const std::chrono::duration<Rep, Period>& duration) {
-        return async_sleep_until(fast_task::clock::now() + duration);
+        return async_sleep_until(fast_task::deadline_after(duration));
     }
 
 #endif

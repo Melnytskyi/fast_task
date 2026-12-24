@@ -10,6 +10,7 @@
 #include <tasks/core/execution/task_access.hpp>
 #include <tasks/core/runtime/debug_objects.hpp>
 #include <tasks/core/runtime/thread_identity.hpp>
+#include <tasks/util/log.hpp>
 
 namespace fast_task {
     constexpr size_t LIM_COUNT_MASK = ~native_thread_data;
@@ -58,14 +59,19 @@ namespace fast_task {
 
     limiter::~limiter() {
         FT_DEBUG_ONLY(unregister_object(this));
+        if (futex::has_waiters(&values.state)) {
+            fast_task::detail::log_emit(fast_task::log_level::error, "sync", "fast_task::limiter destroyed while waited");
+            assert(false && "Tried to destroy waited limiter");
+            std::terminate();
+        }
         bool has_holders = false;
         {
             fast_task::lock_guard guard(values.lock_check_lock);
             has_holders = values.lock_check.count > 0;
         }
         if (has_holders || (values.state.load(std::memory_order_relaxed) & LIM_COUNT_MASK) < values.max_threshold.load(std::memory_order_relaxed)) {
+            fast_task::detail::log_emit(fast_task::log_level::error, "sync", "fast_task::limiter destroyed while locked");
             assert(false && "Tried to destroy locked limiter");
-            std::terminate();
         }
     }
 

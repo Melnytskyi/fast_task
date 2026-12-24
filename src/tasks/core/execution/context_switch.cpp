@@ -35,9 +35,6 @@ namespace fast_task {
 #endif
 
             auto& stack_current_context = get_execution_data(&task_data).context;
-#ifndef NDEBUG
-            glob.tasks_in_swap.fetch_add(1, std::memory_order_release);
-#endif
             ++get_execution_data(&task_data).context_switch_count;
 
 #ifdef FT_EXCEPTION_POLICY_CHECK
@@ -54,9 +51,6 @@ namespace fast_task {
             } catch (const boost::context::detail::forced_unwind&) {
                 flush_interrupt_data();
                 auto post_switch_loc = get_loc();
-#ifndef NDEBUG
-                glob.tasks_in_swap.fetch_sub(1, std::memory_order_release);
-#endif
 
                 if (post_switch_loc)
                     post_switch_loc->context_in_swap = false;
@@ -67,9 +61,6 @@ namespace fast_task {
                 std::rethrow_exception(std::move(get_execution_data(&task_data).switch_preserve));
 #endif
             restore_interrupt_data();
-#ifndef NDEBUG
-            glob.tasks_in_swap.fetch_sub(1, std::memory_order_release);
-#endif
             task_data.increment_awake_check();
             get_loc()->context_in_swap = false;
             if (!from_preempt) {

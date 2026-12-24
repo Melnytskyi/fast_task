@@ -529,7 +529,7 @@ TEST_F(NetAsyncTest, CancelledAsyncRecvAndAcceptDrainCleanlyAcrossMultipleIterat
             ft::this_task::sleep_for(std::chrono::milliseconds(2));
             server.close();
             client.close();
-            recv_coro->await_task();
+            ASSERT_TRUE(recv_coro->await_task_until(ft::deadline_after(std::chrono::seconds(5))));
         }
     });
 }

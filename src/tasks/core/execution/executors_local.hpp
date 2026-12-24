@@ -7,6 +7,7 @@
 #ifndef FAST_TASK_CORE_EXECUTORS_LOCAL
 #define FAST_TASK_CORE_EXECUTORS_LOCAL
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -23,6 +24,8 @@
 #include <tasks/util/work_stealing_deque.hpp>
 
 namespace fast_task {
+    struct timer_node;
+
     struct FT_API_LOCAL executors_local {
         work_stealing_deque<task_object*> local_tasks{1024};
         stw_slot stw;
@@ -49,6 +52,12 @@ namespace fast_task {
         uint8_t slot_flags = 0;
         scheduler::worker_context* host_context = nullptr;
 
+        struct consumer_token_storage {
+            alignas(alignof(void*)) std::byte bytes[32]{};
+        };
+        std::array<consumer_token_storage, 8> consumer_tokens{};
+        uint32_t consumer_token_slot = UINT32_MAX;
+
         bool is_task_thread : 1 = false;
         bool context_in_swap : 1 = false;
         bool yield_request : 1 = false;
@@ -70,7 +79,7 @@ namespace fast_task {
         } transfer_state;
 
         fast_task::time_point pending_timer = fast_task::time_point::min();
-        fast_task::time_point last_driver_poll = fast_task::time_point::min();
+        timer_node* pending_timer_node = nullptr;
         size_t driver_poll_tasks = 0;
         native::spin_lock* pending_unlock_spin = nullptr;
         void (*pending_post_unlock_fn)(void*) = nullptr;

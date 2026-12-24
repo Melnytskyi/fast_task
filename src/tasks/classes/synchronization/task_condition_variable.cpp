@@ -12,6 +12,7 @@
 #include <tasks/core/execution/task_accounting.hpp>
 #include <tasks/core/runtime/debug_objects.hpp>
 #include <tasks/core/runtime/runtime.hpp>
+#include <tasks/util/log.hpp>
 
 #include <cassert>
 
@@ -27,6 +28,7 @@ namespace fast_task {
         FT_DEBUG_ONLY(unregister_object(this));
         if (address.load(std::memory_order_relaxed)) {
             if (futex::has_waiters(&address)) {
+                fast_task::detail::log_emit(fast_task::log_level::error, "sync", "fast_task::condition_variable destroyed while waited");
                 assert(false && "Condition_variable destroyed while waited");
                 std::terminate();
             }
@@ -253,7 +255,7 @@ namespace fast_task {
                 }
                 auto* prev = prev_override;
                 cb->on_start_override.store(prev, std::memory_order_release);
-                delete this;
+                pool_delete_medium(this);
                 if (prev)
                     prev->callback(cb);
                 else if (cb->vtable && cb->vtable->on_start)
@@ -263,9 +265,14 @@ namespace fast_task {
             virtual void on_destruct(to_start_override* self) override {
                 auto* me = static_cast<cv_relock_override*>(self);
                 auto* prev = me->prev_override;
-                delete me;
+                pool_delete_medium(me);
                 if (prev)
                     prev->on_destruct(prev);
+            }
+
+            virtual void mark_started() noexcept override {
+                if (prev_override)
+                    prev_override->mark_started();
             }
 
             virtual ~cv_relock_override() = default;
@@ -274,8 +281,12 @@ namespace fast_task {
 
     bool condition_variable::enter_wait(mutex& mut, const task& task, enter_state& st) {
         auto& td = get_data(task);
-        auto* ov = new cv_relock_override(&mut, td.on_start_override.load(std::memory_order_acquire));
-        td.on_start_override.store(ov, std::memory_order_release);
+        auto* ov = pool_new_medium<cv_relock_override>(&mut, nullptr);
+        to_start_override* expected = td.on_start_override.load(std::memory_order_acquire);
+        do {
+            ov->prev_override = expected;
+        } while (!td.on_start_override.compare_exchange_weak(
+            expected, ov, std::memory_order_acq_rel, std::memory_order_acquire));
         futex::enter_unlock_and_wait(
             task,
             &address,
@@ -301,8 +312,12 @@ namespace fast_task {
             td.set_time_end(true);
             return true;
         }
-        auto* ov = new cv_relock_override(&mut, td.on_start_override.load(std::memory_order_acquire));
-        td.on_start_override.store(ov, std::memory_order_release);
+        auto* ov = pool_new_medium<cv_relock_override>(&mut, nullptr);
+        to_start_override* expected = td.on_start_override.load(std::memory_order_acquire);
+        do {
+            ov->prev_override = expected;
+        } while (!td.on_start_override.compare_exchange_weak(
+            expected, ov, std::memory_order_acq_rel, std::memory_order_acquire));
         bool immediate = futex::enter_unlock_and_wait_until(
             task,
             &address,
@@ -320,8 +335,12 @@ namespace fast_task {
             time_point
         );
         if (immediate) {
-            td.on_start_override.store(ov->prev_override, std::memory_order_release);
-            delete ov;
+            to_start_override* cur_ov = ov;
+            if (td.on_start_override.compare_exchange_strong(
+                    cur_ov, ov->prev_override, std::memory_order_acq_rel, std::memory_order_acquire))
+                pool_delete_medium(ov);
+            // On CAS failure either on_destruct already deleted the chain (cur_ov == nullptr)
+            // or an outer override still links ov as its prev_override.
             return mut.enter_wait(task, st);
         }
         return false;

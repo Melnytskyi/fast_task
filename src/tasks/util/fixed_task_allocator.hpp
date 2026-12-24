@@ -8,83 +8,53 @@
 #ifndef FAST_TASK_FIXED_TASK_ALLOCATOR
     #define FAST_TASK_FIXED_TASK_ALLOCATOR
 
-    #include <atomic>
-    #include <cstddef>
-    #include <cstdint>
-    #include <cstdlib>
-    #include <new>
-
     #include <fast_task/internal/task_object.hpp>
-    #include <fast_task/interrupt.hpp>
-    #include <fast_task/native/spin_lock.hpp>
     #include <fast_task/shared.hpp>
+    #include <tasks/util/fixed_pool_allocator.hpp>
 
 namespace fast_task {
-    class FT_API_LOCAL global_task_allocator {
+    struct FT_API_LOCAL task_block_traits {
+        template <size_t BlockSize>
+        static uint16_t get_arena_offset(const void* node) noexcept {
+            return static_cast<const task_object*>(node)->arena_offset_pages;
+        }
+
+        template <size_t BlockSize>
+        static void set_arena_offset(void* node, uint16_t offset) noexcept {
+            static_cast<task_object*>(node)->arena_offset_pages = offset;
+        }
+
+        static void init_block(void* node) noexcept {
+            static_cast<task_object*>(node)->control.store(0, std::memory_order_relaxed);
+        }
+    };
+
+    class FT_API_LOCAL global_task_allocator
+        : public fixed_pool_allocator<128, 64, 128, 256, 512, 65536, task_block_traits> {
     public:
-        static constexpr size_t block_size = 128;
-        static constexpr size_t block_alignment = 64;
-        static constexpr size_t init_batch = 128;
-        static constexpr size_t max_local = 256;
-        static constexpr size_t min_arena_blocks = 512;
-        static constexpr size_t max_arena_blocks = 65536; //8MB
+        using base_t = fixed_pool_allocator<128, 64, 128, 256, 512, 65536, task_block_traits>;
+        using base_t::base_t;
 
-        struct free_node {
-            std::atomic<free_node*> next;
-        };
+        static_assert(offsetof(task_object, control) == 8,
+                      "free_node::reserved_control_ must preserve task_object::control at offset 8");
+        static_assert(offsetof(task_object, arena_offset_pages) >= sizeof(base_t::free_node),
+                      "free_node must not overlap task_object::arena_offset_pages");
 
-        struct alignas(16) tagged_node {
-            free_node* ptr;
-            uint64_t counter;
-        };
+        free_node* pop_batch(size_t count, size_t& out_count, size_t shard_hint = 0) {
+            return base_t::pop_batch(count, out_count, shard_hint);
+        }
 
-        static_assert(sizeof(tagged_node) == 16, "tagged_node must be exactly 16 bytes for DWCAS");
+        free_node* pop_batch(size_t count) {
+            size_t unused = 0;
+            return base_t::pop_batch(count, unused, 0);
+        }
 
-    private:
-        static constexpr uint32_t CLEANING_BIT = 1u << 31;
-        static constexpr uint32_t WAITER_BIT = 1u << 30;
-        static constexpr uint32_t ACTIVE_MASK = 0x3FFFFFFFu;
-
-        std::atomic<tagged_node> global_stack_;
-        std::atomic<size_t> global_available_{0};
-        std::atomic<uint32_t> pop_state_{0};
-        std::atomic<bool> expanding_{false};
-        std::atomic<bool> is_cleaning{false};
-
-        struct alignas(block_alignment) arena {
-            arena* next;
-            void* base;
-            size_t size;
-            size_t cleanup_current_free = 0;
-            bool to_release = false;
-        };
-
-        native::spin_lock arena_lock;
-        arena* arena_list_ = nullptr;
-        size_t last_arena_size_ = 0;
-
-        void expand();
-        static free_node* advance(free_node* head, size_t count, free_node** out_batch_tail);
-
-    public:
-        static arena* get_arena(void* any_node);
-        global_task_allocator() noexcept;
-        ~global_task_allocator();
-        global_task_allocator(const global_task_allocator&) = delete;
-        global_task_allocator& operator=(const global_task_allocator&) = delete;
-
-        free_node* pop_batch(size_t count);
-        void push_batch(free_node* head, free_node* tail, size_t count);
-
-        void iterate_all(void (*)(task_object* item, void* data), void* data);
-
-        void claim_unused();
+        void iterate_all(void (*callback)(task_object* item, void* data), void* data);
     };
 
     struct FT_API_LOCAL tl_task_alloc_cache {
         global_task_allocator* parent = nullptr;
-        global_task_allocator::free_node* free_list = nullptr;
-        size_t free_count = 0;
+        tl_pool_alloc_cache<global_task_allocator> cache;
 
         void allocate_batch();
         task_object* allocate();
@@ -94,10 +64,8 @@ namespace fast_task {
 
     struct FT_API_LOCAL task_alloc {
         static task_object* allocate();
-
         static void deallocate(task_object* p);
         static void release();
     };
 }
-
-#endif // FAST_TASK_FIXED_TASK_ALLOCATOR
+#endif

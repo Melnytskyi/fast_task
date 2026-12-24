@@ -69,7 +69,7 @@ unset(CONCURRENTQUEUE_EXTRA_INCLUDE_DIR)
 
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    # 16-byte DWCAS atomics (std::atomic<tagged_node>) require libatomic on GCC without -mcx16
+    # Fallback runtime atomics for non-x86_64/TSan builds (x86_64 release uses inline -mcx16 DWCAS)
     target_link_libraries(fast_task_dependencies INTERFACE atomic)
 
     #liburing

@@ -930,3 +930,94 @@ TEST(TcpShutdownDrainTest, ProcessExitRunsIoReactorShutdownDrainWithLiveOps) {
     );
 }
 #endif
+
+TEST(TcpShutdownDrainTest, MultiRestartAndHighConcurrencySaturationCleanlyDrains) {
+    for (int round = 0; round < 3; ++round) {
+        ft::scheduler::shut_down();
+        ft::scheduler::worker_pool_options gopts;
+        gopts.start_with_worker_per_core = false;
+        gopts.min_workers = 2;
+        gopts.max_workers = 4;
+        gopts.initial_workers = 2;
+        gopts.allow_driver_polling = true;
+        ft::scheduler::worker_pool::configure_global(gopts);
+
+        auto listener = tcp_listener::bind(address("127.0.0.1", 0));
+        ASSERT_TRUE(listener.has_value());
+        const uint16_t port = listener->local_address().port();
+
+        const int batch = 32;
+        std::atomic<int> accepted_ok{0};
+        std::atomic<int> client_ok{0};
+
+        auto srv = ft::task::create([&] {
+            for (int i = 0; i < batch; ++i) {
+                auto conn = listener->accept();
+                if (!conn.has_value())
+                    break;
+                ft::scheduler::start(ft::task::create([s = std::move(*conn), &accepted_ok]() mutable {
+                    uint8_t buf[64];
+                    int32_t n = s.recv(std::span<uint8_t>(buf, sizeof(buf)));
+                    if (n > 0) {
+                        int32_t sent = s.send(std::span<const uint8_t>(buf, static_cast<size_t>(n)));
+                        if (sent == n)
+                            accepted_ok.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    s.close();
+                }));
+            }
+        });
+        ft::scheduler::start(srv);
+
+        std::vector<ft::task> clients;
+        clients.reserve(static_cast<size_t>(batch));
+        for (int i = 0; i < batch; ++i) {
+            auto c = ft::task::create([&, i] {
+                auto sock = tcp_socket::connect(address("127.0.0.1", port));
+                if (!sock.has_value())
+                    return;
+                const uint8_t msg[8] = {'P', 'I', 'N', 'G', static_cast<uint8_t>(i & 0xFF), 1, 0, 1};
+                uint8_t reply[8]{};
+                if (sock->send(std::span<const uint8_t>(msg, sizeof(msg))) == static_cast<int32_t>(sizeof(msg)) &&
+                    sock->recv(std::span<uint8_t>(reply, sizeof(reply))) == static_cast<int32_t>(sizeof(reply)))
+                    client_ok.fetch_add(1, std::memory_order_relaxed);
+                sock->close();
+            });
+            ft::scheduler::start(c);
+            clients.push_back(std::move(c));
+        }
+
+        srv.await_task();
+        for (auto& c : clients)
+            c.await_task();
+        listener->close();
+
+        EXPECT_EQ(accepted_ok.load(), batch) << "round " << round;
+        EXPECT_EQ(client_ok.load(), batch) << "round " << round;
+    }
+
+    // Exercise >1200 concurrent reactor ops (saturates default 1024-SQE io_uring queue with 1 FD).
+    {
+        auto udp_rx = udp_socket::bind(address("127.0.0.1", 0));
+        ASSERT_TRUE(udp_rx.has_value());
+        constexpr int kOps = 1300;
+        struct pending_recv {
+            opaque_network_state st;
+            uint32_t bytes = 0;
+            address sender;
+            std::array<uint8_t, 16> buf{};
+            ft::task dummy = ft::task::create([] {});
+        };
+        std::vector<pending_recv> ops(kOps);
+        for (int i = 0; i < kOps; ++i) {
+            (void)udp_rx->enter_recv(ops[i].dummy, ops[i].st, ops[i].bytes, ops[i].buf, ops[i].sender);
+        }
+        udp_rx->close();
+        for (int i = 0; i < kOps; ++i) {
+            ops[i].st.release();
+        }
+    }
+
+    ft::scheduler::shut_down();
+    ft::scheduler::worker_pool::configure_global({});
+}

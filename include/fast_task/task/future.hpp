@@ -19,10 +19,15 @@
         #include "../coroutine/core.hpp"
     #endif
 namespace fast_task {
+    namespace detail {
+        struct future_access;
+    }
+
     template <class T>
     class future : public std::enable_shared_from_this<future<T>> {
         template <class U>
         friend class future;
+        friend struct detail::future_access;
 
         task task_;
         std::optional<T> result;
@@ -91,7 +96,7 @@ namespace fast_task {
 
         static std::shared_ptr<future> make_ready(const T& value) {
             std::shared_ptr<future> future_ = std::make_shared<future>();
-            future_->task_ = task::callback_dummy(nullptr, nullptr, nullptr, nullptr, nullptr);
+            future_->task_ = task::create(nullptr);
             future_->task_.end_dummy([](auto) {});
             future_->result = std::make_optional<T>(value);
             return future_;
@@ -99,7 +104,7 @@ namespace fast_task {
 
         static std::shared_ptr<future> make_ready(T&& value) {
             std::shared_ptr<future> future_ = std::make_shared<future>();
-            future_->task_ = task::callback_dummy(nullptr, nullptr, nullptr, nullptr, nullptr);
+            future_->task_ = task::create(nullptr);
             future_->task_.end_dummy([](auto) {});
             future_->result = std::make_optional<T>(std::move(value));
             return future_;
@@ -169,7 +174,7 @@ namespace fast_task {
 
         template <class Dur_resolution, class Dur_type>
         bool wait_for(std::chrono::duration<Dur_resolution, Dur_type> duration) {
-            return wait_until(fast_task::clock::now() + duration);
+            return wait_until(fast_task::deadline_after(duration));
         }
 
         bool wait_until(fast_task::time_point time) {
@@ -188,7 +193,7 @@ namespace fast_task {
 
         template <class Dur_resolution, class Dur_type>
         bool wait_for_no_except(std::chrono::duration<Dur_resolution, Dur_type> duration) {
-            return wait_until_no_except(fast_task::clock::now() + duration);
+            return wait_until_no_except(fast_task::deadline_after(duration));
         }
 
         bool wait_until_no_except(fast_task::time_point time) {
@@ -220,6 +225,7 @@ namespace fast_task {
     class FT_API future<void> : public std::enable_shared_from_this<future<void>> {
         template <class U>
         friend class future;
+        friend struct detail::future_access;
 
         task task_;
         std::exception_ptr ex_ptr;
@@ -313,7 +319,7 @@ namespace fast_task {
 
         template <class Dur_resolution, class Dur_type>
         bool wait_for(std::chrono::duration<Dur_resolution, Dur_type> duration) {
-            return wait_until(fast_task::clock::now() + duration);
+            return wait_until(fast_task::deadline_after(duration));
         }
 
         bool wait_until(fast_task::time_point time);
@@ -321,7 +327,7 @@ namespace fast_task {
 
         template <class Dur_resolution, class Dur_type>
         bool wait_for_no_except(std::chrono::duration<Dur_resolution, Dur_type> duration) {
-            return wait_until_no_except(fast_task::clock::now() + duration);
+            return wait_until_no_except(fast_task::deadline_after(duration));
         }
 
         bool wait_until_no_except(fast_task::time_point time);
@@ -858,6 +864,41 @@ namespace fast_task {
     [[nodiscard]] auto async(fast_task::queue& q, Fn&& fn, scheduler::worker_pool* pool = nullptr) {
         using R = std::invoke_result_t<std::decay_t<Fn>>;
         return future<R>::start(q, std::forward<Fn>(fn), pool);
+    }
+
+    namespace detail {
+        FT_API task make_manual_wait_task();
+
+        // Internal direct-completion hook used by I/O futures to avoid spawning a helper stackful task.
+        struct future_access {
+            template <class T>
+            static std::shared_ptr<future<T>> make_manual() {
+                auto fut = std::make_shared<future<T>>();
+                fut->task_ = make_manual_wait_task();
+                return fut;
+            }
+
+            template <class T, class V>
+            static void resolve_value(const std::shared_ptr<future<T>>& fut, V&& value) noexcept {
+                try {
+                    fut->result.emplace(std::forward<V>(value));
+                } catch (...) {
+                    fut->ex_ptr = std::current_exception();
+                }
+                fut->task_.end_dummy([](void*) {});
+            }
+
+            static void resolve_void(const std::shared_ptr<future<void>>& fut) noexcept {
+                fut->has_result = true;
+                fut->task_.end_dummy([](void*) {});
+            }
+
+            template <class T>
+            static void resolve_exception(const std::shared_ptr<future<T>>& fut, std::exception_ptr ex) noexcept {
+                fut->ex_ptr = std::move(ex);
+                fut->task_.end_dummy([](void*) {});
+            }
+        };
     }
 }
 #endif

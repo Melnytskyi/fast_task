@@ -34,7 +34,7 @@ namespace fast_task {
     // Slow path (empty/full) parks via fast_task::futex and supports enter_* & foreign coroutines.
     template <class T>
     class spsc_channel {
-        struct slot_t {
+        struct alignas(alignof(T) > 64 ? alignof(T) : 64) slot_t {
             alignas(T) std::byte storage[sizeof(T)];
 
             T* ptr() noexcept {

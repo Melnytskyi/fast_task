@@ -75,11 +75,11 @@ namespace fast_task {
             std::atomic<uint8_t> flags{0};
             std::atomic<uint8_t> llc{UINT8_MAX};
             std::atomic<uint8_t> occupied{0};
-            worker_counter_fields counters;
         };
         static_assert(!PadSlots || sizeof(slot_entry) == 64, "padded slot_entry must stay 64 bytes");
 
         slot_entry entries[MaxSlots]{};
+        worker_counter_slot counters[MaxSlots]{};
         std::atomic<uint32_t> active_indices[MaxSlots]{};
 
         std::atomic<uint32_t> active_count{0};
@@ -101,7 +101,7 @@ namespace fast_task {
         worker_counter_fields* slot_counters(uint32_t idx) noexcept {
             if (idx >= MaxSlots)
                 return nullptr;
-            return &entries[idx].counters;
+            return &counters[idx];
         }
 
         void store_slot_flags(uint32_t idx, uint8_t flags) noexcept {
@@ -123,7 +123,7 @@ namespace fast_task {
                     continue;
                 next_free_hint.store(idx + 1 >= MaxSlots ? 0 : idx + 1, std::memory_order_relaxed);
                 entries[idx].flags.store(0, std::memory_order_relaxed);
-                entries[idx].counters.local_nonempty.store(0, std::memory_order_relaxed);
+                counters[idx].local_nonempty.store(0, std::memory_order_relaxed);
                 entries[idx].llc.store(llc, std::memory_order_relaxed);
                 entries[idx].deque.store(deque, std::memory_order_release);
 
@@ -146,7 +146,7 @@ namespace fast_task {
                 return;
 
             entries[idx].flags.store(0, std::memory_order_relaxed);
-            entries[idx].counters.local_nonempty.store(0, std::memory_order_relaxed);
+            counters[idx].local_nonempty.store(0, std::memory_order_relaxed);
             entries[idx].llc.store(UINT8_MAX, std::memory_order_relaxed);
             lock.lock();
             const uint64_t seq = membership_seq.load(std::memory_order_relaxed);
@@ -217,7 +217,7 @@ namespace fast_task {
             if (attempts > n)
                 attempts = n;
 
-            const uint32_t start = rand.next() % n;
+            const uint32_t start = static_cast<uint32_t>((static_cast<uint64_t>(rand.next()) * n) >> 32);
             for (uint32_t i = 0; i < attempts; ++i) {
                 uint32_t pos = start + i;
                 if (pos >= n)

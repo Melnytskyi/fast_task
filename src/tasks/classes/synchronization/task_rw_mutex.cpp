@@ -10,6 +10,7 @@
 #include <fast_task/task.hpp>
 #include <tasks/core/execution/task_access.hpp>
 #include <tasks/core/runtime/debug_objects.hpp>
+#include <tasks/util/log.hpp>
 
 namespace fast_task {
     bool rw_mutex::read_probe(void* state_address, void*) noexcept {
@@ -109,13 +110,14 @@ namespace fast_task {
 
     rw_mutex::~rw_mutex() {
         FT_DEBUG_ONLY(unregister_object(this));
-        if ((values.state.load(std::memory_order_relaxed) & private_values::OWNERSHIP_MASK) != 0) {
-            assert(false && "Mutex destroyed while locked");
-            std::terminate();
-        }
         if (futex::has_waiters(&values.state)) {
+            fast_task::detail::log_emit(fast_task::log_level::error, "sync", "fast_task::rw_mutex destroyed while waited");
             assert(false && "Mutex destroyed while waited");
             std::terminate();
+        }
+        if ((values.state.load(std::memory_order_relaxed) & private_values::OWNERSHIP_MASK) != 0) {
+            fast_task::detail::log_emit(fast_task::log_level::error, "sync", "fast_task::rw_mutex destroyed while locked");
+            assert(false && "Mutex destroyed while locked");
         }
     }
 

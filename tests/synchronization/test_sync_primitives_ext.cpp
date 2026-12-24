@@ -528,3 +528,80 @@ TEST_F(SyncPrimitivesExtTest, EmptyOneshotReceiverAsyncMethodsSafe) {
     fast_task::scheduler::start(coro.get_task());
     coro->await_task();
 }
+
+TEST_F(SyncPrimitivesExtTest, BarrierArriveUpdateAndArriveAndDropReuse) {
+    std::atomic<int> phase_completions{0};
+    fast_task::barrier bar(4, [&]() noexcept {
+        phase_completions.fetch_add(1, std::memory_order_relaxed);
+    });
+
+    run_task([&] {
+        // Phase 1 (expected=4): arrive(2) + stay(1) + arrive_and_drop(1) completes phase 1 and drops expected to 3.
+        auto t_batch = fast_task::task::run([&] {
+            auto tok = bar.arrive(2);
+            bar.wait(tok);
+        });
+        auto t_drop = fast_task::task::run([&] {
+            bar.arrive_and_drop();
+        });
+        auto t_stay = fast_task::task::run([&] {
+            bar.arrive_and_wait();
+            // Phase 2 (expected=3): t_stay arrives 1, main arrives(5) which clamps rem<=delta safely to phase completion.
+            bar.arrive_and_wait();
+        });
+
+        t_batch.await_task();
+        t_drop.await_task();
+
+        auto tok2 = bar.arrive(2);
+        bar.wait(tok2);
+        t_stay.await_task();
+    });
+
+    EXPECT_EQ(phase_completions.load(), 2);
+
+    // Over-arrival update (update > rem) clamps safely to phase completion without unsigned underflow.
+    std::atomic<int> clamp_done{0};
+    fast_task::barrier bar_clamp(2, [&]() noexcept {
+        clamp_done.fetch_add(1, std::memory_order_relaxed);
+    });
+    auto ctok = bar_clamp.arrive(5);
+    bar_clamp.wait(ctok);
+    EXPECT_EQ(clamp_done.load(), 1);
+}
+
+TEST_F(SyncPrimitivesExtTest, ConditionVariableImmediateEnterWaitUntilReleasesPooledOverride) {
+    // Trigger immediate timeout in enter_unlock_and_wait_until after allocating cv_relock_override
+    // so the pool_delete_medium rollback path is exercised under ASan/TSan.
+    fast_task::mutex m;
+    fast_task::condition_variable cv;
+    auto coro = [](fast_task::mutex& mut, fast_task::condition_variable& cond) -> fast_task::task_coro<void> {
+        co_await mut.async_lock();
+        fast_task::unique_lock<fast_task::mutex> lk(mut, fast_task::adopt_lock);
+        for (int iter = 0; iter < 128; ++iter) {
+            const auto dl = fast_task::clock::now() + std::chrono::nanoseconds(1);
+            (void)co_await cond.async_wait_until(lk, dl);
+        }
+        co_return;
+    }(m, cv);
+    fast_task::scheduler::start(coro.get_task());
+    coro->await_task();
+}
+
+#ifdef NDEBUG
+TEST(CooperativeDestructorLogTest, ReleaseLockedDestructorWithoutWaitersLogsWithoutAbort) {
+    std::atomic<int> warnings{0};
+    auto log_cb = +[](fast_task::log_level lvl, const char*, const char*, void* udata) noexcept {
+        if (lvl >= fast_task::log_level::warning)
+            static_cast<std::atomic<int>*>(udata)->fetch_add(1, std::memory_order_relaxed);
+    };
+    fast_task::set_log_callback(log_cb, &warnings);
+    {
+        fast_task::mutex m;
+        ASSERT_TRUE(m.try_lock());
+        // Intentionally destroy m while locked with no active waiters.
+    }
+    fast_task::reset_log_callback();
+    EXPECT_GE(warnings.load(), 1);
+}
+#endif

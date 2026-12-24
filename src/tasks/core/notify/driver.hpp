@@ -19,6 +19,7 @@
 
 namespace fast_task {
     struct executors_local;
+    struct timer_node;
 
     struct alignas(hardware_destructive_interference_size) FT_API_LOCAL driver_context {
         // Line 1 (0..63): Driver ownership, handoff claim, active poll flag, handoff epoch
@@ -101,8 +102,10 @@ namespace fast_task {
     void FT_API_LOCAL notify_quiescence_waiters() noexcept;
 
     void FT_API_LOCAL startTimeController();
-    void FT_API_LOCAL makeTimeWait(fast_task::time_point t);
+    void FT_API_LOCAL makeTimeWait(fast_task::time_point t, timer_node* caller_node = nullptr);
     void FT_API_LOCAL makeTimeWait_extern(task, fast_task::time_point time_point);
+    void FT_API_LOCAL arm_scheduled_task_timer(const task& t, fast_task::time_point time_point, bool is_cold);
+    void FT_API_LOCAL cancel_and_free_task_timer(task_object& td) noexcept;
     void FT_API_LOCAL resetTimeWait();
 }
 

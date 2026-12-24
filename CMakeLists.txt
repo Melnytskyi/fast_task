@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 include(cmake/version.cmake)
-project(fast_task VERSION ${FAST_TASK_VERSION} LANGUAGES CXX)
+project(fast_task VERSION ${FAST_TASK_VERSION} LANGUAGES CXX C)
 
 include(GenerateExportHeader)
 include(FetchContent)

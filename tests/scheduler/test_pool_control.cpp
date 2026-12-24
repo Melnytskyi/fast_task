@@ -142,3 +142,86 @@ TEST(PoolControl, ShutDownLiftsPauseDuringDrain) {
     fast_task::scheduler::shut_down();
     EXPECT_TRUE(done.load());
 }
+
+TEST(PoolControl, AbortTasksOnShutdownDestroysQueuedNonSboPayloads) {
+    auto opts = control_options(1);
+    opts.abort_tasks_on_shutdown = true;
+
+    std::atomic<int> destroyed{0};
+    {
+        struct big_capture {
+            std::atomic<int>* count = nullptr;
+            char pad[96]{};
+            explicit big_capture(std::atomic<int>* c) : count(c) {}
+            big_capture(big_capture&& o) noexcept : count(std::exchange(o.count, nullptr)) {}
+            big_capture& operator=(big_capture&&) = delete;
+            ~big_capture() {
+                if (count)
+                    count->fetch_add(1, std::memory_order_acq_rel);
+            }
+        };
+
+        auto pool = fast_task::scheduler::worker_pool::create(opts);
+        wait_workers(pool, 1);
+        pool.pause();
+
+        for (int i = 0; i < 4; ++i) {
+            big_capture cap{&destroyed};
+            auto t = fast_task::task::create([c = std::move(cap)]() mutable {});
+            pool.post(t);
+        }
+        // Destroy pool without resuming; queued unstarted non-SBO tasks must finalize cleanly.
+    }
+
+    EXPECT_EQ(destroyed.load(std::memory_order_acquire), 4);
+    fast_task::scheduler::shut_down();
+}
+
+TEST(PoolControl, AbortTasksOnShutdownMarksCancelledAndNotifiesFutures) {
+    auto opts = control_options(1);
+    opts.abort_tasks_on_shutdown = true;
+
+    std::atomic<int> cancelled_cb{0};
+    struct cancel_track_state {
+        std::atomic<int>* cancelled = nullptr;
+    };
+    static const fast_task::task_vtable vt{
+        nullptr,
+        [](void* p) {
+            static_cast<cancel_track_state*>(p)->cancelled->fetch_add(1, std::memory_order_acq_rel);
+        },
+        [](void*) {},
+        nullptr,
+        nullptr,
+        false
+    };
+
+    auto [tracked_task, state_ptr] = fast_task::task::create_inplace<cancel_track_state>(&vt, false, false);
+    state_ptr->cancelled = &cancelled_cb;
+    fast_task::future_ptr<int> fut;
+
+    {
+        auto pool = fast_task::scheduler::worker_pool::create(opts);
+        wait_workers(pool, 1);
+        pool.pause();
+
+        pool.post(tracked_task);
+        fut = fast_task::future<int>::start([]() -> int { return 42; }, &pool);
+    }
+
+    EXPECT_EQ(cancelled_cb.load(std::memory_order_acquire), 1);
+    EXPECT_TRUE(tracked_task.is_ended());
+    EXPECT_TRUE(tracked_task.is_cancellation_requested());
+
+    bool saw_cancel_msg = false;
+    try {
+        (void)fut->get();
+    } catch (const std::runtime_error& e) {
+        saw_cancel_msg = std::string(e.what()).find("canceled") != std::string::npos;
+    }
+    EXPECT_TRUE(saw_cancel_msg);
+
+    fast_task::scheduler::clean_up();
+    fast_task::scheduler::local_clean_up();
+    fast_task::scheduler::shut_down();
+}

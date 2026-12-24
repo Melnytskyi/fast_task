@@ -9,6 +9,7 @@
 #include <tasks/core/execution/executors_local.hpp>
 #include <tasks/core/execution/task_access.hpp>
 #include <tasks/core/pool/router.hpp>
+#include <tasks/core/notify/driver.hpp>
 #include <tasks/core/runtime/debug_objects.hpp>
 #include <tasks/core/runtime/runtime.hpp>
 
@@ -47,7 +48,12 @@ namespace fast_task {
         uint64_t pending_single_cancels = 0;
         fast_task::time_point time_point{};
         std::unordered_set<size_t> canceled_tasks;
-        std::list<task> scheduled_tasks;
+        struct scheduled_entry {
+            size_t id = 0;
+            task timer_task;
+            bool cancel_via_notify = false;
+        };
+        std::list<scheduled_entry> scheduled_tasks;
         std::list<task> sleeping_tasks;
         bool shutdown = false;
 
@@ -143,6 +149,7 @@ namespace fast_task {
         if (!hh)
             return 0;
         std::list<task> to_wake;
+        std::list<task> to_cancel_notify;
         size_t res = 0;
         bool has_waiters = false;
         {
@@ -151,8 +158,13 @@ namespace fast_task {
                 return 0;
             res = hh->scheduled_tasks.size() + hh->sleeping_tasks.size() + hh->waiting_count.load(std::memory_order_acquire);
             // cancel async_wait registrations
-            for (auto& t : hh->scheduled_tasks)
-                hh->canceled_tasks.insert(t.get_id());
+            for (auto& e : hh->scheduled_tasks) {
+                hh->canceled_tasks.insert(e.id);
+                if (e.cancel_via_notify)
+                    to_cancel_notify.push_back(std::move(e.timer_task));
+                else
+                    to_wake.push_back(std::move(e.timer_task));
+            }
             hh->scheduled_tasks.clear();
             // collect sleeping tasks to wake outside spinlock
             for (auto& t : hh->sleeping_tasks) {
@@ -168,13 +180,17 @@ namespace fast_task {
         }
         if (has_waiters)
             futex::wake_on_address(&hh->wait_seq, &dt_release_waiter_bit, SIZE_MAX);
+        for (auto& t : to_cancel_notify)
+            t.notify_cancel();
         for (auto& t : to_wake) {
+            cancel_and_free_task_timer(get_data(t));
             bool should_transfer = false;
             {
                 auto& td = get_data(t);
                 uint64_t cur = td.control.load(std::memory_order_acquire);
                 for (;;) {
-                    if ((cur & static_cast<uint64_t>(task_object::state_f::time_end | task_object::state_f::awaked)) != 0) {
+                    if (td.is_ended() ||
+                        (cur & static_cast<uint64_t>(task_object::state_f::time_end | task_object::state_f::awaked)) != 0) {
                         should_transfer = false;
                         break;
                     }
@@ -195,6 +211,7 @@ namespace fast_task {
         if (!hh)
             return false;
         task wake_task;
+        task cancel_notify_task;
         bool wake_futex = false;
         bool return_true = false;
         {
@@ -234,17 +251,39 @@ namespace fast_task {
                         }
                     }
                     if (!return_true && !hh->scheduled_tasks.empty()) {
-                        hh->canceled_tasks.insert(hh->scheduled_tasks.front().get_id());
+                        auto e = std::move(hh->scheduled_tasks.front());
                         hh->scheduled_tasks.pop_front();
-                        return_true = true;
+                        hh->canceled_tasks.insert(e.id);
+                        if (e.cancel_via_notify) {
+                            cancel_notify_task = std::move(e.timer_task);
+                            return_true = true;
+                        } else {
+                            auto& td = get_data(e.timer_task);
+                            uint64_t cur = td.control.load(std::memory_order_acquire);
+                            for (;;) {
+                                if (td.is_ended() ||
+                                    (cur & static_cast<uint64_t>(task_object::state_f::time_end | task_object::state_f::awaked)) != 0)
+                                    break;
+                                const uint64_t next = cur | static_cast<uint64_t>(task_object::state_f::awaked);
+                                if (td.control.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                                    wake_task = std::move(e.timer_task);
+                                    break;
+                                }
+                            }
+                            return_true = true;
+                        }
                     }
                 }
             }
         }
         if (wake_futex)
             futex::wake_on_address(&hh->wait_seq, &dt_release_waiter_bit, 1);
-        if (wake_task)
+        if (cancel_notify_task)
+            cancel_notify_task.notify_cancel();
+        if (wake_task) {
+            cancel_and_free_task_timer(get_data(wake_task));
             transfer_task(std::move(wake_task));
+        }
         return return_true;
     }
 
@@ -259,13 +298,14 @@ namespace fast_task {
             scheduler::start(t);
         } else {
             auto timeout_time = hh->time_point;
-            hh->scheduled_tasks.push_back(t);
             auto timer_task = task::create([hh = holder(hh), t, timeout_time]() mutable {
                 bool should_start = false;
                 {
                     fast_task::unique_lock<native::spin_lock> lock(hh->no_race);
                     auto& st = hh->scheduled_tasks;
-                    auto sit = std::find(st.begin(), st.end(), t);
+                    auto sit = std::find_if(st.begin(), st.end(), [&](const handle::scheduled_entry& e) {
+                        return e.id == t.get_id();
+                    });
                     if (sit != st.end())
                         st.erase(sit);
                     auto& ct = hh->canceled_tasks;
@@ -279,6 +319,7 @@ namespace fast_task {
                 if (should_start)
                     scheduler::start(t);
             });
+            hh->scheduled_tasks.push_back(handle::scheduled_entry{t.get_id(), timer_task, true});
             lock.unlock();
             scheduler::schedule_until(std::move(timer_task), timeout_time);
         }
@@ -307,7 +348,9 @@ namespace fast_task {
                 auto curr_task = get_loc() ? get_loc()->curr_task : task{};
                 if (curr_task) {
                     auto& st = hh->scheduled_tasks;
-                    auto sit = std::find(st.begin(), st.end(), curr_task);
+                    auto sit = std::find_if(st.begin(), st.end(), [&](const handle::scheduled_entry& e) {
+                        return e.id == curr_task.get_id();
+                    });
                     if (sit != st.end())
                         st.erase(sit);
                 }
@@ -329,7 +372,7 @@ namespace fast_task {
             }
             callback(result);
         });
-        hh->scheduled_tasks.push_back(scheduled);
+        hh->scheduled_tasks.push_back(handle::scheduled_entry{scheduled.get_id(), scheduled, false});
         lock.unlock();
         scheduler::schedule_until(std::move(scheduled), timeout_time);
     }
@@ -343,6 +386,7 @@ namespace fast_task {
         if (!hh)
             return 0;
         std::list<task> to_wake;
+        std::list<task> to_cancel_notify;
         size_t count = 0;
         bool has_waiters = false;
         {
@@ -350,8 +394,13 @@ namespace fast_task {
             hh->time_point = point;
             hh->canceled_tasks.clear();
             count = hh->scheduled_tasks.size() + hh->sleeping_tasks.size() + hh->waiting_count.load(std::memory_order_acquire);
-            for (auto& t : hh->scheduled_tasks)
-                hh->canceled_tasks.insert(t.get_id());
+            for (auto& e : hh->scheduled_tasks) {
+                hh->canceled_tasks.insert(e.id);
+                if (e.cancel_via_notify)
+                    to_cancel_notify.push_back(std::move(e.timer_task));
+                else
+                    to_wake.push_back(std::move(e.timer_task));
+            }
             hh->scheduled_tasks.clear();
             for (auto& t : hh->sleeping_tasks) {
                 hh->canceled_tasks.insert(t.get_id());
@@ -365,13 +414,17 @@ namespace fast_task {
         }
         if (has_waiters)
             futex::wake_on_address(&hh->wait_seq, &dt_release_waiter_bit, SIZE_MAX);
+        for (auto& t : to_cancel_notify)
+            t.notify_cancel();
         for (auto& t : to_wake) {
+            cancel_and_free_task_timer(get_data(t));
             bool should_transfer = false;
             {
                 auto& td = get_data(t);
                 uint64_t cur = td.control.load(std::memory_order_acquire);
                 for (;;) {
-                    if ((cur & static_cast<uint64_t>(task_object::state_f::time_end | task_object::state_f::awaked)) != 0) {
+                    if (td.is_ended() ||
+                        (cur & static_cast<uint64_t>(task_object::state_f::time_end | task_object::state_f::awaked)) != 0) {
                         should_transfer = false;
                         break;
                     }

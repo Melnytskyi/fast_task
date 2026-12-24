@@ -116,6 +116,33 @@ namespace fast_task {
         }
 
         template <class Pred>
+        bool enter_wait(const task& task_obj, enter_state& st, Pred&& pred) noexcept {
+            for (;;) {
+                uint64_t snap = state.load(std::memory_order_seq_cst) & epoch_mask;
+                if (pred())
+                    return true;
+                if (!futex::enter_wait_on_address(task_obj, &state, &check_epoch_changed, st, &snap))
+                    return false;
+            }
+        }
+
+        template <class Pred>
+        bool enter_wait_until(const task& task_obj, enter_state& st, fast_task::time_point deadline, Pred&& pred) noexcept {
+            const bool bounded = deadline != fast_task::time_point::max() && !fast_task::is_no_deadline(deadline);
+            for (;;) {
+                uint64_t snap = state.load(std::memory_order_seq_cst) & epoch_mask;
+                if (pred())
+                    return true;
+                if (!futex::enter_wait_on_address_until(task_obj, &state, &check_epoch_changed, st, deadline, &snap))
+                    return false;
+                if (pred())
+                    return true;
+                if (fast_task::is_no_deadline(deadline) || (bounded && fast_task::clock::now() >= deadline))
+                    return true;
+            }
+        }
+
+        template <class Pred>
         bool wait_until(Pred&& pred, fast_task::time_point deadline) noexcept {
             const bool bounded = deadline != fast_task::time_point::max() && !fast_task::is_no_deadline(deadline);
             for (;;) {
@@ -137,7 +164,7 @@ namespace fast_task {
             DumpFn&& dump_fn,
             fast_task::duration warn_after = std::chrono::seconds(5)
         ) noexcept {
-            const auto first_warn = fast_task::clock::now() + warn_after;
+            const auto first_warn = fast_task::deadline_after(warn_after);
             bool warned = false;
             for (;;) {
                 uint64_t snap = state.load(std::memory_order_seq_cst) & epoch_mask;
