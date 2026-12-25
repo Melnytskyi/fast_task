@@ -57,6 +57,18 @@ namespace fast_task::io {
         detail::on_io_op_finished();
     }
 
+    struct iocp_options {
+        uint32_t concurrency_hint = 0;
+        uint16_t dequeue_batch_size = 64;
+        bool skip_completion_port_on_sync_success = true;
+        uint32_t shutdown_drain_timeout_ms = 2000;
+    };
+
+    namespace detail {
+        io_backend* create_iocp_reactor(const iocp_options& opts);
+    }
+
+    bool iocp_skip_completion_on_sync_success() noexcept;
     bool register_handle(HANDLE hFile, void* data);
     void unregister_handle(HANDLE hFile) noexcept;
     bool post_work(io_request* overlapped, size_t completion_key, DWORD dwBytesTransferred = 0);

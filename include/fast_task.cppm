@@ -185,6 +185,24 @@ export namespace fast_task::scheduler {
     using ::fast_task::scheduler::preemption_enabled;
 }
 
+export namespace fast_task::scheduler::io {
+    using ::fast_task::scheduler::io::active_backend;
+    using ::fast_task::scheduler::io::c_result;
+    using ::fast_task::scheduler::io::configure;
+    using ::fast_task::scheduler::io::current_backend;
+    using ::fast_task::scheduler::io::polling_mode;
+}
+
+export namespace fast_task::scheduler::io::backend {
+    using ::fast_task::scheduler::io::backend::automatic;
+    using ::fast_task::scheduler::io::backend::disabled;
+    using ::fast_task::scheduler::io::backend::epoll;
+    using ::fast_task::scheduler::io::backend::epoll_file_mode;
+    using ::fast_task::scheduler::io::backend::io_uring;
+    using ::fast_task::scheduler::io::backend::iocp;
+    using ::fast_task::scheduler::io::backend::uring_mode;
+}
+
 
 export namespace fast_task::this_task {
     using ::fast_task::this_task::async_sleep_for;

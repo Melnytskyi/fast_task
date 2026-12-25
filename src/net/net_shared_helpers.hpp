@@ -1,0 +1,97 @@
+// Copyright Danyil Melnytskyi 2022-Present
+//
+// Distributed under the Boost Software License, Version 1.0.
+// (See accompanying file LICENSE or copy at
+// http://www.boost.org/LICENSE_1_0.txt)
+
+#ifndef SRC_NET_SHARED_HELPERS
+#define SRC_NET_SHARED_HELPERS
+
+#include <cstdint>
+
+#include <fast_task/task.hpp>
+#include <tasks/core/execution/context_switch.hpp>
+#include <tasks/core/execution/executors_local.hpp>
+#include <tasks/core/runtime/allocators.hpp>
+#include <tasks/core/runtime/runtime.hpp>
+
+namespace fast_task::net::detail {
+    template <class WaiterT>
+    struct sync_waiter_scope_impl {
+        WaiterT*& slot;
+        WaiterT* prev;
+
+        sync_waiter_scope_impl(WaiterT*& tls_slot, WaiterT* w) noexcept : slot(tls_slot), prev(tls_slot) {
+            slot = w;
+        }
+
+        ~sync_waiter_scope_impl() noexcept {
+            slot = prev;
+        }
+
+        sync_waiter_scope_impl(const sync_waiter_scope_impl&) = delete;
+        sync_waiter_scope_impl& operator=(const sync_waiter_scope_impl&) = delete;
+    };
+
+    template <class WaiterT, class WaitFn, class EnterFn>
+    inline void wait_sync_net_op_impl(WaiterT*& tls_slot, WaitFn&& wait_fn, EnterFn&& enter_fn) {
+        auto* loc = get_loc();
+        if (loc && loc->is_task_thread) {
+            if (!enter_fn(loc->curr_task))
+                swapCtx();
+        } else {
+            WaiterT w;
+            bool ready = false;
+            {
+                sync_waiter_scope_impl<WaiterT> scope(tls_slot, &w);
+                ready = enter_fn(task{});
+            }
+            if (!ready)
+                wait_fn(w);
+        }
+    }
+
+    // Four-tier allocation policy shared by Linux iovec[] and Windows WSABUF[]:
+    //   tier 0: caller inline stack/state buffer
+    //   tier 1: exec_128_allocator
+    //   tier 2: medium_256_allocator
+    //   tier 3: heap new ElemT[count]
+    template <class ElemT>
+    inline ElemT* alloc_tier_array(size_t count, size_t inline_cap, ElemT* inline_buf, uint8_t& tier) {
+        if (count <= inline_cap) {
+            tier = 0;
+            return inline_buf;
+        }
+        const size_t bytes = count * sizeof(ElemT);
+        if (bytes <= exec_128_allocator::block_size - sizeof(uint16_t)) {
+            tier = 1;
+            return static_cast<ElemT*>(alloc_pool_128());
+        }
+        if (bytes <= medium_256_allocator::block_size - sizeof(uint16_t)) {
+            tier = 2;
+            return static_cast<ElemT*>(alloc_pool_256());
+        }
+        tier = 3;
+        return new ElemT[count];
+    }
+
+    template <class ElemT>
+    inline void free_tier_array(ElemT*& ptr, uint8_t& tier) noexcept {
+        if (tier == 0 || !ptr) {
+            tier = 0;
+            return;
+        }
+        ElemT* p = ptr;
+        const uint8_t t = tier;
+        ptr = nullptr;
+        tier = 0;
+        if (t == 1)
+            free_pool_128(p);
+        else if (t == 2)
+            free_pool_256(p);
+        else
+            delete[] p;
+    }
+}
+
+#endif /* SRC_NET_SHARED_HELPERS */

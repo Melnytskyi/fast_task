@@ -5,6 +5,7 @@
 // http://www.boost.org/LICENSE_1_0.txt)
 
 #include "benchmark_helpers.hpp"
+#include <cstdlib>
 #include <cstring>
 #include <fast_task/coroutine.hpp>
 #include <fast_task/file.hpp>
@@ -13,14 +14,21 @@
 #include <filesystem>
 #include <thread>
 #include <vector>
+#ifndef _WIN32
+    #include <fcntl.h>
+    #include <unistd.h>
+#endif
 
 namespace fs = std::filesystem;
 
 struct bench_io_env {
     fs::path dir;
 
-    bench_io_env()
-        : dir(fs::temp_directory_path() / ("fast_task_io_bench_" + std::to_string(rand()))) {
+    bench_io_env() {
+        fs::path base = fs::temp_directory_path();
+        if (const char* override_dir = std::getenv("FAST_TASK_BENCH_DIR"); override_dir && *override_dir)
+            base = override_dir;
+        dir = base / ("fast_task_io_bench_" + std::to_string(rand()));
         fs::create_directories(dir);
     }
 
@@ -189,6 +197,36 @@ namespace {
         uint32_t await_resume() const noexcept { return bytes; }
     };
 }
+
+// --- Raw POSIX syscall baselines (apples-to-apples floor) ---
+#ifndef _WIN32
+BENCHMARK_IO(io_native_raw_pread, io_rw_scales, prepare_for_read) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    std::vector<uint8_t> buf(bench_block_size);
+    volatile uint64_t sum = 0;
+    for (uint64_t i = 0; i < scale; ++i) {
+        const off_t off = static_cast<off_t>((i % bench_blocks) * bench_block_size);
+        const ssize_t n = ::pread(fd, buf.data(), bench_block_size, off);
+        if (n > 0)
+            sum += static_cast<uint64_t>(n);
+    }
+    (void)sum;
+    ::close(fd);
+}
+
+BENCHMARK_IO(io_native_raw_open_read_close, io_read_scales, prepare_for_read) {
+    std::vector<uint8_t> buf(bench_block_size);
+    volatile uint64_t sum = 0;
+    for (uint64_t i = 0; i < scale; ++i) {
+        const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        const ssize_t n = ::pread(fd, buf.data(), bench_block_size, 0);
+        if (n > 0)
+            sum += static_cast<uint64_t>(n);
+        ::close(fd);
+    }
+    (void)sum;
+}
+#endif
 
 // --- Sync (pre-opened handle) ---
 BENCHMARK_IO(io_file_sync_read_os_thread, io_rw_scales, prepare_for_read) {
@@ -484,37 +522,91 @@ BENCHMARK_IO(io_file_lazy_coro_write, io_rw_scales, prepare_for_read) {
     fh.close();
 }
 
-// --- Concurrent / Batched File I/O (batch size = 32) ---
-BENCHMARK_IO(io_file_concurrent_make_read, io_conc_scales, prepare_for_read) {
+// --- Concurrent / Batched File I/O (exact op counting, standalone coroutine fns) ---
+namespace {
+    const scale_point io_multi_scales[] = {
+        {"16K", 16'384},
+        {"64K", 65'536},
+        {"256K", 262'144},
+    };
+
+    fast_task::task_coro<void> bench_file_lazy_read_worker(
+        fast_task::file::file_handle& fh,
+        size_t task_idx,
+        size_t num_tasks,
+        uint64_t iters,
+        std::atomic<uint64_t>& total
+    ) {
+        std::vector<uint8_t> buf(bench_block_size);
+        uint64_t local = 0;
+        for (uint64_t i = 0; i < iters; ++i) {
+            const uint64_t off = ((i * num_tasks + task_idx) % bench_blocks) * bench_block_size;
+            local += co_await fh.lazy_async_read_at(off, buf.data(), bench_block_size);
+        }
+        total.fetch_add(local, std::memory_order_relaxed);
+    }
+
+    fast_task::task_coro<void> bench_file_enter_read_worker(
+        fast_task::file::file_handle& fh,
+        size_t task_idx,
+        size_t num_tasks,
+        uint64_t iters,
+        std::atomic<uint64_t>& total
+    ) {
+        std::vector<uint8_t> buf(bench_block_size);
+        fast_task::file::opaque_file_state st{};
+        uint64_t local = 0;
+        for (uint64_t i = 0; i < iters; ++i) {
+            const uint64_t off = ((i * num_tasks + task_idx) % bench_blocks) * bench_block_size;
+            local += co_await bench_enter_read_aw{fh, st, off, buf};
+        }
+        total.fetch_add(local, std::memory_order_relaxed);
+    }
+
+    fast_task::task_coro<void> bench_file_make_read_batch_worker(
+        fast_task::file::file_handle& fh,
+        size_t worker_idx,
+        size_t batch_size,
+        uint64_t total_ops,
+        std::atomic<uint64_t>& total
+    ) {
+        std::vector<std::vector<uint8_t>> bufs(batch_size, std::vector<uint8_t>(bench_block_size));
+        std::vector<fast_task::file::io_operation<uint32_t>> ops;
+        ops.reserve(batch_size);
+        uint64_t local = 0;
+        uint64_t done = 0;
+        while (done < total_ops) {
+            const size_t n = static_cast<size_t>(std::min<uint64_t>(batch_size, total_ops - done));
+            ops.clear();
+            for (size_t k = 0; k < n; ++k) {
+                const uint64_t off = ((worker_idx * 17 + done + k) % bench_blocks) * bench_block_size;
+                ops.push_back(fh.make_read_at(off, bufs[k].data(), bench_block_size));
+            }
+            for (size_t k = 0; k < n; ++k)
+                local += co_await bench_op_u32_aw{ops[k]};
+            done += n;
+        }
+        total.fetch_add(local, std::memory_order_relaxed);
+    }
+}
+
+BENCHMARK_IO(io_file_concurrent_make_read, io_multi_scales, prepare_for_read) {
     static constexpr size_t batch_size = 32;
     auto fh = fast_task::file::file_handle::open(
         path,
         fast_task::file::open_mode::read,
         fast_task::file::on_open_action::open_exists
     );
-    auto coro = [&]() -> fast_task::task_coro<void> {
-        std::vector<std::vector<uint8_t>> bufs(batch_size, std::vector<uint8_t>(bench_block_size));
-        std::vector<fast_task::file::io_operation<uint32_t>> ops;
-        ops.reserve(batch_size);
-        volatile uint64_t sum = 0;
-        for (uint64_t b = 0; b < scale; ++b) {
-            ops.clear();
-            for (size_t k = 0; k < batch_size; ++k) {
-                const uint64_t off = ((b * batch_size + k) % bench_blocks) * bench_block_size;
-                ops.push_back(fh.make_read_at(off, bufs[k].data(), bench_block_size));
-            }
-            for (size_t k = 0; k < batch_size; ++k)
-                sum += co_await bench_op_u32_aw{ops[k]};
-        }
-        (void)sum;
-    };
-    auto c = coro();
+    std::atomic<uint64_t> total{0};
+    auto c = bench_file_make_read_batch_worker(fh, 0, batch_size, scale, total);
     fast_task::scheduler::start(c.get_task());
     c->await_task();
+    volatile uint64_t sink = total.load(std::memory_order_relaxed);
+    (void)sink;
     fh.close();
 }
 
-BENCHMARK_IO(io_file_concurrent_coro_read, io_conc_scales, prepare_for_read) {
+BENCHMARK_IO(io_file_concurrent_coro_read, io_multi_scales, prepare_for_read) {
     static constexpr size_t num_tasks = 32;
     auto fh = fast_task::file::file_handle::open(
         path,
@@ -524,17 +616,94 @@ BENCHMARK_IO(io_file_concurrent_coro_read, io_conc_scales, prepare_for_read) {
     std::vector<fast_task::task> tasks;
     tasks.reserve(num_tasks);
     std::atomic<uint64_t> total{0};
+    const uint64_t base = scale / num_tasks;
+    const uint64_t rem = scale % num_tasks;
     for (size_t k = 0; k < num_tasks; ++k) {
-        auto coro = [&, k]() -> fast_task::task_coro<void> {
-            std::vector<uint8_t> buf(bench_block_size);
-            uint64_t local = 0;
-            for (uint64_t i = 0; i < scale; ++i) {
-                const uint64_t off = ((i * num_tasks + k) % bench_blocks) * bench_block_size;
-                local += co_await fh.lazy_async_read_at(off, buf.data(), bench_block_size);
-            }
-            total.fetch_add(local, std::memory_order_relaxed);
-        };
-        auto c = coro();
+        const uint64_t iters = base + (k < rem ? 1 : 0);
+        if (iters == 0)
+            continue;
+        auto c = bench_file_lazy_read_worker(fh, k, num_tasks, iters, total);
+        tasks.push_back(c.get_task());
+        fast_task::scheduler::start(tasks.back());
+    }
+    fast_task::task::await_multiple(tasks, false);
+    volatile uint64_t sink = total.load(std::memory_order_relaxed);
+    (void)sink;
+    fh.close();
+}
+
+BENCHMARK_IO(io_file_multiworker_make_read_batch32, io_multi_scales, prepare_for_read) {
+    static constexpr size_t batch_size = 32;
+    const size_t num_workers = std::max<size_t>(2, std::thread::hardware_concurrency());
+    auto fh = fast_task::file::file_handle::open(
+        path,
+        fast_task::file::open_mode::read,
+        fast_task::file::on_open_action::open_exists
+    );
+    std::vector<fast_task::task> tasks;
+    tasks.reserve(num_workers);
+    std::atomic<uint64_t> total{0};
+    const uint64_t base = scale / num_workers;
+    const uint64_t rem = scale % num_workers;
+    for (size_t w = 0; w < num_workers; ++w) {
+        const uint64_t ops_w = base + (w < rem ? 1 : 0);
+        if (ops_w == 0)
+            continue;
+        auto c = bench_file_make_read_batch_worker(fh, w, batch_size, ops_w, total);
+        tasks.push_back(c.get_task());
+        fast_task::scheduler::start(tasks.back());
+    }
+    fast_task::task::await_multiple(tasks, false);
+    volatile uint64_t sink = total.load(std::memory_order_relaxed);
+    (void)sink;
+    fh.close();
+}
+
+BENCHMARK_IO(io_file_multiworker_lazy_coro_read, io_multi_scales, prepare_for_read) {
+    const size_t num_workers = std::max<size_t>(2, std::thread::hardware_concurrency());
+    const size_t num_tasks = num_workers * 32;
+    auto fh = fast_task::file::file_handle::open(
+        path,
+        fast_task::file::open_mode::read,
+        fast_task::file::on_open_action::open_exists
+    );
+    std::vector<fast_task::task> tasks;
+    tasks.reserve(num_tasks);
+    std::atomic<uint64_t> total{0};
+    const uint64_t base = scale / num_tasks;
+    const uint64_t rem = scale % num_tasks;
+    for (size_t k = 0; k < num_tasks; ++k) {
+        const uint64_t iters = base + (k < rem ? 1 : 0);
+        if (iters == 0)
+            continue;
+        auto c = bench_file_lazy_read_worker(fh, k, num_tasks, iters, total);
+        tasks.push_back(c.get_task());
+        fast_task::scheduler::start(tasks.back());
+    }
+    fast_task::task::await_multiple(tasks, false);
+    volatile uint64_t sink = total.load(std::memory_order_relaxed);
+    (void)sink;
+    fh.close();
+}
+
+BENCHMARK_IO(io_file_multiworker_enter_read_batch, io_multi_scales, prepare_for_read) {
+    const size_t num_workers = std::max<size_t>(2, std::thread::hardware_concurrency());
+    const size_t num_tasks = num_workers * 32;
+    auto fh = fast_task::file::file_handle::open(
+        path,
+        fast_task::file::open_mode::read,
+        fast_task::file::on_open_action::open_exists
+    );
+    std::vector<fast_task::task> tasks;
+    tasks.reserve(num_tasks);
+    std::atomic<uint64_t> total{0};
+    const uint64_t base = scale / num_tasks;
+    const uint64_t rem = scale % num_tasks;
+    for (size_t k = 0; k < num_tasks; ++k) {
+        const uint64_t iters = base + (k < rem ? 1 : 0);
+        if (iters == 0)
+            continue;
+        auto c = bench_file_enter_read_worker(fh, k, num_tasks, iters, total);
         tasks.push_back(c.get_task());
         fast_task::scheduler::start(tasks.back());
     }

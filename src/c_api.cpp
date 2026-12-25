@@ -421,17 +421,31 @@ namespace {
         return raw == 1 ? v1 : v0;
     }
 
+    // Single source of truth for scalar worker_pool_options fields shared between
+    // to_cpp_pool_opts() and ft_worker_pool_options_init() (P-19).
+#define FT_POOL_OPTION_SCALAR_FIELDS(X) \
+    X(min_workers, 1) \
+    X(max_workers, UINT16_MAX) \
+    X(initial_workers, 0) \
+    X(start_with_worker_per_core, true) \
+    X(fixed_workers, false) \
+    X(enable_counters, true) \
+    X(allow_driver_polling, true) \
+    X(abort_tasks_on_shutdown, false) \
+    X(allow_dormant_sharing, false) \
+    X(inherit_pool_on_spawn, false) \
+    X(allow_implicit_start, false) \
+    X(prevent_thread_naming, false)
+
     fast_task::scheduler::worker_pool_options to_cpp_pool_opts(const ft_worker_pool_options_t* o) {
         fast_task::scheduler::worker_pool_options res{};
         if (!o)
             return res;
         if (o->name)
             res.name = o->name;
-        res.min_workers = o->min_workers;
-        res.max_workers = o->max_workers;
-        res.initial_workers = o->initial_workers;
-        res.start_with_worker_per_core = o->start_with_worker_per_core;
-        res.fixed_workers = o->fixed_workers;
+#define FT_COPY_POOL_OPT(field, default_val) res.field = o->field;
+        FT_POOL_OPTION_SCALAR_FIELDS(FT_COPY_POOL_OPT)
+#undef FT_COPY_POOL_OPT
         res.queue = clamp_enum_2(
             static_cast<int>(o->queue),
             fast_task::scheduler::queue_policy::work_stealing_lifo,
@@ -452,13 +466,6 @@ namespace {
             fast_task::scheduler::worker_balancer::none,
             fast_task::scheduler::worker_balancer::hill_climb
         );
-        res.enable_counters = o->enable_counters;
-        res.allow_driver_polling = o->allow_driver_polling;
-        res.abort_tasks_on_shutdown = o->abort_tasks_on_shutdown;
-        res.allow_dormant_sharing = o->allow_dormant_sharing;
-        res.inherit_pool_on_spawn = o->inherit_pool_on_spawn;
-        res.allow_implicit_start = o->allow_implicit_start;
-        res.prevent_thread_naming = o->prevent_thread_naming;
         if (o->affinity_cpus && o->affinity_cpu_count > 0)
             res.affinity.cpus.assign(o->affinity_cpus, o->affinity_cpus + o->affinity_cpu_count);
         res.affinity.mode = clamp_enum_2(
@@ -1308,22 +1315,13 @@ void ft_worker_pool_options_init(ft_worker_pool_options_t* opts) {
     if (!opts)
         return;
     std::memset(opts, 0, sizeof(*opts));
-    opts->min_workers = 1;
-    opts->max_workers = UINT16_MAX;
-    opts->initial_workers = 0;
-    opts->start_with_worker_per_core = true;
-    opts->fixed_workers = false;
+#define FT_INIT_POOL_OPT(field, default_val) opts->field = (default_val);
+    FT_POOL_OPTION_SCALAR_FIELDS(FT_INIT_POOL_OPT)
+#undef FT_INIT_POOL_OPT
     opts->queue = FT_QUEUE_WORK_STEALING_LIFO;
     opts->idle = FT_IDLE_WAIT;
     opts->policy = FT_PREEMPT_ALLOW;
     opts->balancer = FT_BALANCER_NONE;
-    opts->enable_counters = true;
-    opts->allow_driver_polling = true;
-    opts->abort_tasks_on_shutdown = false;
-    opts->allow_dormant_sharing = false;
-    opts->inherit_pool_on_spawn = false;
-    opts->allow_implicit_start = false;
-    opts->prevent_thread_naming = false;
     opts->affinity_mode = FT_AFFINITY_MASK;
 }
 

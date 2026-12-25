@@ -898,6 +898,26 @@ namespace fast_task {
                 fut->ex_ptr = std::move(ex);
                 fut->task_.end_dummy([](void*) {});
             }
+
+            template <class T, class V>
+            static std::shared_ptr<future<T>> make_ready_value(V&& value) {
+                auto fut = make_manual<T>();
+                resolve_value(fut, std::forward<V>(value));
+                return fut;
+            }
+
+            static std::shared_ptr<future<void>> make_ready_void() {
+                auto fut = make_manual<void>();
+                resolve_void(fut);
+                return fut;
+            }
+
+            template <class T>
+            static std::shared_ptr<future<T>> make_ready_exception(std::exception_ptr ex) {
+                auto fut = make_manual<T>();
+                resolve_exception(fut, std::move(ex));
+                return fut;
+            }
         };
     }
 }

@@ -3,13 +3,17 @@
 #
 # Layers, low to high:
 #   0 base       hdi, thread_identity, allocators, debug_objects, futex_global,
-#                dormant_broker, preemption, cpu_relax, event, notifier
-#   1 pool       storage types, the ops table, the executor registry, the queue storage
-#   2 notify     the floating driver and the timer glue
-#   3 runtime    the singletons, the pool manager, stop-the-world, pool_wake
-#   4 execution  one task on one worker thread
+#                dormant_broker, preemption, cpu_relax, event, notifier, io_platform
+#   1 io         src/tasks/io/** (reactor interface, config, platform engines)
+#   2 pool       storage types, the ops table, the executor registry, the queue storage
+#   3 notify     the floating driver and the timer glue
+#   4 runtime    the singletons, the pool manager, stop-the-world, pool_wake
+#   5 execution  one task on one worker thread
 #
-# A file may include its own layer or any lower one (directly or transitively).
+# Note: src/tasks/io/linux/{worker_uring,linux_io_cancel}.hpp bridge into core
+# execution/runtime headers (bidirectional at the .hpp level for zero-overhead
+# inline waits), so tasks/io/ is checked for self-consistency without pulling
+# higher-layer core headers unless explicitly listed as bridge headers.
 
 set -u
 
@@ -17,6 +21,11 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$root" || exit 1
 
 awk '
+function is_io_bridge(p) {
+    return (p == "tasks/io/linux/linux_io_cancel.hpp" ||
+            p == "tasks/io/win/win_io_cancel.hpp")
+}
+
 function layer_of(p) {
     if (p == "tasks/core/runtime/hdi.hpp" ||
         p == "tasks/core/runtime/thread_identity.hpp" ||
@@ -28,7 +37,9 @@ function layer_of(p) {
         p == "tasks/core/execution/preemption.hpp" ||
         p == "tasks/util/cpu_relax.hpp" ||
         p == "tasks/core/notify/event.hpp" ||
-        p == "tasks/core/notify/notifier.hpp")
+        p == "tasks/core/notify/notifier.hpp" ||
+        p == "tasks/io/io_platform.hpp" ||
+        p == "tasks/io/worker_io.hpp")
         return 0
     if (p == "tasks/core/notify/pool_wake.hpp")
         return 3
@@ -40,6 +51,8 @@ function layer_of(p) {
         return 3
     if (p ~ /^tasks\/core\/execution\//)
         return 4
+    if (p ~ /^tasks\/io\//)
+        return is_io_bridge(p) ? -1 : 1
     return -1
 }
 

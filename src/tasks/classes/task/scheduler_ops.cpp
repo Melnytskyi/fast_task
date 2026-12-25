@@ -32,8 +32,8 @@ namespace fast_task::scheduler {
                     return false;
                 if (!glob.timing.wheel.empty())
                     return false;
-                if (io::io_reactor::has_active_or_pending_io() ||
-                    io::io_reactor::has_active_callbacks())
+                if (fast_task::io::io_reactor::has_active_or_pending_io() ||
+                    fast_task::io::io_reactor::has_active_callbacks())
                     return false;
                 if (glob.no_tasks.active_await_end_tasks.load(std::memory_order_acquire) != 0)
                     return false;
@@ -57,8 +57,8 @@ namespace fast_task::scheduler {
                     return false;
                 if (!glob.timing.wheel.empty())
                     return false;
-                if (io::io_reactor::has_active_or_pending_io() ||
-                    io::io_reactor::has_active_callbacks())
+                if (fast_task::io::io_reactor::has_active_or_pending_io() ||
+                    fast_task::io::io_reactor::has_active_callbacks())
                     return false;
                 if (glob.no_tasks.active_await_end_tasks.load(std::memory_order_acquire) != 0)
                     return false;
@@ -103,8 +103,8 @@ namespace fast_task::scheduler {
                     return false;
                 if (!glob.timing.wheel.empty())
                     return false;
-                if (io::io_reactor::has_active_or_pending_io() ||
-                    io::io_reactor::has_active_callbacks())
+                if (fast_task::io::io_reactor::has_active_or_pending_io() ||
+                    fast_task::io::io_reactor::has_active_callbacks())
                     return false;
 
                 for (uint16_t i = 0; i < pool_table_size; ++i) {
@@ -129,8 +129,8 @@ namespace fast_task::scheduler {
                     return false;
                 if (!glob.timing.wheel.empty())
                     return false;
-                if (io::io_reactor::has_active_or_pending_io() ||
-                    io::io_reactor::has_active_callbacks())
+                if (fast_task::io::io_reactor::has_active_or_pending_io() ||
+                    fast_task::io::io_reactor::has_active_callbacks())
                     return false;
 
                 bool changed = false;
@@ -339,23 +339,16 @@ namespace fast_task::scheduler {
                     l.unlock();
                     const bool has_driver_items =
                         (glob.timing.enabled.load(std::memory_order_acquire) && !glob.timing.wheel.empty()) ||
-                        io::io_reactor::has_active_or_pending_io() ||
-                        io::io_reactor::has_active_callbacks() ||
-                        io::io_reactor::has_ready_work();
-                    if (has_driver_items && glob.driver.try_claim()) {
-                        {
-                            driver_context::lock_guard driver_guard(glob.driver, std::adopt_lock);
-                            glob.driver.poll(nullptr);
-                        }
-                        std::atomic_thread_fence(std::memory_order_seq_cst);
-                        if (glob.driver.driver_needed())
-                            glob.driver.handoff();
-                    }
+                        fast_task::io::io_reactor::has_active_or_pending_io() ||
+                        fast_task::io::io_reactor::has_active_callbacks() ||
+                        fast_task::io::io_reactor::has_ready_work();
+                    if (has_driver_items)
+                        (void)glob.driver.try_poll_once(nullptr, /*handoff_after=*/true);
                     if (!has_active_driver_worker() &&
                         ((glob.timing.enabled.load(std::memory_order_acquire) && !glob.timing.wheel.empty()) ||
-                         io::io_reactor::has_active_or_pending_io() ||
-                         io::io_reactor::has_active_callbacks() ||
-                         io::io_reactor::has_ready_work()))
+                         fast_task::io::io_reactor::has_active_or_pending_io() ||
+                         fast_task::io::io_reactor::has_active_callbacks() ||
+                         fast_task::io::io_reactor::has_ready_work()))
                         wait_no_tasks_epoch_until(seen_epoch, fast_task::deadline_after(std::chrono::milliseconds(1)));
                     else
                         wait_no_tasks_epoch(seen_epoch);

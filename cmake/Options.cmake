@@ -18,6 +18,7 @@ option(FAST_TASK_INCLUDE_THREAD_INTERRUPT_CODE "Allows the code to stop the thre
 unset(_ft_default_thread_interrupt)
 option(FAST_TASK_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
 option(FAST_TASK_NATIVE_ARCH "Enable host-specific ISA optimizations (-march=native / AVX2)" OFF)
+option(FAST_TASK_ENABLE_IPO "Enable Interprocedural Optimization (LTO) on static fast_task builds (always enabled for shared Release builds)" OFF)
 set(FAST_TASK_PGO "OFF" CACHE STRING "Profile-Guided Optimization mode: OFF, GENERATE, USE")
 set_property(CACHE FAST_TASK_PGO PROPERTY STRINGS "OFF" "GENERATE" "USE")
 set(FAST_TASK_PGO_DIR "${CMAKE_BINARY_DIR}/pgo-profiles" CACHE PATH "Directory for PGO profile data")

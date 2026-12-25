@@ -533,3 +533,379 @@ TEST_F(NetAsyncTest, CancelledAsyncRecvAndAcceptDrainCleanlyAcrossMultipleIterat
         }
     });
 }
+
+TEST_F(NetAsyncTest, OsThreadTcpPingPongIsResponsive) {
+    auto listener = tcp_listener::bind(address("127.0.0.1", 0));
+    ASSERT_TRUE(listener.has_value());
+    const uint16_t port = listener->local_address().port();
+
+    constexpr int kRounds = 100;
+    constexpr size_t kSize = 1024;
+    std::atomic<bool> ok{true};
+
+    std::thread server_thread([&] {
+        auto srv = listener->accept();
+        if (!srv.has_value()) {
+            std::cerr << "server accept failed\n";
+            ok.store(false, std::memory_order_relaxed);
+            return;
+        }
+        std::vector<uint8_t> buf(kSize);
+        for (int r = 0; r < kRounds; ++r) {
+            size_t got = 0;
+            while (got < kSize) {
+                int32_t n = srv->recv(std::span<uint8_t>{buf.data() + got, kSize - got});
+                if (n <= 0) {
+                    std::cerr << "server recv failed at round " << r << " got=" << got << " n=" << n << "\n";
+                    ok.store(false, std::memory_order_relaxed);
+                    return;
+                }
+                got += static_cast<size_t>(n);
+            }
+            size_t sent = 0;
+            while (sent < kSize) {
+                int32_t n = srv->send(std::span<const uint8_t>{buf.data() + sent, kSize - sent});
+                if (n <= 0) {
+                    std::cerr << "server send failed at round " << r << " sent=" << sent << " n=" << n << "\n";
+                    ok.store(false, std::memory_order_relaxed);
+                    return;
+                }
+                sent += static_cast<size_t>(n);
+            }
+        }
+        srv->close();
+    });
+
+    auto cli = tcp_socket::connect(address("127.0.0.1", port));
+    ASSERT_TRUE(cli.has_value());
+    std::vector<uint8_t> tx(kSize, 0xAB);
+    std::vector<uint8_t> rx(kSize, 0);
+
+    bool cli_ok = true;
+    const auto start = std::chrono::steady_clock::now();
+    for (int r = 0; r < kRounds && cli_ok; ++r) {
+        size_t sent = 0;
+        while (sent < kSize) {
+            int32_t n = cli->send(std::span<const uint8_t>{tx.data() + sent, kSize - sent});
+            if (n <= 0) {
+                std::cerr << "client send failed at round " << r << " sent=" << sent << " n=" << n << "\n";
+                cli_ok = false;
+                break;
+            }
+            sent += static_cast<size_t>(n);
+        }
+        size_t got = 0;
+        while (got < kSize && cli_ok) {
+            int32_t n = cli->recv(std::span<uint8_t>{rx.data() + got, kSize - got});
+            if (n <= 0) {
+                std::cerr << "client recv failed at round " << r << " got=" << got << " n=" << n << "\n";
+                cli_ok = false;
+                break;
+            }
+            got += static_cast<size_t>(n);
+        }
+    }
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - start
+    ).count();
+
+    cli->close();
+    server_thread.join();
+    listener->close();
+    EXPECT_TRUE(cli_ok);
+    EXPECT_TRUE(ok.load());
+    EXPECT_LT(elapsed_ms, 500) << "OS-thread TCP ping-pong stalled: " << elapsed_ms << " ms for " << kRounds << " rounds";
+}
+
+TEST_F(NetAsyncTest, CrossWorkerTaskCancellationOnWorkerUring) {
+    ft::scheduler::worker_pool_options opts;
+    opts.min_workers = 1;
+    opts.max_workers = 1;
+    opts.initial_workers = 1;
+    opts.fixed_workers = true;
+    opts.start_with_worker_per_core = false;
+
+    ft::scheduler::worker_pool pool_a(opts);
+    ft::scheduler::worker_pool pool_b(opts);
+
+    auto listener = tcp_listener::bind(address("127.0.0.1", 0));
+    ASSERT_TRUE(listener.has_value());
+    const uint16_t port = listener->local_address().port();
+
+    std::optional<tcp_socket> cli;
+    std::optional<tcp_socket> srv;
+    run_task([&] {
+        auto ct = ft::task::create([&] { cli = tcp_socket::connect(address("127.0.0.1", port)); });
+        ft::scheduler::start(ct);
+        srv = listener->accept();
+        ct.await_task();
+    });
+    ASSERT_TRUE(cli.has_value());
+    ASSERT_TRUE(srv.has_value());
+
+    for (int iter = 0; iter < 16; ++iter) {
+        opaque_network_state st;
+        int32_t bytes_read = 0;
+        std::array<uint8_t, 64> buf{};
+        std::atomic<bool> armed{false};
+        auto dummy = ft::task::create([] {});
+
+        auto post_on_a = ft::task::create([&] {
+            ASSERT_FALSE(srv->enter_recv(dummy, st, bytes_read, std::span(buf)));
+            armed.store(true, std::memory_order_release);
+        });
+        pool_a.post(post_on_a);
+        post_on_a.await_task();
+        ASSERT_TRUE(armed.load(std::memory_order_acquire));
+
+        auto cancel_on_b = ft::task::create([&] {
+            st.release();
+        });
+        pool_b.post(cancel_on_b);
+        cancel_on_b.await_task();
+    }
+
+    cli->close();
+    srv->close();
+    listener->close();
+}
+
+TEST_F(NetAsyncTest, DestroyWorkerPoolWithInFlightAcceptAndRecvMigratesToGlobal) {
+    auto listener = tcp_listener::bind(address("127.0.0.1", 0));
+    ASSERT_TRUE(listener.has_value());
+    const uint16_t port = listener->local_address().port();
+
+    auto peer_listener = tcp_listener::bind(address("127.0.0.1", 0));
+    ASSERT_TRUE(peer_listener.has_value());
+    const uint16_t peer_port = peer_listener->local_address().port();
+
+    std::optional<tcp_socket> cli_for_recv;
+    std::optional<tcp_socket> srv_for_recv;
+    run_task([&] {
+        auto ct = ft::task::create([&] { cli_for_recv = tcp_socket::connect(address("127.0.0.1", peer_port)); });
+        ft::scheduler::start(ct);
+        srv_for_recv = peer_listener->accept();
+        ct.await_task();
+    });
+    ASSERT_TRUE(cli_for_recv.has_value());
+    ASSERT_TRUE(srv_for_recv.has_value());
+
+    std::atomic<bool> accept_started{false};
+    std::atomic<bool> recv_started{false};
+    std::atomic<bool> accept_ok{false};
+    std::atomic<bool> recv_ok{false};
+    std::string recv_payload;
+
+    auto accept_task = ft::task::create([&] {
+        accept_started.store(true, std::memory_order_release);
+        auto conn = listener->accept();
+        if (conn.has_value()) {
+            accept_ok.store(true, std::memory_order_release);
+            conn->close();
+        }
+    });
+    auto recv_task = ft::task::create([&] {
+        recv_started.store(true, std::memory_order_release);
+        std::array<uint8_t, 64> buf{};
+        const int32_t n = srv_for_recv->recv(std::span(buf));
+        if (n > 0) {
+            recv_payload.assign(reinterpret_cast<const char*>(buf.data()), static_cast<size_t>(n));
+            recv_ok.store(true, std::memory_order_release);
+        }
+    });
+
+    {
+        ft::scheduler::worker_pool_options opts;
+        opts.min_workers = 1;
+        opts.max_workers = 1;
+        opts.initial_workers = 1;
+        opts.fixed_workers = true;
+        opts.start_with_worker_per_core = false;
+        ft::scheduler::worker_pool temp_pool(opts);
+
+        temp_pool.post(accept_task);
+        temp_pool.post(recv_task);
+        while (!accept_started.load(std::memory_order_acquire) || !recv_started.load(std::memory_order_acquire))
+            std::this_thread::yield();
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        // Destroying temp_pool forces worker thread exit & migration of in-flight ops to Tier 2.
+    }
+
+    run_task([&] {
+        auto c = tcp_socket::connect(address("127.0.0.1", port));
+        ASSERT_TRUE(c.has_value());
+        c->close();
+        const std::string msg = "migrated_ok";
+        EXPECT_EQ(cli_for_recv->send(as_bytes(msg)), static_cast<int32_t>(msg.size()));
+    });
+
+    accept_task.await_task();
+    recv_task.await_task();
+    EXPECT_TRUE(accept_ok.load(std::memory_order_acquire));
+    EXPECT_TRUE(recv_ok.load(std::memory_order_acquire));
+    EXPECT_EQ(recv_payload, "migrated_ok");
+
+    cli_for_recv->close();
+    srv_for_recv->close();
+    peer_listener->close();
+    listener->close();
+}
+
+TEST_F(NetAsyncTest, ManualWorkerContextPollAndOsThreadFallbackToTier2) {
+    ft::scheduler::worker_pool_options opts;
+    opts.min_workers = 0;
+    opts.max_workers = 0;
+    opts.start_with_worker_per_core = false;
+    ft::scheduler::worker_pool host_pool(opts);
+
+    auto listener = tcp_listener::bind(address("127.0.0.1", 0));
+    ASSERT_TRUE(listener.has_value());
+    const uint16_t port = listener->local_address().port();
+
+    std::atomic<bool> done{false};
+    std::string received;
+
+    auto echo_task = ft::task::create([&] {
+        auto conn = listener->accept();
+        if (conn.has_value()) {
+            std::array<uint8_t, 64> buf{};
+            const int32_t n = conn->recv(std::span(buf));
+            if (n > 0)
+                received.assign(reinterpret_cast<const char*>(buf.data()), static_cast<size_t>(n));
+            conn->close();
+        }
+        done.store(true, std::memory_order_release);
+    });
+    host_pool.post(echo_task);
+
+    std::thread client_thread([port] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        auto cli = tcp_socket::connect(address("127.0.0.1", port));
+        ASSERT_TRUE(cli.has_value());
+        const std::string msg = "tier2_poll_ok";
+        EXPECT_EQ(cli->send(as_bytes(msg)), static_cast<int32_t>(msg.size()));
+        cli->close();
+    });
+
+    std::thread host_thread([&] {
+        ft::scheduler::worker_context ctx;
+        host_pool.join_pool(ctx);
+        while (!done.load(std::memory_order_acquire)) {
+            if (ctx.poll(1) == 0)
+                std::this_thread::yield();
+        }
+        host_pool.leave_pool(ctx);
+    });
+
+    host_thread.join();
+    client_thread.join();
+    echo_task.await_task();
+    listener->close();
+    EXPECT_EQ(received, "tier2_poll_ok");
+}
+
+TEST_F(NetAsyncTest, IoConfigAlreadyInUseAndDedicatedPollingModes) {
+    namespace sio = ft::scheduler::io;
+    struct restore_guard {
+        ~restore_guard() noexcept {
+            (void)sio::configure(sio::backend::automatic{});
+        }
+    } guard;
+
+    auto listener = tcp_listener::bind(address("127.0.0.1", 0));
+    ASSERT_TRUE(listener.has_value());
+    const uint16_t port = listener->local_address().port();
+
+    // Verify already_in_use while an async recv is in-flight.
+    std::optional<tcp_socket> cli;
+    std::optional<tcp_socket> srv;
+    run_task([&] {
+        auto ct = ft::task::create([&] { cli = tcp_socket::connect(address("127.0.0.1", port)); });
+        ft::scheduler::start(ct);
+        srv = listener->accept();
+        ct.await_task();
+    });
+    ASSERT_TRUE(cli.has_value());
+    ASSERT_TRUE(srv.has_value());
+
+    {
+        opaque_network_state st;
+        int32_t bytes_read = 0;
+        std::array<uint8_t, 64> buf{};
+        auto dummy = ft::task::create([] {});
+        ASSERT_FALSE(srv->enter_recv(dummy, st, bytes_read, std::span(buf)));
+        EXPECT_EQ(sio::configure(sio::backend::disabled{}), sio::c_result::already_in_use);
+#ifndef _WIN32
+        EXPECT_EQ(sio::configure(sio::backend::epoll{}), sio::c_result::already_in_use);
+#else
+        EXPECT_EQ(sio::configure(sio::backend::iocp{}), sio::c_result::already_in_use);
+#endif
+        st.release();
+    }
+
+    cli->close();
+    srv->close();
+    listener->close();
+
+    auto run_echo_check = [] {
+        auto l = tcp_listener::bind(address("127.0.0.1", 0));
+        ASSERT_TRUE(l.has_value());
+        const uint16_t p = l->local_address().port();
+        const std::string msg = "dedicated_echo";
+        std::string got;
+        run_task([&] {
+            auto server = ft::task::create([&] {
+                auto conn = l->accept();
+                ASSERT_TRUE(conn.has_value());
+                std::array<uint8_t, 64> buf{};
+                const int32_t n = conn->recv(std::span(buf));
+                if (n > 0)
+                    got.assign(reinterpret_cast<const char*>(buf.data()), static_cast<size_t>(n));
+                conn->close();
+            });
+            ft::scheduler::start(server);
+            auto c = tcp_socket::connect(address("127.0.0.1", p));
+            ASSERT_TRUE(c.has_value());
+            EXPECT_EQ(c->send(as_bytes(msg)), static_cast<int32_t>(msg.size()));
+            c->close();
+            server.await_task();
+        });
+        l->close();
+        EXPECT_EQ(got, msg);
+    };
+
+#ifndef _WIN32
+    auto wait_configure_ok = [](const auto& cfg) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        auto rc = sio::configure(cfg);
+        while (rc == sio::c_result::already_in_use && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+            rc = sio::configure(cfg);
+        }
+        return rc;
+    };
+    {
+        sio::backend::epoll cfg;
+        cfg.polling = sio::polling_mode::dedicated_threads;
+        cfg.poller_threads = 1;
+        ASSERT_EQ(wait_configure_ok(cfg), sio::c_result::ok);
+        run_echo_check();
+    }
+    {
+        sio::backend::io_uring cfg;
+        cfg.mode = sio::backend::uring_mode::shared_only;
+        cfg.polling = sio::polling_mode::dedicated_threads;
+        const auto rc = wait_configure_ok(cfg);
+        EXPECT_TRUE(rc == sio::c_result::ok || rc == sio::c_result::unsupported_backend);
+        run_echo_check();
+    }
+#else
+    {
+        sio::backend::iocp cfg;
+        cfg.polling = sio::polling_mode::dedicated_threads;
+        cfg.poller_threads = 1;
+        ASSERT_EQ(sio::configure(cfg), sio::c_result::ok);
+        run_echo_check();
+    }
+#endif
+}

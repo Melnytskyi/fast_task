@@ -8,6 +8,7 @@
 #define FAST_TASK_CORE_DRIVER
 
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
@@ -32,6 +33,7 @@ namespace fast_task {
         alignas(hardware_destructive_interference_size) std::atomic<bool> parked{false};
         std::atomic<uint16_t> parked_pool{UINT16_MAX};
         std::atomic<uint32_t> wake_token{0};
+        std::atomic<int> parked_wakeup_fd{-1};
 
         // Line 3 (128..191): Timer arm/park deadlines
         alignas(hardware_destructive_interference_size) std::atomic<uint64_t> parked_deadline_ticks{UINT64_MAX};
@@ -46,6 +48,28 @@ namespace fast_task {
 
         void unregister_driver_pool(uint8_t index) noexcept {
             driver_pools_mask[index >> 6].fetch_and(~(uint64_t(1) << (index & 63)), std::memory_order_seq_cst);
+        }
+
+        // Iterates over all registered non-global driver-polling pool slots (0..254),
+        // skipping `skip_idx` when < 255. Slot 255 (global) is masked off (bit 63 of word 3)
+        // because callers always handle the global pool explicitly last (C-03).
+        template <class Fn>
+        bool for_each_user_driver_pool(uint8_t skip_idx, Fn&& fn) const noexcept {
+            for (size_t w = 0; w < 4; ++w) {
+                uint64_t word = driver_pools_mask[w].load(std::memory_order_acquire);
+                if (w == 3)
+                    word &= ~(uint64_t(1) << 63);
+                while (word != 0) {
+                    const uint32_t bit = static_cast<uint32_t>(std::countr_zero(word));
+                    word &= (word - 1);
+                    const uint8_t idx = static_cast<uint8_t>(w * 64 + bit);
+                    if (idx == skip_idx)
+                        continue;
+                    if (fn(idx))
+                        return true;
+                }
+            }
+            return false;
         }
 
         bool driver_needed() const noexcept;
@@ -83,6 +107,7 @@ namespace fast_task {
         };
 
         void poll(executors_local* loc);
+        bool try_poll_once(executors_local* loc, bool handoff_after = false);
         void park_until(executors_local* loc, fast_task::time_point max_wait, uint32_t token_before, uint32_t work_epoch_before);
         void wake();
         void handoff();
@@ -99,7 +124,10 @@ namespace fast_task {
                   "driver_context must occupy 4 cache lines");
 
     void FT_API_LOCAL notify_driver_of_timer(uint64_t tick) noexcept;
-    void FT_API_LOCAL notify_quiescence_waiters() noexcept;
+    void FT_API_LOCAL notify_quiescence_waiters(bool wake_no_tasks, bool wake_pool_idle) noexcept;
+    inline void notify_quiescence_waiters() noexcept {
+        notify_quiescence_waiters(true, true);
+    }
 
     void FT_API_LOCAL startTimeController();
     void FT_API_LOCAL makeTimeWait(fast_task::time_point t, timer_node* caller_node = nullptr);

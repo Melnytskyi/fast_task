@@ -10,6 +10,7 @@
 #include <type_traits>
 
 #include <tasks/io/io_reactor.hpp>
+#include <tasks/io/worker_io.hpp>
 
 #include <tasks/core/execution/context_impl.hpp>
 #include <tasks/core/execution/executor_wake.hpp>
@@ -37,44 +38,64 @@ namespace fast_task {
             return static_cast<const StorageT&>(pool);
         }
 
-        template <class StorageT>
-        auto& executor_registry_of(const worker_pool_storage& base) noexcept {
-            if constexpr (StorageT::uses_global_registry)
-                return glob.pools.registry;
-            else
-                return const_cast<StorageT&>(storage_as<StorageT>(base)).registry_data;
+        template <registry_kind R>
+        pool_registry_base<R>& reg_as(worker_pool_storage& pool) noexcept {
+            return static_cast<pool_registry_base<R>&>(pool);
         }
 
-        template <class StorageT, bool IsGlobal>
+        template <registry_kind R>
+        const pool_registry_base<R>& reg_as(const worker_pool_storage& pool) noexcept {
+            return static_cast<const pool_registry_base<R>&>(pool);
+        }
+
+        template <scheduler::queue_policy Q, registry_kind R>
+        pool_layout_base<Q, R>& layout_as(worker_pool_storage& pool) noexcept {
+            return static_cast<pool_layout_base<Q, R>&>(pool);
+        }
+
+        template <scheduler::queue_policy Q, registry_kind R>
+        const pool_layout_base<Q, R>& layout_as(const worker_pool_storage& pool) noexcept {
+            return static_cast<const pool_layout_base<Q, R>&>(pool);
+        }
+
+        template <registry_kind R>
+        auto& executor_registry_of(const worker_pool_storage& base) noexcept {
+            if constexpr (R == registry_kind::global_slots)
+                return glob.pools.registry;
+            else
+                return const_cast<pool_registry_base<R>&>(reg_as<R>(base)).registry_data;
+        }
+
+        template <registry_kind R, bool HasReg>
         uint32_t exec_claim(worker_pool_storage& base, work_stealing_deque<task_object*>* deque, uint8_t llc) noexcept {
-            if constexpr (StorageT::has_registry)
-                return executor_registry_of<StorageT>(base).claim(deque, llc);
-            else if constexpr (IsGlobal) {
+            if constexpr (HasReg)
+                return executor_registry_of<R>(base).claim(deque, llc);
+            else if constexpr (R == registry_kind::global_slots) {
                 (void)base;
                 (void)deque;
                 return glob.pools.registry.claim(nullptr, llc);
             } else {
                 (void)deque;
                 (void)llc;
-                return storage_as<StorageT>(base).registry_data.claim();
+                return reg_as<R>(base).registry_data.claim();
             }
         }
 
-        template <class StorageT, bool IsGlobal>
+        template <registry_kind R, bool HasReg>
         void exec_release(worker_pool_storage& base, uint32_t idx) noexcept {
-            if constexpr (StorageT::has_registry)
-                executor_registry_of<StorageT>(base).release(idx);
-            else if constexpr (IsGlobal) {
+            if constexpr (HasReg)
+                executor_registry_of<R>(base).release(idx);
+            else if constexpr (R == registry_kind::global_slots) {
                 (void)base;
                 glob.pools.registry.release(idx);
             } else
-                storage_as<StorageT>(base).registry_data.release(idx);
+                reg_as<R>(base).registry_data.release(idx);
         }
 
-        template <class StorageT>
+        template <registry_kind R, bool HasReg>
         void exec_store_flags(worker_pool_storage& base, uint32_t idx, uint8_t flags) noexcept {
-            if constexpr (StorageT::has_registry)
-                executor_registry_of<StorageT>(base).store_slot_flags(idx, flags);
+            if constexpr (HasReg)
+                executor_registry_of<R>(base).store_slot_flags(idx, flags);
             else {
                 (void)base;
                 (void)idx;
@@ -82,22 +103,22 @@ namespace fast_task {
             }
         }
 
-        template <class StorageT, bool IsGlobal>
+        template <registry_kind R, bool HasReg>
         uint32_t exec_active(const worker_pool_storage& base) noexcept {
-            if constexpr (StorageT::has_registry)
-                return executor_registry_of<StorageT>(base).active();
-            else if constexpr (IsGlobal) {
+            if constexpr (HasReg)
+                return executor_registry_of<R>(base).active();
+            else if constexpr (R == registry_kind::global_slots) {
                 (void)base;
                 return glob.pools.registry.active();
             } else
-                return storage_as<StorageT>(base).registry_data.active();
+                return reg_as<R>(base).registry_data.active();
         }
 
-        template <class StorageT, bool IsGlobal>
+        template <registry_kind R, bool HasReg>
         bool exec_any_work(const worker_pool_storage& base) noexcept {
-            if constexpr (StorageT::has_registry) {
-                return executor_registry_of<StorageT>(base).any_work();
-            } else if constexpr (IsGlobal) {
+            if constexpr (HasReg) {
+                return executor_registry_of<R>(base).any_work();
+            } else if constexpr (R == registry_kind::global_slots) {
                 (void)base;
                 const auto& reg = glob.pools.registry;
                 const uint32_t n = reg.active_count.load(std::memory_order_acquire);
@@ -109,31 +130,31 @@ namespace fast_task {
                 }
                 return false;
             } else {
-                return storage_as<StorageT>(base).registry_data.any_local_nonempty();
+                return reg_as<R>(base).registry_data.any_local_nonempty();
             }
         }
 
-        template <class StorageT, bool IsGlobal>
+        template <registry_kind R>
         worker_counter_fields* exec_counter_slot(worker_pool_storage& base, uint32_t idx) noexcept {
-            if constexpr (StorageT::uses_global_registry || IsGlobal) {
+            if constexpr (R == registry_kind::global_slots) {
                 (void)base;
                 return glob.pools.registry.slot_counters(idx);
             } else {
-                return storage_as<StorageT>(base).registry_data.slot_counters(idx);
+                return reg_as<R>(base).registry_data.slot_counters(idx);
             }
         }
 
-        template <class StorageT, bool IsGlobal>
+        template <registry_kind R>
         constexpr uint32_t counter_max_slots() noexcept {
-            if constexpr (StorageT::uses_global_registry || IsGlobal)
+            if constexpr (R == registry_kind::global_slots)
                 return FT_MAX_EXECUTORS;
             else
                 return FT_BINDED_MAX_SLOTS;
         }
 
-        template <class StorageT, bool IsGlobal, class Fn>
+        template <registry_kind R, class Fn>
         void for_each_counter_slot(const worker_pool_storage& base, uint64_t& mem_seq_out, Fn&& fn) noexcept {
-            if constexpr (StorageT::uses_global_registry || IsGlobal) {
+            if constexpr (R == registry_kind::global_slots) {
                 const auto& reg = glob.pools.registry;
                 for (;;) {
                     const uint64_t m1 = reg.membership_seq.load(std::memory_order_acquire);
@@ -151,8 +172,8 @@ namespace fast_task {
                         return;
                     }
                 }
-            } else if constexpr (StorageT::uses_local_registry) {
-                const auto& reg = storage_as<StorageT>(base).registry_data;
+            } else if constexpr (R == registry_kind::local_reg) {
+                const auto& reg = reg_as<R>(base).registry_data;
                 for (;;) {
                     const uint64_t m1 = reg.membership_seq.load(std::memory_order_acquire);
                     if ((m1 & 1u) != 0)
@@ -170,7 +191,7 @@ namespace fast_task {
                     }
                 }
             } else {
-                const auto& bank = storage_as<StorageT>(base).registry_data;
+                const auto& bank = reg_as<R>(base).registry_data;
                 for (;;) {
                     const uint64_t m1 = bank.membership_seq.load(std::memory_order_acquire);
                     if ((m1 & 1u) != 0)
@@ -233,7 +254,7 @@ namespace fast_task {
             }
         };
 
-        template <class StorageT, bool IsGlobal, uint32_t MaxSlots>
+        template <registry_kind R, uint32_t MaxSlots>
         void sample_exec(const worker_pool_storage& base, exec_snapshot<MaxSlots>& out) noexcept {
             for (;;) {
                 const uint64_t f1 = base.runtime.fold_seq.load(std::memory_order_acquire);
@@ -248,7 +269,7 @@ namespace fast_task {
                 }
                 uint32_t cnt = 0;
                 uint64_t m_seq = 0;
-                for_each_counter_slot<StorageT, IsGlobal>(base, m_seq, [&](uint32_t idx, const worker_counter_fields& f) noexcept {
+                for_each_counter_slot<R>(base, m_seq, [&](uint32_t idx, const worker_counter_fields& f) noexcept {
                     const uint64_t v = f.exec_packed.load(std::memory_order_acquire);
                     if (cnt < MaxSlots) {
                         out.slot_idx[cnt] = idx;
@@ -304,19 +325,19 @@ namespace fast_task {
             }
         };
 
-        template <class StorageT, bool IsGlobal, counter_mode C>
+        template <registry_kind R, counter_mode C>
         size_t counter_executing(const worker_pool_storage& base, int64_t threshold) noexcept {
             if constexpr (C == counter_mode::disabled) {
                 (void)base;
                 (void)threshold;
                 return 0;
             } else {
-                constexpr uint32_t max_slots = counter_max_slots<StorageT, IsGlobal>();
+                constexpr uint32_t max_slots = counter_max_slots<R>();
                 snapshot_holder<exec_snapshot<max_slots>> s1_h;
                 if (!s1_h)
                     return 0;
                 auto& s1 = s1_h.get();
-                sample_exec<StorageT, IsGlobal>(base, s1);
+                sample_exec<R>(base, s1);
                 if (s1.sum > threshold && s1.sum >= 0)
                     return static_cast<size_t>(s1.sum);
 
@@ -329,13 +350,13 @@ namespace fast_task {
                 constexpr unsigned max_retries = 64;
                 for (unsigned retries = 0; retries < max_retries; ++retries) {
                     std::atomic_thread_fence(std::memory_order_seq_cst);
-                    sample_exec<StorageT, IsGlobal>(base, s2);
+                    sample_exec<R>(base, s2);
                     if (s1.equals(s2)) {
                         if (s2.sum >= 0)
                             return static_cast<size_t>(s2.sum);
                         if (++negative_stable_spins >= max_negative_stable_spins) {
                             std::lock_guard<fast_task::native::spin_lock> fold_lk(base.runtime.counter_fold_lock);
-                            sample_exec<StorageT, IsGlobal>(base, s2);
+                            sample_exec<R>(base, s2);
                             if (s2.sum >= 0)
                                 return static_cast<size_t>(s2.sum);
                             return (threshold == 0) ? 1 : 0;
@@ -351,7 +372,7 @@ namespace fast_task {
                 }
                 {
                     std::lock_guard<fast_task::native::spin_lock> fold_lk(base.runtime.counter_fold_lock);
-                    sample_exec<StorageT, IsGlobal>(base, s2);
+                    sample_exec<R>(base, s2);
                     if (s2.sum >= 0)
                         return static_cast<size_t>(s2.sum);
                 }
@@ -359,7 +380,7 @@ namespace fast_task {
             }
         }
 
-        template <class StorageT, bool IsGlobal, counter_mode C>
+        template <registry_kind R, counter_mode C>
         uint32_t counter_in_run(const worker_pool_storage& base) noexcept {
             if constexpr (C == counter_mode::disabled) {
                 (void)base;
@@ -373,7 +394,7 @@ namespace fast_task {
                     for (size_t i = 0; i < worker_pool_runtime::external_shard_count; ++i)
                         sum += base.runtime.external_shards[i].in_run_delta.load(std::memory_order_acquire);
                     uint64_t m_seq = 0;
-                    for_each_counter_slot<StorageT, IsGlobal>(base, m_seq, [&](uint32_t, const worker_counter_fields& f) noexcept {
+                    for_each_counter_slot<R>(base, m_seq, [&](uint32_t, const worker_counter_fields& f) noexcept {
                         sum += f.in_run_delta.load(std::memory_order_acquire);
                     });
                     const uint64_t f2 = base.runtime.fold_seq.load(std::memory_order_acquire);
@@ -383,7 +404,7 @@ namespace fast_task {
             }
         }
 
-        template <class StorageT, bool IsGlobal, counter_mode C>
+        template <registry_kind R, counter_mode C>
         uint64_t counter_completed(const worker_pool_storage& base) noexcept {
             if constexpr (C == counter_mode::disabled) {
                 (void)base;
@@ -397,7 +418,7 @@ namespace fast_task {
                     for (size_t i = 0; i < worker_pool_runtime::external_shard_count; ++i)
                         sum += base.runtime.external_shards[i].completed.load(std::memory_order_acquire);
                     uint64_t m_seq = 0;
-                    for_each_counter_slot<StorageT, IsGlobal>(base, m_seq, [&](uint32_t, const worker_counter_fields& f) noexcept {
+                    for_each_counter_slot<R>(base, m_seq, [&](uint32_t, const worker_counter_fields& f) noexcept {
                         sum += f.completed.load(std::memory_order_acquire);
                     });
                     const uint64_t f2 = base.runtime.fold_seq.load(std::memory_order_acquire);
@@ -416,11 +437,11 @@ namespace fast_task {
             return h;
         }
 
-        template <class StorageT, bool IsGlobal>
+        template <registry_kind R>
         uint32_t counter_busy_count(const worker_pool_storage& base) noexcept {
             uint32_t busy = unpack_overflow_busy_count(base.runtime.overflow_busy_packed.load(std::memory_order_acquire));
             uint64_t m_seq = 0;
-            for_each_counter_slot<StorageT, IsGlobal>(base, m_seq, [&](uint32_t, const worker_counter_fields& f) noexcept {
+            for_each_counter_slot<R>(base, m_seq, [&](uint32_t, const worker_counter_fields& f) noexcept {
                 if (unpack_busy_flag(f.busy_packed.load(std::memory_order_acquire)))
                     ++busy;
             });
@@ -455,7 +476,7 @@ namespace fast_task {
             }
         };
 
-        template <class StorageT, bool IsGlobal, counter_mode C>
+        template <registry_kind R, counter_mode C>
         bool counter_quiescent_snapshot(const worker_pool_storage& base, uint64_t& token_out) noexcept {
             if constexpr (C == counter_mode::enabled) {
                 if (glob.driver.polling.load(std::memory_order_acquire) ||
@@ -463,14 +484,14 @@ namespace fast_task {
                     io::io_reactor::has_active_or_pending_io() ||
                     io::io_reactor::has_active_callbacks())
                     return false;
-                constexpr uint32_t max_slots = counter_max_slots<StorageT, IsGlobal>();
+                constexpr uint32_t max_slots = counter_max_slots<R>();
                 snapshot_holder<exec_snapshot<max_slots>> s1_h;
                 snapshot_holder<exec_snapshot<max_slots>> s2_h;
                 if (!s1_h || !s2_h)
                     return false;
                 auto& s1 = s1_h.get();
                 auto& s2 = s2_h.get();
-                sample_exec<StorageT, IsGlobal>(base, s1);
+                sample_exec<R>(base, s1);
                 if (s1.sum > 0)
                     return false;
 
@@ -487,7 +508,7 @@ namespace fast_task {
                         io::io_reactor::has_active_or_pending_io() ||
                         io::io_reactor::has_active_callbacks())
                         return false;
-                    sample_exec<StorageT, IsGlobal>(base, s2);
+                    sample_exec<R>(base, s2);
                     if (s1.equals(s2)) {
                         if (s2.sum == 0)
                             break;
@@ -495,7 +516,7 @@ namespace fast_task {
                             return false;
                         if (++negative_stable_spins >= max_negative_stable_spins) {
                             std::lock_guard<fast_task::native::spin_lock> fold_lk(base.runtime.counter_fold_lock);
-                            sample_exec<StorageT, IsGlobal>(base, s2);
+                            sample_exec<R>(base, s2);
                             if (s2.sum != 0)
                                 return false;
                             break;
@@ -509,7 +530,7 @@ namespace fast_task {
                     }
                     s1.copy_from(s2);
                 }
-                if (counter_in_run<StorageT, IsGlobal, C>(base) != 0)
+                if (counter_in_run<R, C>(base) != 0)
                     return false;
                 if (base.ops.queue.pending(base) != 0 || base.ops.executors.any_work(base))
                     return false;
@@ -527,7 +548,7 @@ namespace fast_task {
                 token_out = h;
                 return true;
             } else {
-                constexpr uint32_t max_slots = counter_max_slots<StorageT, IsGlobal>();
+                constexpr uint32_t max_slots = counter_max_slots<R>();
                 auto sample_busy = [&](busy_snapshot<max_slots>& out) noexcept -> bool {
                     const uint64_t ob = base.runtime.overflow_busy_packed.load(std::memory_order_acquire);
                     if (unpack_overflow_busy_count(ob) != 0)
@@ -535,7 +556,7 @@ namespace fast_task {
                     uint32_t cnt = 0;
                     bool any_busy = false;
                     uint64_t m_seq = 0;
-                    for_each_counter_slot<StorageT, IsGlobal>(base, m_seq, [&](uint32_t idx, const worker_counter_fields& f) noexcept {
+                    for_each_counter_slot<R>(base, m_seq, [&](uint32_t idx, const worker_counter_fields& f) noexcept {
                         const uint32_t bp = f.busy_packed.load(std::memory_order_acquire);
                         if (unpack_busy_flag(bp))
                             any_busy = true;
@@ -602,7 +623,7 @@ namespace fast_task {
             }
         }
 
-        template <class StorageT, bool IsGlobal, counter_mode C>
+        template <registry_kind R, counter_mode C>
         bool counter_quiescent_other_snapshot(
             const worker_pool_storage& base,
             uint32_t self_slot,
@@ -612,14 +633,14 @@ namespace fast_task {
             if constexpr (C == counter_mode::enabled) {
                 (void)self_slot;
                 (void)self_has_counter_slot;
-                constexpr uint32_t max_slots = counter_max_slots<StorageT, IsGlobal>();
+                constexpr uint32_t max_slots = counter_max_slots<R>();
                 snapshot_holder<exec_snapshot<max_slots>> s1_h;
                 snapshot_holder<exec_snapshot<max_slots>> s2_h;
                 if (!s1_h || !s2_h)
                     return false;
                 auto& s1 = s1_h.get();
                 auto& s2 = s2_h.get();
-                sample_exec<StorageT, IsGlobal>(base, s1);
+                sample_exec<R>(base, s1);
                 if (s1.sum > 1)
                     return false;
 
@@ -630,7 +651,7 @@ namespace fast_task {
                     if (++retries > max_retries)
                         return false;
                     std::atomic_thread_fence(std::memory_order_seq_cst);
-                    sample_exec<StorageT, IsGlobal>(base, s2);
+                    sample_exec<R>(base, s2);
                     if (s1.equals(s2)) {
                         if (s2.sum == 1)
                             break;
@@ -663,7 +684,7 @@ namespace fast_task {
                 token_out = h;
                 return true;
             } else {
-                constexpr uint32_t max_slots = counter_max_slots<StorageT, IsGlobal>();
+                constexpr uint32_t max_slots = counter_max_slots<R>();
                 auto sample_busy_other = [&](busy_snapshot<max_slots>& out) noexcept -> bool {
                     const uint64_t ob = base.runtime.overflow_busy_packed.load(std::memory_order_acquire);
                     const uint32_t ob_limit = self_has_counter_slot ? 0u : 1u;
@@ -672,7 +693,7 @@ namespace fast_task {
                     uint32_t cnt = 0;
                     bool any_busy = false;
                     uint64_t m_seq = 0;
-                    for_each_counter_slot<StorageT, IsGlobal>(base, m_seq, [&](uint32_t idx, const worker_counter_fields& f) noexcept {
+                    for_each_counter_slot<R>(base, m_seq, [&](uint32_t idx, const worker_counter_fields& f) noexcept {
                         if (self_has_counter_slot && idx == self_slot)
                             return;
                         const uint32_t bp = f.busy_packed.load(std::memory_order_acquire);
@@ -731,10 +752,10 @@ namespace fast_task {
             }
         }
 
-        template <class StorageT, bool IsGlobal, counter_mode C>
+        template <registry_kind R, counter_mode C>
         bool counter_quiescent(const worker_pool_storage& base) noexcept {
             uint64_t unused = 0;
-            return counter_quiescent_snapshot<StorageT, IsGlobal, C>(base, unused);
+            return counter_quiescent_snapshot<R, C>(base, unused);
         }
 
         inline bool pool_accepts_wake(const worker_pool_storage& pool) noexcept {
@@ -758,6 +779,8 @@ namespace fast_task {
                         return;
                 }
             }
+            if (pool.io_park.has_waiters() && pool.io_park.wake_one())
+                return;
             if constexpr (D == driver_mode::enabled)
                 wake_driver_if_parked(pool.pool_index);
         }
@@ -771,6 +794,8 @@ namespace fast_task {
                 if (worker_pool_storage::has_total_host_waiters(pool.load_host_waiters(std::memory_order_relaxed)))
                     pool.work_event.notify_all();
             }
+            if (pool.io_park.has_waiters())
+                pool.io_park.wake_all();
             if constexpr (D == driver_mode::enabled)
                 wake_driver_if_parked(pool.pool_index);
         }
@@ -805,7 +830,11 @@ namespace fast_task {
                     (loc->is_task_thread || loc->registry_slot != UINT32_MAX) &&
                     loc->local_tasks.emplace(raw)) {
                     mark_local_nonempty(loc, base);
-                    if ((loc->local_tasks.size() > 1 || loc->curr_task != nullptr || !loc->is_busy) &&
+                    // Suppress redundant cross-worker futex wake when this worker is actively
+                    // reaping its own local io_uring CQEs and will immediately run the task (F-3).
+                    const bool local_reap_only = loc->reaping_local_io && loc->curr_task == nullptr && loc->local_tasks.size() == 1;
+                    if (!local_reap_only &&
+                        (loc->local_tasks.size() > 1 || loc->curr_task != nullptr || !loc->is_busy) &&
                         pool_accepts_wake(pool))
                         pool_wake_work_for<P.idle, P.scale, P.driver>(pool);
                     return true;
@@ -836,18 +865,18 @@ namespace fast_task {
             return false;
         }
 
-        template <class StorageT>
+        template <registry_kind R>
         bool ws_requeue(worker_pool_storage& base, task_object* raw) noexcept {
-            auto& pool = storage_as<StorageT>(base);
+            auto& pool = layout_as<scheduler::queue_policy::work_stealing_lifo, R>(base);
             pool.queue_data.tasks.enqueue(raw);
             if (raw)
                 mark_global_queue_nonempty(pool);
             return true;
         }
 
-        template <class StorageT>
+        template <registry_kind R>
         bool ws_enqueue_cold(worker_pool_storage& base, task_object* raw) noexcept {
-            auto& pool = storage_as<StorageT>(base);
+            auto& pool = layout_as<scheduler::queue_policy::work_stealing_lifo, R>(base);
             pool.queue_data.cold_tasks.enqueue(raw);
             if (raw)
                 mark_global_queue_nonempty(pool);
@@ -868,8 +897,8 @@ namespace fast_task {
             return *std::launder(reinterpret_cast<task_consumer_token*>(loc->consumer_tokens[idx].bytes));
         }
 
-        template <class StorageT>
-        inline void ensure_pf_consumer_tokens(StorageT& pool, executors_local* loc) noexcept {
+        template <registry_kind R>
+        inline void ensure_pf_consumer_tokens(pool_layout_base<scheduler::queue_policy::priority_fifo, R>& pool, executors_local* loc) noexcept {
             const uint32_t tok = pool.slot_token();
             if (loc->consumer_token_slot != tok) {
                 for (size_t i = 0; i < priority_level_count; ++i)
@@ -879,10 +908,10 @@ namespace fast_task {
             }
         }
 
-        template <class StorageT, bool IsGlobal, counter_mode C>
+        template <registry_kind R, bool IsGlobal, counter_mode C>
         size_t ws_dequeue_bulk(worker_pool_storage& base, executors_local* loc, task_object** out, size_t max) noexcept {
             (void)loc;
-            auto& pool = storage_as<StorageT>(base);
+            auto& pool = layout_as<scheduler::queue_policy::work_stealing_lifo, R>(base);
             size_t count = pool.queue_data.tasks.try_dequeue_bulk(out, max);
             if constexpr (IsGlobal && C == counter_mode::enabled) {
                 if (count == 0 && can_be_scheduled_task_to_hot())
@@ -893,11 +922,11 @@ namespace fast_task {
             return count;
         }
 
-        template <class StorageT, bool IsGlobal, counter_mode C>
+        template <registry_kind R, bool IsGlobal, counter_mode C>
         bool ws_has_queued_work(const worker_pool_storage& base, const executors_local* loc) noexcept {
             if (loc && loc->local_tasks.size() != 0)
                 return true;
-            const auto& pool = storage_as<StorageT>(base);
+            const auto& pool = layout_as<scheduler::queue_policy::work_stealing_lifo, R>(base);
             if (pool.queue_data.tasks.size_approx() != 0)
                 return true;
             if constexpr (IsGlobal && C == counter_mode::enabled) {
@@ -907,12 +936,12 @@ namespace fast_task {
             return false;
         }
 
-        template <class StorageT, bool IsGlobal, counter_mode C>
+        template <registry_kind R, bool HasReg, bool IsGlobal, counter_mode C>
         bool ws_has_runnable_work(const worker_pool_storage& base, const executors_local* loc) noexcept {
-            if (ws_has_queued_work<StorageT, IsGlobal, C>(base, loc))
+            if (ws_has_queued_work<R, IsGlobal, C>(base, loc))
                 return true;
-            if constexpr (StorageT::has_registry)
-                return executor_registry_of<StorageT>(base).any_work();
+            if constexpr (HasReg)
+                return executor_registry_of<R>(base).any_work();
             else
                 return false;
         }
@@ -948,9 +977,9 @@ namespace fast_task {
             return false;
         }
 
-        template <class StorageT>
+        template <registry_kind R>
         bool pf_requeue(worker_pool_storage& base, task_object* raw) noexcept {
-            auto& pool = storage_as<StorageT>(base);
+            auto& pool = layout_as<scheduler::queue_policy::priority_fifo, R>(base);
             if (!raw) {
                 pool.queue_data.tasks[priority_level_count - 1].enqueue(nullptr);
             } else {
@@ -960,22 +989,22 @@ namespace fast_task {
             return true;
         }
 
-        template <class StorageT>
+        template <registry_kind R>
         bool pf_enqueue_cold(worker_pool_storage& base, task_object* raw) noexcept {
-            auto& pool = storage_as<StorageT>(base);
+            auto& pool = layout_as<scheduler::queue_policy::priority_fifo, R>(base);
             pool.queue_data.cold_tasks.enqueue(raw);
             if (raw)
                 mark_global_queue_nonempty(pool);
             return true;
         }
 
-        template <class StorageT, bool IsGlobal, counter_mode C>
+        template <registry_kind R, bool IsGlobal, counter_mode C>
         size_t pf_dequeue_bulk(worker_pool_storage& base, executors_local* loc, task_object** out, size_t max) noexcept {
-            auto& pool = storage_as<StorageT>(base);
+            auto& pool = layout_as<scheduler::queue_policy::priority_fifo, R>(base);
             if (max == 0)
                 return 0;
             if (loc) {
-                ensure_pf_consumer_tokens(pool, loc);
+                ensure_pf_consumer_tokens<R>(pool, loc);
                 for (size_t level = priority_level_count; level-- > 0;) {
                     task_object* raw = nullptr;
                     if (pool.queue_data.tasks[level].try_dequeue(token_at(loc, level), raw)) {
@@ -1015,11 +1044,11 @@ namespace fast_task {
             return 0;
         }
 
-        template <class StorageT, bool IsGlobal, counter_mode C>
+        template <registry_kind R, bool IsGlobal, counter_mode C>
         bool pf_has_queued_work(const worker_pool_storage& base, const executors_local* loc) noexcept {
             if (loc && loc->local_tasks.size() != 0)
                 return true;
-            const auto& pool = storage_as<StorageT>(base);
+            const auto& pool = layout_as<scheduler::queue_policy::priority_fifo, R>(base);
             for (size_t level = 0; level < priority_level_count; ++level) {
                 if (pool.queue_data.tasks[level].size_approx() != 0)
                     return true;
@@ -1031,9 +1060,10 @@ namespace fast_task {
             return false;
         }
 
-        template <class StorageT, bool IsGlobal, counter_mode C>
+        template <registry_kind R, bool HasReg, bool IsGlobal, counter_mode C>
         bool pf_has_runnable_work(const worker_pool_storage& base, const executors_local* loc) noexcept {
-            return pf_has_queued_work<StorageT, IsGlobal, C>(base, loc);
+            (void)sizeof(HasReg);
+            return pf_has_queued_work<R, IsGlobal, C>(base, loc);
         }
 
         constexpr unsigned spin_budget = 8192;
@@ -1102,7 +1132,8 @@ namespace fast_task {
 
             auto pred = [&base, loc] {
                 if (scheduler_stopping() ||
-                    base.runtime.stop_requested.load(std::memory_order_acquire))
+                    base.runtime.stop_requested.load(std::memory_order_acquire) ||
+                    io::worker_io::has_local_active_io(loc))
                     return true;
                 if constexpr (D == driver_mode::enabled) {
                     if (driver_claimable<std::memory_order_seq_cst>(loc))
@@ -1140,7 +1171,8 @@ namespace fast_task {
         bool busy_spin_until(worker_pool_storage& base, executors_local* loc, fast_task::time_point deadline) noexcept {
             for (unsigned bursts = 0;; ++bursts) {
                 if (scheduler_stopping() ||
-                    base.runtime.stop_requested.load(std::memory_order_acquire))
+                    base.runtime.stop_requested.load(std::memory_order_acquire) ||
+                    io::worker_io::has_local_active_io(loc))
                     return true;
                 if constexpr (S == worker_scale::dynamic) {
                     if (base.threads.surplus())
@@ -1151,7 +1183,8 @@ namespace fast_task {
                     auto pred = [&base, loc] {
                         if (scheduler_stopping() ||
                             base.runtime.stop_requested.load(std::memory_order_acquire) ||
-                            !base.runtime.paused.load(std::memory_order_acquire))
+                            !base.runtime.paused.load(std::memory_order_acquire) ||
+                            io::worker_io::has_local_active_io(loc))
                             return true;
                         if constexpr (D == driver_mode::enabled) {
                             if (loc && driver_claimable<std::memory_order_seq_cst>(loc) && glob.driver.driver_needed())
@@ -1172,7 +1205,7 @@ namespace fast_task {
                     if (driver_claimable<std::memory_order_acquire>(loc))
                         return true;
                 }
-                if (HasRunnable(base, loc))
+                if (io::worker_io::has_local_active_io(loc) || HasRunnable(base, loc))
                     return true;
 
                 for (unsigned i = 0; i < probe_burst; ++i)
@@ -1186,9 +1219,9 @@ namespace fast_task {
             }
         }
 
-        template <class StorageT>
+        template <registry_kind R>
         void ws_drain_all(worker_pool_storage& base, std::vector<task_object*>& out) noexcept {
-            auto& pool = storage_as<StorageT>(base);
+            auto& pool = layout_as<scheduler::queue_policy::work_stealing_lifo, R>(base);
             task_object* raw = nullptr;
             while (pool.queue_data.tasks.try_dequeue(raw)) {
                 if (raw)
@@ -1201,9 +1234,9 @@ namespace fast_task {
             pool.global_queue_nonempty.store(false, std::memory_order_relaxed);
         }
 
-        template <class StorageT>
+        template <registry_kind R>
         void pf_drain_all(worker_pool_storage& base, std::vector<task_object*>& out) noexcept {
-            auto& pool = storage_as<StorageT>(base);
+            auto& pool = layout_as<scheduler::queue_policy::priority_fifo, R>(base);
             task_object* raw = nullptr;
             for (auto& queue : pool.queue_data.tasks) {
                 while (queue.try_dequeue(raw)) {
@@ -1218,25 +1251,25 @@ namespace fast_task {
             pool.global_queue_nonempty.store(false, std::memory_order_relaxed);
         }
 
-        template <class StorageT>
+        template <scheduler::queue_policy Q, registry_kind R>
         void common_drain_cold(worker_pool_storage& base) noexcept {
             task_object* raw = nullptr;
-            while (storage_as<StorageT>(base).queue_data.cold_tasks.try_dequeue(raw))
+            while (layout_as<Q, R>(base).queue_data.cold_tasks.try_dequeue(raw))
                 task::adopt(raw);
         }
 
-        template <class StorageT>
+        template <registry_kind R>
         size_t ws_pending(const worker_pool_storage& base) noexcept {
-            const auto& pool = storage_as<StorageT>(base);
+            const auto& pool = layout_as<scheduler::queue_policy::work_stealing_lifo, R>(base);
             size_t queued = pool.queue_data.tasks.size_approx();
             if (pool.is_global)
                 queued += pool.queue_data.cold_tasks.size_approx();
             return queued;
         }
 
-        template <class StorageT>
+        template <registry_kind R>
         size_t pf_pending(const worker_pool_storage& base) noexcept {
-            const auto& pool = storage_as<StorageT>(base);
+            const auto& pool = layout_as<scheduler::queue_policy::priority_fifo, R>(base);
             size_t queued = 0;
             for (const auto& queue : pool.queue_data.tasks)
                 queued += queue.size_approx();
@@ -1245,9 +1278,9 @@ namespace fast_task {
             return queued;
         }
 
-        template <class StorageT>
+        template <scheduler::queue_policy Q, registry_kind R, scheduler::worker_balancer B>
         void storage_destroy(worker_pool_storage& base) noexcept {
-            storage_as<StorageT>(base).~StorageT();
+            static_cast<pool_destroy_base<Q, R, B>&>(base).~pool_destroy_base<Q, R, B>();
         }
 
         template <class StorageT>
@@ -1269,10 +1302,10 @@ namespace fast_task {
             return false;
         }
 
-        template <class StorageT>
+        template <registry_kind R, bool HasReg>
         bool steal_from_pool(worker_pool_storage& pool, executors_local* loc, task_object*& out) noexcept {
-            if constexpr (StorageT::has_registry)
-                return executor_registry_of<StorageT>(pool).try_steal(&loc->local_tasks, loc->rand, &loc->steal_cache.last_slot, out, loc->llc_id);
+            if constexpr (HasReg)
+                return executor_registry_of<R>(pool).try_steal(&loc->local_tasks, loc->rand, &loc->steal_cache.last_slot, out, loc->llc_id);
             else {
                 (void)pool;
                 (void)loc;
@@ -1292,9 +1325,9 @@ namespace fast_task {
             };
             auto has_more_work = [&pool, loc]() noexcept -> bool {
                 if constexpr (P.queue == scheduler::queue_policy::work_stealing_lifo)
-                    return ws_has_runnable_work<StorageT, P.is_global, P.counters>(pool, loc);
+                    return ws_has_runnable_work<P.reg_kind(), StorageT::has_registry, P.is_global, P.counters>(pool, loc);
                 else
-                    return pf_has_runnable_work<StorageT, P.is_global, P.counters>(pool, loc);
+                    return pf_has_runnable_work<P.reg_kind(), StorageT::has_registry, P.is_global, P.counters>(pool, loc);
             };
 
             task_object* raw = nullptr;
@@ -1312,17 +1345,17 @@ namespace fast_task {
             task_object* batch[BATCH_SIZE];
             size_t count = 0;
             if constexpr (P.queue == scheduler::queue_policy::work_stealing_lifo)
-                count = ws_dequeue_bulk<StorageT, P.is_global, P.counters>(pool, loc, batch, dequeue_max);
+                count = ws_dequeue_bulk<P.reg_kind(), P.is_global, P.counters>(pool, loc, batch, dequeue_max);
             else
-                count = pf_dequeue_bulk<StorageT, P.is_global, P.counters>(pool, loc, batch, dequeue_max);
+                count = pf_dequeue_bulk<P.reg_kind(), P.is_global, P.counters>(pool, loc, batch, dequeue_max);
 
             if (count != 0) {
                 for (size_t i = 1; i < count; ++i) {
                     if (!loc->local_tasks.emplace(batch[i])) {
                         if constexpr (P.queue == scheduler::queue_policy::work_stealing_lifo)
-                            ws_requeue<StorageT>(pool, batch[i]);
+                            ws_requeue<P.reg_kind()>(pool, batch[i]);
                         else
-                            pf_requeue<StorageT>(pool, batch[i]);
+                            pf_requeue<P.reg_kind()>(pool, batch[i]);
                     }
                 }
                 if (count > 1)
@@ -1335,16 +1368,18 @@ namespace fast_task {
             }
 
             if constexpr (P.queue == scheduler::queue_policy::work_stealing_lifo && P.scale == worker_scale::multi_fixed) {
-                if (steal_from_pool<StorageT>(pool, loc, raw)) {
+                if (steal_from_pool<P.reg_kind(), StorageT::has_registry>(pool, loc, raw)) {
                     loc->curr_task = task::adopt(raw);
-                    if (clear_pending_work() && has_more_work())
+                    (void)clear_pending_work();
+                    if (has_more_work())
                         wake_work_for<P.idle, P.driver>(pool);
                     return true;
                 }
             } else if constexpr (P.queue == scheduler::queue_policy::work_stealing_lifo && P.scale == worker_scale::dynamic) {
                 if (pool.ops.queue.steal(pool, loc, raw)) {
                     loc->curr_task = task::adopt(raw);
-                    if (clear_pending_work() && has_more_work())
+                    (void)clear_pending_work();
+                    if (has_more_work())
                         wake_work_for<P.idle, P.driver>(pool);
                     return true;
                 }
@@ -1360,9 +1395,9 @@ namespace fast_task {
                 if (!loc->is_busy) {
                     const bool runnable = [&pool, loc]() noexcept {
                         if constexpr (P.queue == scheduler::queue_policy::work_stealing_lifo)
-                            return ws_has_runnable_work<StorageT, P.is_global, P.counters>(pool, loc);
+                            return ws_has_runnable_work<P.reg_kind(), StorageT::has_registry, P.is_global, P.counters>(pool, loc);
                         else
-                            return pf_has_runnable_work<StorageT, P.is_global, P.counters>(pool, loc);
+                            return pf_has_runnable_work<P.reg_kind(), StorageT::has_registry, P.is_global, P.counters>(pool, loc);
                     }();
                     if (!runnable)
                         return 0;
@@ -1403,6 +1438,10 @@ namespace fast_task {
                 }
                 loc->self_suspended_no_tasks = false;
                 execute_task<P.counters>();
+                if (io::has_tl_io_batch())
+                    io::flush_tl_io_batch();
+                if (loc->local_io)
+                    io::worker_io::poll_local_if_due(loc);
                 ++done;
                 if constexpr (P.driver == driver_mode::enabled) {
                     if (loc->driver_polling_enabled && ++loc->driver_poll_tasks >= 10) {
@@ -1449,9 +1488,9 @@ namespace fast_task {
 
             auto has_queued = [&pool, loc]() noexcept {
                 if constexpr (P.queue == scheduler::queue_policy::work_stealing_lifo)
-                    return ws_has_queued_work<StorageT, P.is_global, P.counters>(pool, loc);
+                    return ws_has_queued_work<P.reg_kind(), P.is_global, P.counters>(pool, loc);
                 else
-                    return pf_has_queued_work<StorageT, P.is_global, P.counters>(pool, loc);
+                    return pf_has_queued_work<P.reg_kind(), P.is_global, P.counters>(pool, loc);
             };
             if constexpr (P.idle == scheduler::idle_policy::wait) {
                 if (pool.work_event.clear_pending() && has_queued())
@@ -1482,6 +1521,12 @@ namespace fast_task {
                             glob.driver.handoff();
                     }
                     return;
+                }
+                if (io::worker_io::has_local_active_io(loc)) {
+                    const bool claim_driver = (D == driver_mode::enabled) && loc && loc->driver_polling_enabled && glob.driver.driver_needed();
+                    io::worker_io::park_local_io(pool, loc, guard, claim_driver);
+                    check_stw();
+                    continue;
                 }
                 if constexpr (D == driver_mode::enabled) {
                     if (loc && loc->driver_polling_enabled && glob.driver.driver_needed() && glob.driver.try_claim()) {
@@ -1547,12 +1592,10 @@ namespace fast_task {
         }
 
         inline bool dormant_needs_driver(worker_pool_storage& home) noexcept {
-            if (!home.config.allow_driver_polling ||
-                home.closing.load(std::memory_order_acquire) ||
-                home.runtime.stop_requested.load(std::memory_order_acquire) ||
-                home.runtime.paused.load(std::memory_order_acquire) ||
+            const auto he = query_driver_eligibility(home);
+            if (!he.accepting ||
                 glob.shutdown.executors_down.load(std::memory_order_acquire) ||
-                home.threads.active() != 0)
+                he.has_active)
                 return false;
             if (!glob.driver.driver_needed())
                 return false;
@@ -1560,25 +1603,13 @@ namespace fast_task {
                 return false;
             if (!home.is_global)
                 return true;
-            for (size_t w = 0; w < 4; ++w) {
-                uint64_t word = glob.driver.driver_pools_mask[w].load(std::memory_order_acquire);
-                if (w == 3)
-                    word &= ~(uint64_t(1) << 63);
-                while (word != 0) {
-                    const uint32_t bit = static_cast<uint32_t>(std::countr_zero(word));
-                    word &= (word - 1);
-                    const uint8_t idx = static_cast<uint8_t>(w * 64 + bit);
-                    if (auto p = acquire_pool_ref(idx)) {
-                        if (!p->closing.load(std::memory_order_acquire) &&
-                            !p->runtime.stop_requested.load(std::memory_order_acquire) &&
-                            !p->runtime.paused.load(std::memory_order_acquire) &&
-                            p->config.allow_driver_polling &&
-                            p->threads.dormant() != 0)
-                            return false;
-                    }
+            return !glob.driver.for_each_user_driver_pool(UINT8_MAX, [](uint8_t idx) noexcept {
+                if (auto p = acquire_pool_ref(idx)) {
+                    const auto e = query_driver_eligibility(*p);
+                    return e.accepting && e.has_dormant;
                 }
-            }
-            return true;
+                return false;
+            });
         }
 
         inline void serve_dormant_lease(scheduler::worker_context_impl& impl, worker_pool_storage& home, worker_pool_storage& borrower) noexcept {
@@ -1659,6 +1690,17 @@ namespace fast_task {
             stw_active_guard guard(glob.stw, loc.stw);
             check_stw();
 
+            struct serving_scope_guard {
+                executors_local& loc;
+                bool prev;
+                explicit serving_scope_guard(executors_local& l) noexcept
+                    : loc(l), prev(io::worker_io::set_serving(&l, true)) {}
+                ~serving_scope_guard() noexcept {
+                    io::worker_io::flush_local_sq(&loc);
+                    (void)io::worker_io::set_serving(&loc, prev);
+                }
+            } serving_guard(loc);
+
             size_t total = 0;
             bool woke_for_driver = false;
             while (!glob.shutdown.executors_down.load(std::memory_order_acquire)) {
@@ -1679,7 +1721,7 @@ namespace fast_task {
                     pool.balancer.run(pool);
 
                 if constexpr (P.is_dynamic()) {
-                    if (!woke_for_driver && claim_dormant_slot(pool, spawned)) {
+                    if (!woke_for_driver && claim_dormant_slot(pool, spawned, &loc)) {
                         bool for_driver = false;
                         if (dormant_service_for(scheduler::worker_context_impl::of(*loc.host_context), pool, guard, &for_driver))
                             break;
@@ -1716,6 +1758,13 @@ namespace fast_task {
                     break;
                 }
 
+                io::worker_io::teardown_if_stale(&loc);
+                if (io::worker_io::has_local_active_io(&loc)) {
+                    const bool claim_driver = (P.driver == driver_mode::enabled) && loc.driver_polling_enabled && glob.driver.driver_needed();
+                    io::worker_io::park_local_io(pool, &loc, guard, claim_driver);
+                    continue;
+                }
+
                 if constexpr (P.driver == driver_mode::enabled) {
                     if (loc.driver_polling_enabled && glob.driver.driver_needed() && glob.driver.try_claim()) {
                         driver_context::lock_guard driver_guard(glob.driver, std::adopt_lock);
@@ -1725,9 +1774,9 @@ namespace fast_task {
 
                         auto has_runnable = [&pool, &loc]() noexcept {
                             if constexpr (P.queue == scheduler::queue_policy::work_stealing_lifo)
-                                return ws_has_runnable_work<storage_t, P.is_global, P.counters>(pool, &loc);
+                                return ws_has_runnable_work<P.reg_kind(), storage_t::has_registry, P.is_global, P.counters>(pool, &loc);
                             else
-                                return pf_has_runnable_work<storage_t, P.is_global, P.counters>(pool, &loc);
+                                return pf_has_runnable_work<P.reg_kind(), storage_t::has_registry, P.is_global, P.counters>(pool, &loc);
                         };
 
                         const bool drain = glob.shutdown.requested.load(std::memory_order_acquire);
@@ -1772,14 +1821,14 @@ namespace fast_task {
                 guard.release();
                 if constexpr (P.idle == scheduler::idle_policy::wait) {
                     if constexpr (P.queue == scheduler::queue_policy::work_stealing_lifo)
-                        wait_until_with<&ws_has_queued_work<storage_t, P.is_global, P.counters>, &ws_has_runnable_work<storage_t, P.is_global, P.counters>, P.scale, P.driver>(pool, &loc, fast_task::time_point::max());
+                        wait_until_with<&ws_has_queued_work<P.reg_kind(), P.is_global, P.counters>, &ws_has_runnable_work<P.reg_kind(), storage_t::has_registry, P.is_global, P.counters>, P.scale, P.driver>(pool, &loc, fast_task::time_point::max());
                     else
-                        wait_until_with<&pf_has_queued_work<storage_t, P.is_global, P.counters>, &pf_has_runnable_work<storage_t, P.is_global, P.counters>, P.scale, P.driver>(pool, &loc, fast_task::time_point::max());
+                        wait_until_with<&pf_has_queued_work<P.reg_kind(), P.is_global, P.counters>, &pf_has_runnable_work<P.reg_kind(), storage_t::has_registry, P.is_global, P.counters>, P.scale, P.driver>(pool, &loc, fast_task::time_point::max());
                 } else {
                     if constexpr (P.queue == scheduler::queue_policy::work_stealing_lifo)
-                        busy_spin_until<&ws_has_runnable_work<storage_t, P.is_global, P.counters>, P.scale, P.driver>(pool, &loc, fast_task::time_point::max());
+                        busy_spin_until<&ws_has_runnable_work<P.reg_kind(), storage_t::has_registry, P.is_global, P.counters>, P.scale, P.driver>(pool, &loc, fast_task::time_point::max());
                     else
-                        busy_spin_until<&pf_has_runnable_work<storage_t, P.is_global, P.counters>, P.scale, P.driver>(pool, &loc, fast_task::time_point::max());
+                        busy_spin_until<&pf_has_runnable_work<P.reg_kind(), storage_t::has_registry, P.is_global, P.counters>, P.scale, P.driver>(pool, &loc, fast_task::time_point::max());
                 }
                 guard.reacquire();
             }
@@ -1804,55 +1853,55 @@ namespace fast_task {
             worker_pool_ops ops{};
             if constexpr (P.queue == scheduler::queue_policy::work_stealing_lifo) {
                 ops.queue.enqueue = &ws_enqueue<storage_t, P>;
-                ops.queue.requeue = &ws_requeue<storage_t>;
-                ops.queue.enqueue_cold = &ws_enqueue_cold<storage_t>;
-                ops.queue.dequeue_bulk = &ws_dequeue_bulk<storage_t, P.is_global, P.counters>;
-                ops.queue.has_queued_work = &ws_has_queued_work<storage_t, P.is_global, P.counters>;
-                ops.queue.has_runnable_work = &ws_has_runnable_work<storage_t, P.is_global, P.counters>;
-                ops.queue.drain_all = &ws_drain_all<storage_t>;
-                ops.queue.pending = &ws_pending<storage_t>;
+                ops.queue.requeue = &ws_requeue<P.reg_kind()>;
+                ops.queue.enqueue_cold = &ws_enqueue_cold<P.reg_kind()>;
+                ops.queue.dequeue_bulk = &ws_dequeue_bulk<P.reg_kind(), P.is_global, P.counters>;
+                ops.queue.has_queued_work = &ws_has_queued_work<P.reg_kind(), P.is_global, P.counters>;
+                ops.queue.has_runnable_work = &ws_has_runnable_work<P.reg_kind(), storage_t::has_registry, P.is_global, P.counters>;
+                ops.queue.drain_all = &ws_drain_all<P.reg_kind()>;
+                ops.queue.pending = &ws_pending<P.reg_kind()>;
                 if constexpr (P.idle == scheduler::idle_policy::wait)
-                    ops.queue.wait_until = &wait_until_with<&ws_has_queued_work<storage_t, P.is_global, P.counters>, &ws_has_runnable_work<storage_t, P.is_global, P.counters>, P.scale, P.driver>;
+                    ops.queue.wait_until = &wait_until_with<&ws_has_queued_work<P.reg_kind(), P.is_global, P.counters>, &ws_has_runnable_work<P.reg_kind(), storage_t::has_registry, P.is_global, P.counters>, P.scale, P.driver>;
                 else
-                    ops.queue.wait_until = &busy_spin_until<&ws_has_runnable_work<storage_t, P.is_global, P.counters>, P.scale, P.driver>;
+                    ops.queue.wait_until = &busy_spin_until<&ws_has_runnable_work<P.reg_kind(), storage_t::has_registry, P.is_global, P.counters>, P.scale, P.driver>;
             } else {
                 static_assert(P.queue == scheduler::queue_policy::priority_fifo, "unknown queue_policy: add its policy functions to pool_ops.cpp");
                 ops.queue.enqueue = &pf_enqueue<storage_t, P>;
-                ops.queue.requeue = &pf_requeue<storage_t>;
-                ops.queue.enqueue_cold = &pf_enqueue_cold<storage_t>;
-                ops.queue.dequeue_bulk = &pf_dequeue_bulk<storage_t, P.is_global, P.counters>;
-                ops.queue.has_queued_work = &pf_has_queued_work<storage_t, P.is_global, P.counters>;
-                ops.queue.has_runnable_work = &pf_has_runnable_work<storage_t, P.is_global, P.counters>;
-                ops.queue.drain_all = &pf_drain_all<storage_t>;
-                ops.queue.pending = &pf_pending<storage_t>;
+                ops.queue.requeue = &pf_requeue<P.reg_kind()>;
+                ops.queue.enqueue_cold = &pf_enqueue_cold<P.reg_kind()>;
+                ops.queue.dequeue_bulk = &pf_dequeue_bulk<P.reg_kind(), P.is_global, P.counters>;
+                ops.queue.has_queued_work = &pf_has_queued_work<P.reg_kind(), P.is_global, P.counters>;
+                ops.queue.has_runnable_work = &pf_has_runnable_work<P.reg_kind(), storage_t::has_registry, P.is_global, P.counters>;
+                ops.queue.drain_all = &pf_drain_all<P.reg_kind()>;
+                ops.queue.pending = &pf_pending<P.reg_kind()>;
                 if constexpr (P.idle == scheduler::idle_policy::wait)
-                    ops.queue.wait_until = &wait_until_with<&pf_has_queued_work<storage_t, P.is_global, P.counters>, &pf_has_runnable_work<storage_t, P.is_global, P.counters>, P.scale, P.driver>;
+                    ops.queue.wait_until = &wait_until_with<&pf_has_queued_work<P.reg_kind(), P.is_global, P.counters>, &pf_has_runnable_work<P.reg_kind(), storage_t::has_registry, P.is_global, P.counters>, P.scale, P.driver>;
                 else
-                    ops.queue.wait_until = &busy_spin_until<&pf_has_runnable_work<storage_t, P.is_global, P.counters>, P.scale, P.driver>;
+                    ops.queue.wait_until = &busy_spin_until<&pf_has_runnable_work<P.reg_kind(), storage_t::has_registry, P.is_global, P.counters>, P.scale, P.driver>;
             }
             static_assert(P.idle == scheduler::idle_policy::wait || P.idle == scheduler::idle_policy::busy_spin, "unknown idle_policy: add its wait implementation to pool_ops.cpp");
-            ops.queue.drain_cold = &common_drain_cold<storage_t>;
-            ops.queue.destroy = &storage_destroy<storage_t>;
+            ops.queue.drain_cold = &common_drain_cold<P.queue, P.reg_kind()>;
+            ops.queue.destroy = &storage_destroy<P.queue, P.reg_kind(), P.balancer>;
             if constexpr (storage_t::has_registry) {
-                ops.queue.multi_worker_steal = &steal_from_pool<storage_t>;
-                ops.queue.steal = &steal_from_pool<storage_t>;
+                ops.queue.multi_worker_steal = &steal_from_pool<P.reg_kind(), true>;
+                ops.queue.steal = &steal_from_pool<P.reg_kind(), true>;
             } else {
                 ops.queue.multi_worker_steal = &no_steal;
                 ops.queue.steal = &no_steal;
             }
-            ops.executors.claim = &exec_claim<storage_t, P.is_global>;
-            ops.executors.release = &exec_release<storage_t, P.is_global>;
-            ops.executors.store_flags = &exec_store_flags<storage_t>;
-            ops.executors.active = &exec_active<storage_t, P.is_global>;
-            ops.executors.any_work = &exec_any_work<storage_t, P.is_global>;
-            ops.executors.counter_slot = &exec_counter_slot<storage_t, P.is_global>;
-            ops.counters.executing = &counter_executing<storage_t, P.is_global, P.counters>;
-            ops.counters.in_run = &counter_in_run<storage_t, P.is_global, P.counters>;
-            ops.counters.completed = &counter_completed<storage_t, P.is_global, P.counters>;
-            ops.counters.quiescent = &counter_quiescent<storage_t, P.is_global, P.counters>;
-            ops.counters.quiescent_snapshot = &counter_quiescent_snapshot<storage_t, P.is_global, P.counters>;
-            ops.counters.quiescent_other_snapshot = &counter_quiescent_other_snapshot<storage_t, P.is_global, P.counters>;
-            ops.counters.busy_count = &counter_busy_count<storage_t, P.is_global>;
+            ops.executors.claim = &exec_claim<P.reg_kind(), storage_t::has_registry>;
+            ops.executors.release = &exec_release<P.reg_kind(), storage_t::has_registry>;
+            ops.executors.store_flags = &exec_store_flags<P.reg_kind(), storage_t::has_registry>;
+            ops.executors.active = &exec_active<P.reg_kind(), storage_t::has_registry>;
+            ops.executors.any_work = &exec_any_work<P.reg_kind(), storage_t::has_registry>;
+            ops.executors.counter_slot = &exec_counter_slot<P.reg_kind()>;
+            ops.counters.executing = &counter_executing<P.reg_kind(), P.counters>;
+            ops.counters.in_run = &counter_in_run<P.reg_kind(), P.counters>;
+            ops.counters.completed = &counter_completed<P.reg_kind(), P.counters>;
+            ops.counters.quiescent = &counter_quiescent<P.reg_kind(), P.counters>;
+            ops.counters.quiescent_snapshot = &counter_quiescent_snapshot<P.reg_kind(), P.counters>;
+            ops.counters.quiescent_other_snapshot = &counter_quiescent_other_snapshot<P.reg_kind(), P.counters>;
+            ops.counters.busy_count = &counter_busy_count<P.reg_kind()>;
             ops.balancer.arm = &balance_arm<storage_t>;
             ops.balancer.run = &balance_run<storage_t>;
             ops.balancer.samples = &balance_samples<storage_t>;
@@ -1994,7 +2043,7 @@ namespace fast_task {
 
     template <pool_policy_pack P>
     configured_worker_pool_storage<P>::configured_worker_pool_storage()
-        : queue_data() {
+        : pool_destroy_base<P.queue, P.reg_kind(), P.balancer>() {
         this->counters_enabled = (P.counters == counter_mode::enabled);
         this->ops = make_ops<P>();
     }

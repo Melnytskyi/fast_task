@@ -22,6 +22,7 @@ namespace fast_task::io {
 
     namespace detail {
         struct linux_io_access;
+        struct linux_io_engine;
     }
 
     class FT_API_LOCAL io_request {
@@ -42,8 +43,7 @@ namespace fast_task::io {
         uint32_t fd_epoch = 0;
         io_request* ring_prev_{nullptr};
         io_request* ring_next_{nullptr};
-        int32_t ring_main_res_{0};
-        uint32_t ring_main_flags_{0};
+        std::atomic<detail::linux_io_engine*> owner_engine_{nullptr};
 
     public:
         explicit io_request(io_callback callback) noexcept;
@@ -75,11 +75,18 @@ namespace fast_task::io {
             mark_completed();
         }
 
+        detail::linux_io_engine* owner_engine() const noexcept {
+            return owner_engine_.load(std::memory_order_acquire);
+        }
+
         void mark_completed() noexcept;
         void wait_completed() noexcept;
         bool wait_completed_until(fast_task::time_point deadline) noexcept;
     };
 
+    // Fixed 120-byte internal layout budget (zero-allocation ABI contract):
+    //   callback(8) + payload_(80) + flight_state(2) + cancel_requested(1) + uring_flags_(1)
+    //   + fd_epoch(4, bit31 = valid epoll epoch) + ring_prev_/next_(16) + owner_engine_(8, bit0 = worker_uring tag).
     static_assert(alignof(io_request) >= 4, "io_request alignment too small for user_data tagging");
     static_assert(sizeof(io_request) == 120, "io_request size must remain 120 bytes");
 
@@ -95,8 +102,10 @@ namespace fast_task::io {
     void post_sendfile(io_request* handle, int hSocket, int file_fd, int pipe_rfd, int pipe_wfd, uint32_t data_len, uint64_t offset);
     void post_sendv_file(io_request* handle, int hSocket, int file_fd, int pipe_rfd, int pipe_wfd, uint32_t data_len, uint64_t offset, const void* prefix, uint32_t prefix_len, const void* postfix, uint32_t postfix_len);
     void post_read(io_request* handle, int hFile, void* pBuffer, uint32_t nBuffer, uint64_t offset);
+    void post_read_batched(io_request* handle, int hFile, void* pBuffer, uint32_t nBuffer, uint64_t offset);
     void post_read_resubmit(io_request* handle, int hFile, void* pBuffer, uint32_t nBuffer, uint64_t offset);
     void post_write(io_request* handle, int hFile, const void* pBuffer, uint32_t nBuffer, uint64_t offset);
+    void post_write_batched(io_request* handle, int hFile, const void* pBuffer, uint32_t nBuffer, uint64_t offset);
     void post_write_resubmit(io_request* handle, int hFile, const void* pBuffer, uint32_t nBuffer, uint64_t offset);
     void post_fsync(io_request* handle, int hFile, bool datasync = false);
     void post_readv(io_request* handle, int hSocket, struct iovec* iovs, uint32_t iovcnt, int32_t flags);
@@ -105,6 +114,7 @@ namespace fast_task::io {
     void post_cancel_handle(io_request* cancel_req, io_request* target);
     void post_cancel_handle_no_spawn(io_request* cancel_req, io_request* target);
     void cleanup_fd(int fd);
+    void unregister_fixed_fd(int fd) noexcept;
 }
 
 #endif /* SRC_TASKS_IO_LINUX_IO */

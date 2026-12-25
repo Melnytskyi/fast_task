@@ -13,6 +13,26 @@
 #include <tasks/core/pool/pool.hpp>
 
 namespace fast_task {
+    // Snapshot of a pool's driver-polling eligibility flags (C-02).
+    // Callers intentionally pick the subset they require without re-deriving flags.
+    struct FT_API_LOCAL pool_driver_eligibility {
+        bool pollable = false;   // !closing && !stop_requested && allow_driver_polling
+        bool accepting = false;  // pollable && !paused
+        bool has_active = false; // threads.active() != 0
+        bool has_dormant = false;
+    };
+
+    inline pool_driver_eligibility query_driver_eligibility(const worker_pool_storage& p) noexcept {
+        pool_driver_eligibility e{};
+        const bool alive = !p.closing.load(std::memory_order_acquire) &&
+                           !p.runtime.stop_requested.load(std::memory_order_acquire);
+        e.pollable = alive && p.config.allow_driver_polling;
+        e.accepting = e.pollable && !p.runtime.paused.load(std::memory_order_acquire);
+        e.has_active = p.threads.active() != 0;
+        e.has_dormant = p.threads.dormant() != 0;
+        return e;
+    }
+
     void FT_API_LOCAL launch_pool_workers(worker_pool_storage& storage, uint16_t spawn_count);
     void FT_API_LOCAL spawn_pool_worker(worker_pool_storage& storage, uint16_t count);
     void FT_API_LOCAL ensure_pool_worker(worker_pool_storage& storage) noexcept;

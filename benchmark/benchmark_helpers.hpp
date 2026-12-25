@@ -14,24 +14,30 @@
     #include <psapi.h>
     #pragma comment(lib, "psapi.lib")
 #else
+    #include <dirent.h>
     #include <linux/perf_event.h>
     #include <sched.h>
     #include <sys/ioctl.h>
+    #include <sys/prctl.h>
     #include <sys/resource.h>
     #include <sys/syscall.h>
+    #include <sys/wait.h>
     #include <unistd.h>
 #endif
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -142,6 +148,189 @@ inline int& bench_pin_cpu() noexcept {
     static int cpu = -1;
     return cpu;
 }
+
+inline uint64_t& bench_timeout_ms() noexcept {
+    static uint64_t ms = 0;
+    return ms;
+}
+
+inline bool& bench_trace_on_timeout() noexcept {
+    static bool enabled = false;
+    return enabled;
+}
+
+inline void bench_dump_all_thread_stacks() noexcept {
+#ifdef __linux__
+    #ifdef PR_SET_PTRACER
+    ::prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+    #endif
+    char pid_buf[32];
+    std::snprintf(pid_buf, sizeof(pid_buf), "%ld", static_cast<long>(::getpid()));
+
+    auto run_tracer = [](const char* const* argv) noexcept -> bool {
+        const pid_t child = ::fork();
+        if (child < 0)
+            return false;
+        if (child == 0) {
+            ::dup2(STDERR_FILENO, STDOUT_FILENO);
+            ::execvp(argv[0], const_cast<char* const*>(argv));
+            ::_exit(127);
+        }
+        int status = 0;
+        while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+        return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    };
+
+    const char* gdb_argv[] = {"gdb", "-batch", "-n", "-ex", "thread apply all bt", "-p", pid_buf, nullptr};
+    std::fprintf(stderr, "--- Stack trace dump (pid %s) ---\n", pid_buf);
+    std::fflush(stderr);
+    if (run_tracer(gdb_argv))
+        return;
+
+    const char* eu_argv[] = {"eu-stack", "-p", pid_buf, nullptr};
+    if (run_tracer(eu_argv))
+        return;
+
+    std::fprintf(stderr, "gdb/eu-stack unavailable; falling back to /proc/self/task/*/stack\n");
+    if (DIR* dir = ::opendir("/proc/self/task")) {
+        while (dirent* ent = ::readdir(dir)) {
+            if (ent->d_name[0] == '.')
+                continue;
+            std::string path = std::string("/proc/self/task/") + ent->d_name + "/stack";
+            std::ifstream in(path);
+            if (!in)
+                continue;
+            std::fprintf(stderr, "Thread %s:\n", ent->d_name);
+            std::string line;
+            while (std::getline(in, line))
+                std::fprintf(stderr, "  %s\n", line.c_str());
+        }
+        ::closedir(dir);
+    }
+    std::fflush(stderr);
+#elif defined(_WIN32)
+    std::fprintf(stderr, "--- Stack trace dump (Windows) not available in header without dbghelp link ---\n");
+    std::fflush(stderr);
+#endif
+}
+
+class bench_item_watchdog {
+    std::mutex mtx_{};
+    std::condition_variable cv_{};
+    std::thread worker_{};
+    Clock::time_point deadline_{};
+    uint64_t timeout_ms_ = 0;
+    uint64_t gen_ = 0;
+    const char* bench_name_ = "";
+    const char* scale_label_ = "";
+    size_t sample_idx_ = 0;
+    bool armed_ = false;
+    bool stop_ = false;
+    bool trace_ = false;
+
+    void loop() {
+        std::unique_lock<std::mutex> lk(mtx_);
+        for (;;) {
+            cv_.wait(lk, [&] { return stop_ || armed_; });
+            if (stop_)
+                return;
+            const uint64_t my_gen = gen_;
+            const Clock::time_point my_deadline = deadline_;
+            const bool timed_out = !cv_.wait_until(lk, my_deadline, [&] {
+                return stop_ || !armed_ || gen_ != my_gen;
+            });
+            if (stop_)
+                return;
+            if (timed_out && armed_ && gen_ == my_gen) {
+                const char* bname = bench_name_;
+                const char* slabel = scale_label_;
+                const size_t sidx = sample_idx_;
+                const uint64_t tms = timeout_ms_;
+                const bool do_trace = trace_;
+                lk.unlock();
+
+                std::printf("|%-13s| TIMEOUT (>%llu ms) |\n", slabel, static_cast<unsigned long long>(tms));
+                std::fflush(stdout);
+                std::fprintf(
+                    stderr,
+                    "\n[TIMEOUT] Benchmark '%s' scale='%s' sample=%zu exceeded %llu ms\n",
+                    bname,
+                    slabel,
+                    sidx,
+                    static_cast<unsigned long long>(tms)
+                );
+                std::fflush(stderr);
+                if (do_trace)
+                    bench_dump_all_thread_stacks();
+                std::fflush(stdout);
+                std::fflush(stderr);
+                ::_exit(124);
+            }
+        }
+    }
+
+public:
+    explicit bench_item_watchdog(const char* bench_name)
+        : timeout_ms_(bench_timeout_ms()),
+          bench_name_(bench_name),
+          trace_(bench_trace_on_timeout()) {
+        if (timeout_ms_ > 0)
+            worker_ = std::thread([this] { loop(); });
+    }
+
+    ~bench_item_watchdog() {
+        if (!worker_.joinable())
+            return;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            stop_ = true;
+            armed_ = false;
+            ++gen_;
+        }
+        cv_.notify_all();
+        worker_.join();
+    }
+
+    bench_item_watchdog(const bench_item_watchdog&) = delete;
+    bench_item_watchdog& operator=(const bench_item_watchdog&) = delete;
+
+    void arm(const char* scale_label, size_t sample_idx) noexcept {
+        if (timeout_ms_ == 0)
+            return;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            scale_label_ = scale_label;
+            sample_idx_ = sample_idx;
+            deadline_ = Clock::now() + std::chrono::milliseconds(timeout_ms_);
+            armed_ = true;
+            ++gen_;
+        }
+        cv_.notify_one();
+    }
+
+    void disarm() noexcept {
+        if (timeout_ms_ == 0)
+            return;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            armed_ = false;
+            ++gen_;
+        }
+        cv_.notify_one();
+    }
+};
+
+struct watchdog_item_scope {
+    bench_item_watchdog& wd;
+    watchdog_item_scope(bench_item_watchdog& w, const char* scale_label, size_t sample_idx = 0) noexcept : wd(w) {
+        wd.arm(scale_label, sample_idx);
+    }
+    ~watchdog_item_scope() noexcept {
+        wd.disarm();
+    }
+    watchdog_item_scope(const watchdog_item_scope&) = delete;
+    watchdog_item_scope& operator=(const watchdog_item_scope&) = delete;
+};
 
 struct bench_percentiles_stats {
     double p50 = 0.0;
@@ -468,6 +657,7 @@ inline void print_bench_row(
     const bench_perf_stats* perf = nullptr
 ) {
     double latency_us = (ops > 0) ? (elapsed_ms * 1000.0) / static_cast<double>(ops) : 0.0;
+    const int lat_prec = (latency_us > 0.0 && latency_us < 1.0) ? 3 : 2;
     double throughput = (elapsed_ms > 0.0)
                             ? (static_cast<double>(ops) / (elapsed_ms / 1000.0))
                             : 0.0;
@@ -476,7 +666,7 @@ inline void print_bench_row(
     std::cout << '|' << std::left << std::setw(13) << scale_label
               << '|' << std::right << std::setw(10) << ops
               << '|' << std::setw(11) << std::fixed << std::setprecision(2) << elapsed_ms
-              << '|' << std::setw(13) << std::fixed << std::setprecision(2) << latency_us
+              << '|' << std::setw(13) << std::fixed << std::setprecision(lat_prec) << latency_us
               << '|' << std::setw(17) << std::fixed << std::setprecision(0) << throughput
               << '|';
     // clang-format on
@@ -495,6 +685,7 @@ inline void print_bench_row(
     const bench_perf_stats* perf = nullptr
 ) {
     double latency_us = (ops > 0) ? (elapsed_ms * 1000.0) / static_cast<double>(ops) : 0.0;
+    const int lat_prec = (latency_us > 0.0 && latency_us < 1.0) ? 3 : 2;
     double throughput = (elapsed_ms > 0.0)
                             ? (static_cast<double>(ops) / (elapsed_ms / 1000.0))
                             : 0.0;
@@ -504,7 +695,7 @@ inline void print_bench_row(
     std::cout << '|' << std::left << std::setw(13) << scale_label
               << '|' << std::right << std::setw(10) << ops
               << '|' << std::setw(11) << std::fixed << std::setprecision(2) << elapsed_ms
-              << '|' << std::setw(13) << std::fixed << std::setprecision(2) << latency_us
+              << '|' << std::setw(13) << std::fixed << std::setprecision(lat_prec) << latency_us
               << '|' << std::setw(17) << std::fixed << std::setprecision(0) << throughput
               << '|' << std::setw(10) << std::fixed << std::setprecision(2) << mb
               << '|';
@@ -604,12 +795,14 @@ inline void ensure_workers(size_t n) {
             ensure_workers(n);                                                                              \
             print_bench_header(#name);                                                                      \
             warm_up();                                                                                      \
+            bench_item_watchdog watchdog(#name);                                                            \
             const size_t sample_count = std::max<size_t>(1, bench_samples());                               \
             for (auto const& sp : (scales)) {                                                               \
                 std::vector<double> times(sample_count, 0.0);                                               \
                 bench_perf_session perf;                                                                    \
                 perf.open();                                                                                \
                 for (size_t i = 0; i < sample_count; i++) {                                                 \
+                    watchdog_item_scope wd_scope(watchdog, sp.label, i);                                    \
                     perf.resume();                                                                          \
                     benchmark_timer timer;                                                                  \
                     run(sp.iterations);                                                                     \
@@ -639,13 +832,19 @@ inline void ensure_workers(size_t n) {
             ensure_workers(n);                                            \
             print_bench_header(#name);                                    \
             warm_up();                                                    \
+            bench_item_watchdog watchdog(#name);                          \
             for (auto const& sp : (scales)) {                             \
                 bench_perf_session perf;                                  \
                 perf.open();                                              \
-                perf.resume();                                            \
-                benchmark_timer timer;                                    \
-                run(sp.iterations);                                       \
-                auto time = timer.elapsed_ms();                           \
+                double time = 0.0;                                        \
+                {                                                         \
+                    watchdog_item_scope wd_scope(watchdog, sp.label, 0);  \
+                    perf.resume();                                        \
+                    benchmark_timer timer;                                \
+                    run(sp.iterations);                                   \
+                    time = timer.elapsed_ms();                            \
+                    perf.pause();                                         \
+                }                                                         \
                 const auto perf_stats = perf.finish();                    \
                 print_bench_row(                                          \
                     sp.label, sp.iterations, time, &time, 1, &perf_stats  \
@@ -669,14 +868,20 @@ inline void ensure_workers(size_t n) {
             ensure_workers(n);                                            \
             print_bench_header(#name);                                    \
             warm_up();                                                    \
+            bench_item_watchdog watchdog(#name);                          \
             for (auto const& sp : (scales)) {                             \
                 auto path = prepare BENCH_MAKE_CALL;                      \
                 bench_perf_session perf;                                  \
                 perf.open();                                              \
-                perf.resume();                                            \
-                benchmark_timer timer;                                    \
-                run(sp.iterations, path);                                 \
-                auto time = timer.elapsed_ms();                           \
+                double time = 0.0;                                        \
+                {                                                         \
+                    watchdog_item_scope wd_scope(watchdog, sp.label, 0);  \
+                    perf.resume();                                        \
+                    benchmark_timer timer;                                \
+                    run(sp.iterations, path);                             \
+                    time = timer.elapsed_ms();                            \
+                    perf.pause();                                         \
+                }                                                         \
                 const auto perf_stats = perf.finish();                    \
                 print_bench_row(                                          \
                     sp.label, sp.iterations, time, &time, 1, &perf_stats  \
@@ -702,14 +907,20 @@ inline void ensure_workers(size_t n) {
             ensure_workers(n);                                            \
             print_bench_header(#name);                                    \
             warm_up();                                                    \
+            bench_item_watchdog watchdog(#name);                          \
             for (auto const& sp : (scales)) {                             \
                 auto item = prepare BENCH_MAKE_CUSTOM_CALL;               \
                 bench_perf_session perf;                                  \
                 perf.open();                                              \
-                perf.resume();                                            \
-                benchmark_timer timer;                                    \
-                run(sp.iterations, item);                                 \
-                auto time = timer.elapsed_ms();                           \
+                double time = 0.0;                                        \
+                {                                                         \
+                    watchdog_item_scope wd_scope(watchdog, sp.label, 0);  \
+                    perf.resume();                                        \
+                    benchmark_timer timer;                                \
+                    run(sp.iterations, item);                             \
+                    time = timer.elapsed_ms();                            \
+                    perf.pause();                                         \
+                }                                                         \
                 const auto perf_stats = perf.finish();                    \
                 print_bench_row(                                          \
                     sp.label, sp.iterations, time, &time, 1, &perf_stats  \
@@ -740,6 +951,7 @@ inline void ensure_workers(size_t n) {
             ensure_workers(n);                                                                                  \
             print_bench_header(#name, true);                                                                    \
             warm_up();                                                                                          \
+            bench_item_watchdog watchdog(#name);                                                                \
             size_t baseline_kb = current_rss_kb();                                                              \
             const size_t sample_count = std::max<size_t>(1, bench_samples());                                   \
             for (auto const& sp : (scales)) {                                                                   \
@@ -748,6 +960,7 @@ inline void ensure_workers(size_t n) {
                 bench_perf_session perf;                                                                        \
                 perf.open();                                                                                    \
                 for (size_t i = 0; i < sample_count; i++) {                                                     \
+                    watchdog_item_scope wd_scope(watchdog, sp.label, i);                                        \
                     perf.resume();                                                                              \
                     benchmark_timer timer;                                                                      \
                     run(sp.iterations);                                                                         \

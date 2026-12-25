@@ -684,6 +684,14 @@ namespace {
         for (auto it = std::filesystem::directory_iterator("/proc/self/fd", ec);
              !ec && it != std::filesystem::directory_iterator();
              it.increment(ec)) {
+            std::error_code link_ec;
+            const auto target = std::filesystem::read_symlink(it->path(), link_ec);
+            if (!link_ec) {
+                const auto s = target.native();
+                // Exclude lazy per-worker io_uring rings and their wakeup eventfds.
+                if (s == "anon_inode:[io_uring]" || s == "anon_inode:[eventfd]")
+                    continue;
+            }
             ++count;
         }
         return count;
@@ -889,6 +897,14 @@ TEST(TcpShutdownDrainTest, CancelFastConnectLinkedSqeAndShutdownDrain) {
 
 #if !defined(_WIN32)
 TEST(TcpShutdownDrainTest, ProcessExitRunsIoReactorShutdownDrainWithLiveOps) {
+    const std::string prev_style = GTEST_FLAG_GET(death_test_style);
+    struct style_restore_guard {
+        std::string prev;
+        ~style_restore_guard() { GTEST_FLAG_SET(death_test_style, prev); }
+    } restore_guard{prev_style};
+    // Use threadsafe (fork+exec) so the child starts with its own fresh io_uring ring
+    // instead of mutating a parent ring inherited across fork().
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
     ASSERT_EXIT(
         {
             ft::scheduler::shut_down();

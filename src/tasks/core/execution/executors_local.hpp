@@ -24,6 +24,9 @@
 #include <tasks/util/work_stealing_deque.hpp>
 
 namespace fast_task {
+    namespace io {
+        struct worker_io_state;
+    }
     struct timer_node;
 
     struct FT_API_LOCAL executors_local {
@@ -66,6 +69,7 @@ namespace fast_task {
         bool counters_enabled : 1 = true;
         bool driver_polling_enabled : 1 = false;
         bool is_spawned : 1 = false;
+        bool reaping_local_io : 1 = false;
 
         struct {
             uint32_t last_slot = UINT32_MAX;
@@ -81,6 +85,7 @@ namespace fast_task {
         fast_task::time_point pending_timer = fast_task::time_point::min();
         timer_node* pending_timer_node = nullptr;
         size_t driver_poll_tasks = 0;
+        io::worker_io_state* local_io = nullptr;
         native::spin_lock* pending_unlock_spin = nullptr;
         void (*pending_post_unlock_fn)(void*) = nullptr;
         void* pending_post_unlock_arg = nullptr;

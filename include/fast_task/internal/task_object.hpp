@@ -77,6 +77,14 @@ namespace fast_task {
         // [35..42] pool_index:8
         // [43..62] pool_gen:20
         // [63]     lock_probing:1 (spare bit used by futex::wake_item_and_lock)
+        //
+        // Memory-ordering contract (C-11):
+        // - CAS transitions that claim a scheduling slot or update pool_assigned/index/gen
+        //   must serialize with ctrl_pool_migrating_bit (spin/backoff while migrating) using
+        //   acq_rel so pool slot + exec_accounted stay consistent across routers and execute_task.
+        // - awake_check increments are release on wake and acquire/acq_rel on arm/sleep so a
+        //   concurrent wake never slips past timer/futex parking.
+        // - waiter_hint transitions are updated under acq_rel with a seq_cst fence before park.
         static constexpr uint64_t ctrl_state_mask = 0x0000000000001FFFull;
         static constexpr unsigned ctrl_status_shift = 13u;
         static constexpr uint64_t ctrl_status_mask = 0x7ull << ctrl_status_shift;

@@ -9,6 +9,7 @@
 
 #include <tasks/core/execution/worker.hpp>
 #include <tasks/core/notify/pool_wake.hpp>
+#include <tasks/core/pool/pool_lifecycle.hpp>
 #include <tasks/core/pool/pool_storage.hpp>
 #include <tasks/core/pool/pool_table.hpp>
 #include <tasks/core/runtime/runtime.hpp>
@@ -114,35 +115,20 @@ namespace fast_task {
 
     bool has_active_driver_worker() noexcept {
         const auto& global = global_storage();
-        if (!global.closing.load(std::memory_order_acquire) &&
-            !global.runtime.stop_requested.load(std::memory_order_acquire) &&
-            global.threads.active() != 0)
+        if (const auto ge = query_driver_eligibility(global); ge.pollable && ge.has_active)
             return true;
-        for (size_t w = 0; w < 4; ++w) {
-            uint64_t word = glob.driver.driver_pools_mask[w].load(std::memory_order_acquire);
-            if (w == 3)
-                word &= ~(uint64_t(1) << 63);
-            while (word != 0) {
-                const uint32_t bit = static_cast<uint32_t>(std::countr_zero(word));
-                word &= (word - 1);
-                const uint8_t idx = static_cast<uint8_t>(w * 64 + bit);
-                if (auto p = acquire_pool_ref(idx)) {
-                    if (!p->closing.load(std::memory_order_acquire) &&
-                        !p->runtime.stop_requested.load(std::memory_order_acquire) &&
-                        p->config.allow_driver_polling &&
-                        p->threads.active() != 0)
-                        return true;
-                }
+        return glob.driver.for_each_user_driver_pool(UINT8_MAX, [](uint8_t idx) noexcept {
+            if (auto p = acquire_pool_ref(idx)) {
+                const auto e = query_driver_eligibility(*p);
+                return e.pollable && e.has_active;
             }
-        }
-        return false;
+            return false;
+        });
     }
 
     bool global_can_serve_driver() noexcept {
         const auto& global = global_storage();
-        return !global.closing.load(std::memory_order_acquire) &&
-               !global.runtime.stop_requested.load(std::memory_order_acquire) &&
-               !global.runtime.paused.load(std::memory_order_acquire) &&
+        return query_driver_eligibility(global).accepting &&
                global.threads.max_limit() != 0;
     }
 
@@ -152,48 +138,37 @@ namespace fast_task {
         if (!glob.driver.driver_needed())
             return;
 
-        auto pool_eligible = [](const worker_pool_storage& p) noexcept {
-            return !p.closing.load(std::memory_order_acquire) &&
-                   !p.runtime.stop_requested.load(std::memory_order_acquire) &&
-                   !p.runtime.paused.load(std::memory_order_acquire) &&
-                   p.config.allow_driver_polling;
-        };
-
         uint8_t skip_idx = UINT8_MAX;
         if (auto* loc = get_loc(); loc && loc->owner_pool && !loc->owner_pool->is_global) {
             const uint8_t idx = loc->pool_index;
             if (idx < user_pool_count) {
                 skip_idx = idx;
                 if (auto p = acquire_pool_ref(idx)) {
-                    if (pool_eligible(*p) && p->threads.dormant() != 0) {
+                    const auto e = query_driver_eligibility(*p);
+                    if (e.accepting && e.has_dormant) {
                         p->dormant_event.notify_one();
                         return;
                     }
                 }
             }
         }
-        for (size_t w = 0; w < 4; ++w) {
-            uint64_t word = glob.driver.driver_pools_mask[w].load(std::memory_order_acquire);
-            if (w == 3)
-                word &= ~(uint64_t(1) << 63);
-            while (word != 0) {
-                const uint32_t bit = static_cast<uint32_t>(std::countr_zero(word));
-                word &= (word - 1);
-                const uint8_t idx = static_cast<uint8_t>(w * 64 + bit);
-                if (idx == skip_idx)
-                    continue;
+        if (glob.driver.for_each_user_driver_pool(skip_idx, [](uint8_t idx) noexcept {
                 if (auto p = acquire_pool_ref(idx)) {
-                    if (pool_eligible(*p) && p->threads.dormant() != 0) {
+                    const auto e = query_driver_eligibility(*p);
+                    if (e.accepting && e.has_dormant) {
                         p->dormant_event.notify_one();
-                        return;
+                        return true;
                     }
                 }
-            }
+                return false;
+            })) {
+            return;
         }
-        auto try_spawn_local = [&pool_eligible](worker_pool_storage& p) noexcept -> bool {
+        auto try_spawn_local = [](worker_pool_storage& p) noexcept -> bool {
             fast_task::shared_lock guard(p.no_race);
-            if (pool_eligible(p) &&
-                p.threads.active() == 0 &&
+            const auto e = query_driver_eligibility(p);
+            if (e.accepting &&
+                !e.has_active &&
                 p.threads.target() < p.threads.max_limit()) {
                 try {
                     spawn_pool_worker(p, p.config.fixed_workers ? p.threads.max_limit() : 1);
@@ -209,21 +184,12 @@ namespace fast_task {
                     return;
             }
         }
-        for (size_t w = 0; w < 4; ++w) {
-            uint64_t word = glob.driver.driver_pools_mask[w].load(std::memory_order_acquire);
-            if (w == 3)
-                word &= ~(uint64_t(1) << 63);
-            while (word != 0) {
-                const uint32_t bit = static_cast<uint32_t>(std::countr_zero(word));
-                word &= (word - 1);
-                const uint8_t idx = static_cast<uint8_t>(w * 64 + bit);
-                if (idx == skip_idx)
-                    continue;
-                if (auto p = acquire_pool_ref(idx)) {
-                    if (try_spawn_local(*p))
-                        return;
-                }
-            }
+        if (glob.driver.for_each_user_driver_pool(skip_idx, [&try_spawn_local](uint8_t idx) noexcept {
+                if (auto p = acquire_pool_ref(idx))
+                    return try_spawn_local(*p);
+                return false;
+            })) {
+            return;
         }
         {
             fast_task::shared_lock sg(glob.pools.safety);

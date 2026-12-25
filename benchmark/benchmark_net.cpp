@@ -555,7 +555,190 @@ BENCHMARK_IO(net_tcp_send_file_64k, net_sf_scales, prepare_sendfile_fixture) {
     listener->close();
 }
 
-BENCHMARK_CPU(net_tcp_concurrent_echo, net_conc_scales) {
+namespace {
+    const scale_point net_multi_scales[] = {
+        {"8K", 8'192},
+        {"32K", 32'768},
+        {"64K", 65'536},
+    };
+
+    ft::task_coro<void> tcp_echo_server_owned_coro(fn::tcp_socket sock, uint64_t iters, size_t msg_size) {
+        std::vector<uint8_t> buf(msg_size);
+        for (uint64_t i = 0; i < iters; ++i) {
+            size_t got = 0;
+            while (got < msg_size) {
+                const int32_t r = co_await sock.async_recv(std::span<uint8_t>(buf.data() + got, msg_size - got));
+                if (r <= 0)
+                    co_return;
+                got += static_cast<size_t>(r);
+            }
+            size_t sent = 0;
+            while (sent < msg_size) {
+                const int32_t w = co_await sock.async_send(std::span<const uint8_t>(buf.data() + sent, msg_size - sent));
+                if (w <= 0)
+                    co_return;
+                sent += static_cast<size_t>(w);
+            }
+        }
+        co_await sock.async_close();
+    }
+
+    ft::task_coro<void> tcp_echo_client_connect_coro(
+        fn::address addr,
+        uint64_t iters,
+        size_t msg_size,
+        std::atomic<uint64_t>& total
+    ) {
+        auto sock = co_await fn::tcp_socket::async_connect(addr);
+        if (!sock)
+            co_return;
+        std::vector<uint8_t> tx(msg_size, 0x5A);
+        std::vector<uint8_t> rx(msg_size);
+        uint64_t local = 0;
+        for (uint64_t i = 0; i < iters; ++i) {
+            size_t sent = 0;
+            while (sent < msg_size) {
+                const int32_t w = co_await sock->async_send(std::span<const uint8_t>(tx.data() + sent, msg_size - sent));
+                if (w <= 0)
+                    co_return;
+                sent += static_cast<size_t>(w);
+            }
+            size_t got = 0;
+            while (got < msg_size) {
+                const int32_t r = co_await sock->async_recv(std::span<uint8_t>(rx.data() + got, msg_size - got));
+                if (r <= 0)
+                    co_return;
+                got += static_cast<size_t>(r);
+            }
+            local += rx[0];
+        }
+        co_await sock->async_close();
+        total.fetch_add(local, std::memory_order_relaxed);
+    }
+
+    ft::task_coro<void> tcp_pair_server_coro(fn::tcp_socket& sock, uint64_t iters, size_t msg_size) {
+        std::vector<uint8_t> buf(msg_size);
+        fn::opaque_network_state st{};
+        for (uint64_t i = 0; i < iters; ++i) {
+            size_t got = 0;
+            while (got < msg_size) {
+                const int32_t r = co_await net_enter_recv_aw{sock, st, std::span<uint8_t>(buf.data() + got, msg_size - got)};
+                if (r <= 0)
+                    co_return;
+                got += static_cast<size_t>(r);
+            }
+            size_t sent = 0;
+            while (sent < msg_size) {
+                const int32_t w = co_await net_enter_send_aw{sock, st, std::span<const uint8_t>(buf.data() + sent, msg_size - sent)};
+                if (w <= 0)
+                    co_return;
+                sent += static_cast<size_t>(w);
+            }
+        }
+    }
+
+    ft::task_coro<void> tcp_pair_client_coro(
+        fn::tcp_socket& sock,
+        uint64_t iters,
+        size_t msg_size,
+        std::atomic<uint64_t>& total
+    ) {
+        std::vector<uint8_t> tx(msg_size, 0x5B);
+        std::vector<uint8_t> rx(msg_size);
+        fn::opaque_network_state st{};
+        uint64_t local = 0;
+        for (uint64_t i = 0; i < iters; ++i) {
+            size_t sent = 0;
+            while (sent < msg_size) {
+                const int32_t w = co_await net_enter_send_aw{sock, st, std::span<const uint8_t>(tx.data() + sent, msg_size - sent)};
+                if (w <= 0)
+                    co_return;
+                sent += static_cast<size_t>(w);
+            }
+            size_t got = 0;
+            while (got < msg_size) {
+                const int32_t r = co_await net_enter_recv_aw{sock, st, std::span<uint8_t>(rx.data() + got, msg_size - got)};
+                if (r <= 0)
+                    co_return;
+                got += static_cast<size_t>(r);
+            }
+            local += rx[0];
+        }
+        total.fetch_add(local, std::memory_order_relaxed);
+    }
+
+    ft::task_coro<void> tcp_pipeline_sink_coro(fn::tcp_socket& sock, uint64_t iters, size_t msg_size) {
+        std::vector<uint8_t> buf(msg_size);
+        fn::opaque_network_state st{};
+        for (uint64_t i = 0; i < iters; ++i) {
+            size_t got = 0;
+            while (got < msg_size) {
+                const int32_t r = co_await net_enter_recv_aw{sock, st, std::span<uint8_t>(buf.data() + got, msg_size - got)};
+                if (r <= 0)
+                    co_return;
+                got += static_cast<size_t>(r);
+            }
+        }
+    }
+
+    ft::task_coro<void> tcp_pipeline_src_coro(
+        fn::tcp_socket& sock,
+        uint64_t iters,
+        size_t msg_size,
+        std::atomic<uint64_t>& total
+    ) {
+        std::vector<uint8_t> tx(msg_size, 0x5C);
+        fn::opaque_network_state st{};
+        uint64_t local = 0;
+        for (uint64_t i = 0; i < iters; ++i) {
+            size_t sent = 0;
+            while (sent < msg_size) {
+                const int32_t w = co_await net_enter_send_aw{sock, st, std::span<const uint8_t>(tx.data() + sent, msg_size - sent)};
+                if (w <= 0)
+                    co_return;
+                sent += static_cast<size_t>(w);
+            }
+            local += msg_size;
+        }
+        total.fetch_add(local, std::memory_order_relaxed);
+    }
+
+    struct tcp_multi_echo_pairs {
+        std::optional<fn::tcp_listener> listener;
+        std::vector<fn::tcp_socket> clients;
+        std::vector<fn::tcp_socket> servers;
+
+        explicit tcp_multi_echo_pairs(size_t) : listener(fn::tcp_listener::bind(loopback_addr(0))) {
+            const size_t pair_count = std::max<size_t>(2, std::min<size_t>(8, std::thread::hardware_concurrency()));
+            const auto addr = listener->local_address();
+            clients.reserve(pair_count);
+            servers.reserve(pair_count);
+            auto accept_task = ft::task::create([&] {
+                for (size_t i = 0; i < pair_count; ++i) {
+                    if (auto s = listener->accept())
+                        servers.push_back(std::move(*s));
+                }
+            });
+            ft::scheduler::start(accept_task);
+            for (size_t i = 0; i < pair_count; ++i) {
+                if (auto c = fn::tcp_socket::connect(addr))
+                    clients.push_back(std::move(*c));
+            }
+            accept_task.await_task();
+        }
+
+        ~tcp_multi_echo_pairs() {
+            for (auto& s : clients)
+                s.close();
+            for (auto& s : servers)
+                s.close();
+            if (listener)
+                listener->close();
+        }
+    };
+}
+
+BENCHMARK_CPU(net_tcp_concurrent_echo, net_multi_scales) {
     static constexpr size_t num_clients = 32;
     static constexpr size_t msg_size = 64;
     auto listener = fn::tcp_listener::bind(loopback_addr(0));
@@ -563,81 +746,118 @@ BENCHMARK_CPU(net_tcp_concurrent_echo, net_conc_scales) {
         return;
     const auto addr = listener->local_address();
 
-    std::vector<ft::task> tasks;
-    tasks.reserve(num_clients);
+    const uint64_t base = scale / num_clients;
+    const uint64_t rem = scale % num_clients;
+    // Every accepted server must match its client's iteration count.
+    // Round up per client when scale is not divisible so both ends match cleanly,
+    // or use a shared exact count for the active clients.
+    const uint64_t iters_per_pair = std::max<uint64_t>(1, base + (rem ? 1 : 0));
+    const size_t active_clients = std::min<size_t>(num_clients, static_cast<size_t>(scale));
 
+    std::vector<ft::task> srv_tasks;
+    srv_tasks.reserve(active_clients);
     auto acceptor = ft::task::create([&] {
-        for (size_t k = 0; k < num_clients; ++k) {
+        for (size_t k = 0; k < active_clients; ++k) {
             auto s = listener->accept();
             if (!s)
                 break;
-            auto srv_coro = [sock = std::move(*s), scale]() mutable -> ft::task_coro<void> {
-                std::array<uint8_t, msg_size> buf{};
-                for (uint64_t i = 0; i < scale; ++i) {
-                    size_t got = 0;
-                    while (got < msg_size) {
-                        const int32_t r = co_await sock.async_recv(std::span<uint8_t>(buf.data() + got, msg_size - got));
-                        if (r <= 0)
-                            co_return;
-                        got += static_cast<size_t>(r);
-                    }
-                    size_t sent = 0;
-                    while (sent < msg_size) {
-                        const int32_t w = co_await sock.async_send(std::span<const uint8_t>(buf.data() + sent, msg_size - sent));
-                        if (w <= 0)
-                            co_return;
-                        sent += static_cast<size_t>(w);
-                    }
-                }
-                co_await sock.async_close();
-            };
-            auto c = srv_coro();
-            tasks.push_back(c.get_task());
-            ft::scheduler::start(tasks.back());
+            auto c = tcp_echo_server_owned_coro(std::move(*s), iters_per_pair, msg_size);
+            srv_tasks.push_back(c.get_task());
+            ft::scheduler::start(srv_tasks.back());
         }
     });
     ft::scheduler::start(acceptor);
 
     std::vector<ft::task> cli_tasks;
-    cli_tasks.reserve(num_clients);
+    cli_tasks.reserve(active_clients);
     std::atomic<uint64_t> total{0};
-    for (size_t k = 0; k < num_clients; ++k) {
-        auto cli_coro = [&, scale]() -> ft::task_coro<void> {
-            auto sock = co_await fn::tcp_socket::async_connect(addr);
-            if (!sock)
-                co_return;
-            std::array<uint8_t, msg_size> tx{};
-            std::array<uint8_t, msg_size> rx{};
-            tx.fill(0x5A);
-            uint64_t local = 0;
-            for (uint64_t i = 0; i < scale; ++i) {
-                size_t sent = 0;
-                while (sent < msg_size) {
-                    const int32_t w = co_await sock->async_send(std::span<const uint8_t>(tx.data() + sent, msg_size - sent));
-                    if (w <= 0)
-                        co_return;
-                    sent += static_cast<size_t>(w);
-                }
-                size_t got = 0;
-                while (got < msg_size) {
-                    const int32_t r = co_await sock->async_recv(std::span<uint8_t>(rx.data() + got, msg_size - got));
-                    if (r <= 0)
-                        co_return;
-                    got += static_cast<size_t>(r);
-                }
-                local += rx[0];
-            }
-            co_await sock->async_close();
-            total.fetch_add(local, std::memory_order_relaxed);
-        };
-        auto c = cli_coro();
+    for (size_t k = 0; k < active_clients; ++k) {
+        auto c = tcp_echo_client_connect_coro(addr, iters_per_pair, msg_size, total);
         cli_tasks.push_back(c.get_task());
         ft::scheduler::start(cli_tasks.back());
     }
     ft::task::await_multiple(cli_tasks, false);
     acceptor.await_task();
-    ft::task::await_multiple(tasks, false);
+    ft::task::await_multiple(srv_tasks, false);
     listener->close();
+    volatile uint64_t sink = total.load(std::memory_order_relaxed);
+    (void)sink;
+}
+
+BENCHMARK_CUSTOM(net_tcp_multiworker_echo_64b, net_multi_scales, tcp_multi_echo_pairs) {
+    static constexpr size_t msg_size = 64;
+    const size_t n = std::min(item.clients.size(), item.servers.size());
+    if (n == 0)
+        return;
+    std::vector<ft::task> tasks;
+    tasks.reserve(n * 2);
+    std::atomic<uint64_t> total{0};
+    const uint64_t base = scale / n;
+    const uint64_t rem = scale % n;
+    for (size_t i = 0; i < n; ++i) {
+        const uint64_t iters = base + (i < rem ? 1 : 0);
+        if (iters == 0)
+            continue;
+        auto s = tcp_pair_server_coro(item.servers[i], iters, msg_size);
+        auto c = tcp_pair_client_coro(item.clients[i], iters, msg_size, total);
+        tasks.push_back(s.get_task());
+        tasks.push_back(c.get_task());
+        ft::scheduler::start(tasks[tasks.size() - 2]);
+        ft::scheduler::start(tasks[tasks.size() - 1]);
+    }
+    ft::task::await_multiple(tasks, false);
+    volatile uint64_t sink = total.load(std::memory_order_relaxed);
+    (void)sink;
+}
+
+BENCHMARK_CUSTOM(net_tcp_multiworker_echo_4k, net_multi_scales, tcp_multi_echo_pairs) {
+    static constexpr size_t msg_size = 4096;
+    const size_t n = std::min(item.clients.size(), item.servers.size());
+    if (n == 0)
+        return;
+    std::vector<ft::task> tasks;
+    tasks.reserve(n * 2);
+    std::atomic<uint64_t> total{0};
+    const uint64_t base = scale / n;
+    const uint64_t rem = scale % n;
+    for (size_t i = 0; i < n; ++i) {
+        const uint64_t iters = base + (i < rem ? 1 : 0);
+        if (iters == 0)
+            continue;
+        auto s = tcp_pair_server_coro(item.servers[i], iters, msg_size);
+        auto c = tcp_pair_client_coro(item.clients[i], iters, msg_size, total);
+        tasks.push_back(s.get_task());
+        tasks.push_back(c.get_task());
+        ft::scheduler::start(tasks[tasks.size() - 2]);
+        ft::scheduler::start(tasks[tasks.size() - 1]);
+    }
+    ft::task::await_multiple(tasks, false);
+    volatile uint64_t sink = total.load(std::memory_order_relaxed);
+    (void)sink;
+}
+
+BENCHMARK_CUSTOM(net_tcp_multiworker_pipeline_4k, net_multi_scales, tcp_multi_echo_pairs) {
+    static constexpr size_t msg_size = 4096;
+    const size_t n = std::min(item.clients.size(), item.servers.size());
+    if (n == 0)
+        return;
+    std::vector<ft::task> tasks;
+    tasks.reserve(n * 2);
+    std::atomic<uint64_t> total{0};
+    const uint64_t base = scale / n;
+    const uint64_t rem = scale % n;
+    for (size_t i = 0; i < n; ++i) {
+        const uint64_t iters = base + (i < rem ? 1 : 0);
+        if (iters == 0)
+            continue;
+        auto s = tcp_pipeline_sink_coro(item.servers[i], iters, msg_size);
+        auto c = tcp_pipeline_src_coro(item.clients[i], iters, msg_size, total);
+        tasks.push_back(s.get_task());
+        tasks.push_back(c.get_task());
+        ft::scheduler::start(tasks[tasks.size() - 2]);
+        ft::scheduler::start(tasks[tasks.size() - 1]);
+    }
+    ft::task::await_multiple(tasks, false);
     volatile uint64_t sink = total.load(std::memory_order_relaxed);
     (void)sink;
 }

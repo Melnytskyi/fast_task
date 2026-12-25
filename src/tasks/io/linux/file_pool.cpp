@@ -16,6 +16,46 @@
 #include <tasks/io/linux/linux_state.hpp>
 
 namespace fast_task::io::detail {
+    int32_t file_pool_execute_inline(linux_io_backend& base, io_request* handle) noexcept {
+        auto& req = linux_io_access::data(handle);
+        if (linux_io_access::cancel_requested(handle).load(std::memory_order_acquire) ||
+            !base.is_fd_epoch_current(req.fd, linux_io_access::fd_epoch(handle))) {
+            return -ECANCELED;
+        }
+        const int fd = req.fd;
+        const uint64_t off = req.offset;
+        const uint32_t len = req.b.len;
+        if (req.opcode == operations::fsync) {
+            int rc;
+            do {
+                rc = req.flags ? ::fdatasync(fd) : ::fsync(fd);
+            } while (rc < 0 && errno == EINTR);
+            return (rc == 0) ? 0 : -errno;
+        }
+        if (req.opcode == operations::read) {
+            void* buf = const_cast<void*>(req.b.buf);
+            ssize_t n;
+            do {
+                n = (off == UINT64_MAX)
+                        ? ::read(fd, buf, len)
+                        : ::pread(fd, buf, len, static_cast<off_t>(off));
+            } while (n < 0 && errno == EINTR);
+            return (n >= 0) ? static_cast<int32_t>(n) : -errno;
+        }
+        const void* buf = req.b.buf;
+        if (off == UINT64_MAX) {
+            ssize_t n = raw_pwrite_append(fd, buf, len);
+            if (n < 0 && (-n == ENOTSUP || -n == EOPNOTSUPP || -n == ENOSYS || -n == EINVAL))
+                return fallback_append_write(base, fd, buf, len);
+            return static_cast<int32_t>(n);
+        }
+        ssize_t n;
+        do {
+            n = ::pwrite(fd, buf, len, static_cast<off_t>(off));
+        } while (n < 0 && errno == EINTR);
+        return (n >= 0) ? static_cast<int32_t>(n) : -errno;
+    }
+
     namespace {
         void file_pool_worker_loop(linux_io_backend& base, file_pool_state& fp) noexcept {
             for (;;) {
@@ -35,51 +75,8 @@ namespace fast_task::io::detail {
                     fc.next = nullptr;
                 }
 
-                int32_t res = 0;
+                const int32_t res = file_pool_execute_inline(base, h);
                 auto& req = linux_io_access::data(h);
-                if (linux_io_access::cancel_requested(h).load(std::memory_order_acquire) ||
-                    !base.is_fd_epoch_current(req.fd, linux_io_access::fd_epoch(h))) {
-                    res = -ECANCELED;
-                } else {
-                    const int fd = req.fd;
-                    const uint64_t off = req.offset;
-                    const uint32_t len = req.b.len;
-                    if (req.opcode == operations::fsync) {
-                        int rc;
-                        do {
-                            rc = req.flags ? ::fdatasync(fd) : ::fsync(fd);
-                        } while (rc < 0 && errno == EINTR);
-                        res = (rc == 0) ? 0 : -errno;
-                    } else if (req.opcode == operations::read) {
-                        void* buf = const_cast<void*>(req.b.buf);
-                        ssize_t n;
-                        do {
-                            n = (off == UINT64_MAX)
-                                    ? ::read(fd, buf, len)
-                                    : ::pread(fd, buf, len, static_cast<off_t>(off));
-                        } while (n < 0 && errno == EINTR);
-                        res = (n >= 0) ? static_cast<int32_t>(n) : -errno;
-                    } else {
-                        const void* buf = req.b.buf;
-                        ssize_t n;
-                        if (off == UINT64_MAX) {
-                            struct iovec iov{const_cast<void*>(buf), len};
-                            do {
-                                n = ::pwritev2(fd, &iov, 1, -1, RWF_APPEND);
-                            } while (n < 0 && errno == EINTR);
-                            if (n < 0 && (errno == ENOTSUP || errno == EOPNOTSUPP || errno == ENOSYS || errno == EINVAL)) {
-                                res = fallback_append_write(base, fd, buf, len);
-                            } else {
-                                res = (n >= 0) ? static_cast<int32_t>(n) : -errno;
-                            }
-                        } else {
-                            do {
-                                n = ::pwrite(fd, buf, len, static_cast<off_t>(off));
-                            } while (n < 0 && errno == EINTR);
-                            res = (n >= 0) ? static_cast<int32_t>(n) : -errno;
-                        }
-                    }
-                }
 
                 req.file_comp.next = nullptr;
                 req.file_comp.res = res;
@@ -107,11 +104,13 @@ namespace fast_task::io::detail {
             if (fp.stop)
                 throw std::system_error(ECANCELED, std::generic_category(), "file IO pool stopped");
             if (!fp.started) {
-                const unsigned nthreads = std::clamp(
-                    static_cast<unsigned>(fast_task::native::thread::hardware_concurrency()),
-                    2u,
-                    4u
-                );
+                const unsigned nthreads = (fp.max_threads > 0)
+                                              ? static_cast<unsigned>(fp.max_threads)
+                                              : std::clamp(
+                                                    static_cast<unsigned>(fast_task::native::thread::hardware_concurrency()),
+                                                    2u,
+                                                    4u
+                                                );
                 fp.starting = true;
                 try {
                     fp.threads.reserve(nthreads);

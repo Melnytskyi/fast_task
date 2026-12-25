@@ -9,6 +9,7 @@
 #include "task.hpp"
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <list>
 #include <span>
@@ -294,6 +295,150 @@ namespace fast_task {
 
         bool FT_API preemption_enabled();
         runtime_stats FT_API get_runtime_stats();
+
+        namespace io {
+            // Controls who drives event-completion polling on shared backends (shared io_uring, epoll, IOCP):
+            // - workers: scheduler workers (where allow_driver_polling == true) take turns polling via
+            //   driver_context when idle or every N tasks (0 extra OS threads, lowest wakeup hop).
+            // - dedicated_threads: spawns internal OS poller thread(s) dedicated to reaping I/O completions
+            //   and pushing ready tasks into worker pools (isolates I/O latency when all scheduler workers
+            //   are saturated with long non-yielding CPU tasks or have allow_driver_polling == false).
+            enum class polling_mode : uint8_t {
+                workers,
+                dedicated_threads,
+            };
+
+            namespace backend {
+                enum class uring_mode : uint8_t {
+                    per_worker_with_shared_fallback, // Architecture B on serving workers + Arch A fallback (default)
+                    shared_only,                     // Architecture A only (single shared io_uring)
+                };
+
+                struct io_uring {
+                    uring_mode mode = uring_mode::per_worker_with_shared_fallback;
+                    polling_mode polling = polling_mode::workers; // Poller mode for the shared ring
+                    uint32_t worker_entries = 512;                // Power of 2 in [32, 32768]
+                    uint32_t shared_entries = 1024;               // Power of 2 in [32, 32768]
+                    uint32_t fixed_file_slots = 1024;             // 0 disables IORING_REGISTER_FILES; max 32768
+                    uint8_t submit_batch_size = 32;               // [1, 64]; 1 disables deferred batching
+                    bool adaptive_ring_sizing = true;             // Step down entries on -ENOMEM before failing
+                    bool enable_sqpoll = false;                   // Opt-in IORING_SETUP_SQPOLL on shared ring
+                    uint32_t sqpoll_idle_ms = 2000;
+                };
+
+                // Linux epoll cannot poll regular disk files (epoll_ctl returns EPERM on regular files).
+                // Cache-hit RWF_NOWAIT reads/writes run inline, while blocking cache-miss pread/pwrite/fsync
+                // either offload to a separate helper pool or execute inline on the calling worker:
+                enum class epoll_file_mode : uint8_t {
+                    dedicated_pool,   // Offload blocking disk pread/pwrite/fsync to file_pool threads (default)
+                    inline_on_worker, // Run pread/pwrite/fsync directly on the calling worker (0 helper threads)
+                };
+
+                struct epoll {
+                    polling_mode polling = polling_mode::workers;
+                    uint16_t poller_threads = 1; // Used only when polling == polling_mode::dedicated_threads (1)
+                    epoll_file_mode file_mode = epoll_file_mode::dedicated_pool;
+                    uint16_t file_pool_threads = 0;      // Used when file_mode == dedicated_pool; 0 = auto (2..4)
+                    uint32_t fast_fd_table_limit = 4096; // Flat vector limit before hash-map fallback (>= 64)
+                    uint8_t submit_batch_size = 32;      // [1, 64]
+                    uint16_t max_events_per_wait = 64;   // epoll_wait batch size [8, 512]
+                };
+
+                struct iocp {
+                    polling_mode polling = polling_mode::workers;
+                    uint16_t poller_threads = 1;                      // Used when polling == dedicated_threads (1..256)
+                    uint32_t concurrency_hint = 0;                    // NT KQUEUE NumberOfConcurrentThreads (0 = logical CPU count)
+                    uint16_t dequeue_batch_size = 64;                 // GetQueuedCompletionStatusEx ulCount [1, 256]
+                    bool skip_completion_port_on_sync_success = true; // FILE_SKIP_COMPLETION_PORT_ON_SUCCESS on files & sockets
+                    uint32_t shutdown_drain_timeout_ms = 2000;
+                };
+
+                struct automatic {};
+                struct disabled {};
+
+                /* =========================================================================
+                 * Future Backends (Planned / Reserved for Upcoming Platform & Kernel Support)
+                 * =========================================================================
+                 *
+                 * // macOS / FreeBSD / OpenBSD / NetBSD event notification (kevent64 + POSIX AIO / file pool)
+                 * struct kqueue {
+                 *     polling_mode polling = polling_mode::workers;
+                 *     uint16_t poller_threads = 1;
+                 *     uint16_t file_pool_threads = 0; // 0 = auto, or POSIX AIO where supported
+                 *     uint16_t max_events_per_wait = 64;
+                 * };
+                 *
+                 * // Windows 11+ IoRing API (CreateIoRing / SubmitIoRing — batched SQ/CQ rings on Windows,
+                 * // supporting registered file handles & pre-mapped buffers, analogous to Linux io_uring)
+                 * struct win_ioring {
+                 *     bool per_worker_rings = true;
+                 *     uint32_t sq_entries = 512;
+                 *     uint32_t cq_entries = 1024;
+                 *     uint32_t registered_file_slots = 1024;
+                 *     uint8_t submit_batch_size = 32;
+                 * };
+                 *
+                 * // Windows Registered I/O (Winsock RIO — RIOSend / RIOReceive / RIODequeueCompletion
+                 * // user-space pinned-buffer socket rings with IOCP or busy-spin completion notification)
+                 * struct winsock_rio {
+                 *     polling_mode polling = polling_mode::workers;
+                 *     uint32_t completion_queue_size = 4096;
+                 *     uint32_t max_outstanding_rq = 1024;
+                 * };
+                 *
+                 * // Portable POSIX poll() / ppoll() fallback for embedded / niche UNIX targets without epoll/kqueue
+                 * struct posix_poll {
+                 *     polling_mode polling = polling_mode::workers;
+                 *     uint16_t file_pool_threads = 2;
+                 * };
+                 *
+                 * // Linux AF_XDP / user-space zero-copy UMEM packet rings for kernel-bypass networking
+                 * struct af_xdp {
+                 *     uint32_t umem_frames = 4096;
+                 *     uint32_t frame_size = 2048;
+                 *     uint32_t fill_ring_entries = 2048;
+                 *     uint32_t comp_ring_entries = 2048;
+                 *     bool zero_copy = true;
+                 * };
+                 */
+            }
+
+            enum class active_backend : uint8_t {
+                automatic = 0,
+                io_uring = 1,
+                epoll = 2,
+                iocp = 3,
+                disabled = 4,
+            };
+
+            enum class c_result : uint8_t {
+                ok = 0,
+                invalid_config = 1,
+                invalid_os = 2,
+                unsupported_backend = 3,
+                already_in_use = 4,
+                already_stopped = 5,
+                reentrant = 6,
+            };
+
+            // Note: configuring an io backend must not be called from inside an I/O completion
+            // callback or while the runtime holds an active backend lease (returns reentrant).
+            // All overloads are noexcept. Note that on worker pools with allow_driver_polling == false,
+            // per-worker io_uring rings are also suppressed in favor of the shared fallback backend.
+            FT_API c_result configure(const backend::io_uring& config) noexcept;
+            FT_API c_result configure(const backend::epoll& config) noexcept;
+            FT_API c_result configure(const backend::iocp& config) noexcept;
+            FT_API c_result configure(const backend::automatic& config) noexcept;
+            FT_API c_result configure(const backend::disabled& config) noexcept;
+            FT_API active_backend current_backend() noexcept;
+
+            // Future overloads:
+            // FT_API c_result configure(backend::kqueue&& config);
+            // FT_API c_result configure(backend::win_ioring&& config);
+            // FT_API c_result configure(backend::winsock_rio&& config);
+            // FT_API c_result configure(backend::posix_poll&& config);
+            // FT_API c_result configure(backend::af_xdp&& config);
+        }
     }
 }
 

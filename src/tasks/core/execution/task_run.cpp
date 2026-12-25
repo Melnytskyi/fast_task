@@ -243,7 +243,19 @@ namespace fast_task {
             void* caller_fiber = __tsan_get_current_fiber();
             __tsan_switch_to_fiber(ex.tsan_fiber, 0);
 #endif
+#ifdef FT_ASAN_ENABLED
+            // Keep the caller's fake_stack strictly local so worker and fiber never overwrite each other.
+            void* asan_caller_fake = nullptr;
+            __sanitizer_start_switch_fiber(&asan_caller_fake, ex.stack_ptr, ex.stack_size);
+#endif
             stack_current_context = std::move(stack_current_context).resume();
+#ifdef FT_ASAN_ENABLED
+            {
+                const void* prev_bottom = nullptr;
+                size_t prev_size = 0;
+                __sanitizer_finish_switch_fiber(asan_caller_fake, &prev_bottom, &prev_size);
+            }
+#endif
 #ifdef FT_TSAN_ENABLED
             __tsan_switch_to_fiber(caller_fiber, 0);
             if (!stack_current_context && ex.tsan_fiber) {
@@ -272,7 +284,18 @@ namespace fast_task {
             ex.tsan_fiber = __tsan_create_fiber(0);
             __tsan_switch_to_fiber(ex.tsan_fiber, 0);
     #endif
+    #ifdef FT_ASAN_ENABLED
+            void* asan_caller_fake = nullptr;
+            __sanitizer_start_switch_fiber(&asan_caller_fake, ex.stack_ptr, ex.stack_size);
+    #endif
             stack_current_context = boost::context::callcc(std::allocator_arg, boost::context::preallocated(ss.sp, ss.size, ss), stack_alloc, context_exec);
+    #ifdef FT_ASAN_ENABLED
+            {
+                const void* prev_bottom = nullptr;
+                size_t prev_size = 0;
+                __sanitizer_finish_switch_fiber(asan_caller_fake, &prev_bottom, &prev_size);
+            }
+    #endif
     #ifdef FT_TSAN_ENABLED
             __tsan_switch_to_fiber(caller_fiber, 0);
             if (!stack_current_context && ex.tsan_fiber) {
@@ -304,7 +327,18 @@ namespace fast_task {
                 ex.tsan_fiber = __tsan_create_fiber(0);
                 __tsan_switch_to_fiber(ex.tsan_fiber, 0);
     #endif
+    #ifdef FT_ASAN_ENABLED
+                void* asan_caller_fake = nullptr;
+                __sanitizer_start_switch_fiber(&asan_caller_fake, ex.stack_ptr, ex.stack_size);
+    #endif
                 stack_current_context = boost::context::callcc(std::allocator_arg, boost::context::preallocated(ss.sp, ss.size, ss), stack_alloc, context_ex_handle);
+    #ifdef FT_ASAN_ENABLED
+                {
+                    const void* prev_bottom = nullptr;
+                    size_t prev_size = 0;
+                    __sanitizer_finish_switch_fiber(asan_caller_fake, &prev_bottom, &prev_size);
+                }
+    #endif
     #ifdef FT_TSAN_ENABLED
                 __tsan_switch_to_fiber(caller_fiber, 0);
                 if (!stack_current_context && ex.tsan_fiber) {

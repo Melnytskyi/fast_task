@@ -154,6 +154,17 @@ namespace fast_task {
     #include <valgrind/memcheck.h>
     #include <valgrind/valgrind.h>
 
+    #if defined(__SANITIZE_ADDRESS__)
+        #define FT_LS_ASAN 1
+    #elif defined(__has_feature)
+        #if __has_feature(address_sanitizer)
+            #define FT_LS_ASAN 1
+        #endif
+    #endif
+    #ifdef FT_LS_ASAN
+        #include <sanitizer/asan_interface.h>
+    #endif
+
     #ifndef FT_GUARD_PAGE_COUNT
         #define FT_GUARD_PAGE_COUNT 1
     #endif
@@ -234,6 +245,14 @@ namespace fast_task {
                 if (clear_offset < result.size)
                     memset(stack_base + clear_offset, 0xCC, result.size - clear_offset);
             }
+    #ifdef FT_LS_ASAN
+            {
+                auto* stack_base = static_cast<char*>(result.sp) - result.size;
+                const size_t clear_offset = std::min(guard_page_size, result.size);
+                if (clear_offset < result.size)
+                    __asan_unpoison_memory_region(stack_base + clear_offset, result.size - clear_offset);
+            }
+    #endif
             return result;
         }
         return create_stack(size__);

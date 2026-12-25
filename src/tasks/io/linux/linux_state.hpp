@@ -7,11 +7,9 @@
 #ifndef SRC_TASKS_IO_LINUX_STATE
 #define SRC_TASKS_IO_LINUX_STATE
 
-#ifndef _WIN32
+#include <tasks/io/io_platform.hpp>
 
-#ifndef FT_ENABLE_IO_URING
-    #define FT_ENABLE_IO_URING 1
-#endif
+#if FT_OS_LINUX
 
 #include <atomic>
 #include <concurrentqueue/moodycamel/concurrentqueue.h>
@@ -65,6 +63,10 @@ namespace fast_task::io {
             wait_poll
         };
 
+        // Multi-CQE state machine for io_uring sendfile/sendv_file:
+        //   prefix -> file_to_pipe -> pipe_to_sock (repeats until remaining==0) -> postfix.
+        //   Any EAGAIN/short write transitions to the corresponding wait_pollout_* stage
+        //   and resumes the interrupted stage once POLLOUT fires.
         enum class splice_stage_t : uint8_t {
             prefix = 0,
             file_to_pipe,
@@ -155,8 +157,11 @@ namespace fast_task::io {
 
             int32_t flags = 0;
             int32_t linked_error = 0;
-            uint32_t splice_total = 0;
-            uint32_t splice_last_chunk = 0;
+            union {
+                uint32_t splice_total = 0;
+                int32_t ring_main_res;
+            };
+            uint32_t ring_main_flags = 0;
         };
 
         static_assert(std::is_trivially_destructible_v<linux_request_data>, "linux_request_data must be trivially destructible");
@@ -206,11 +211,27 @@ namespace fast_task::io {
             }
 
             static int32_t& ring_main_res(io_request* req) noexcept {
-                return req->ring_main_res_;
+                return data(req).ring_main_res;
             }
 
             static uint32_t& ring_main_flags(io_request* req) noexcept {
-                return req->ring_main_flags_;
+                return data(req).ring_main_flags;
+            }
+
+            static std::atomic<linux_io_engine*>& owner_engine(io_request* req) noexcept {
+                return req->owner_engine_;
+            }
+
+            static linux_io_engine* tag_worker_engine(linux_io_engine* p) noexcept {
+                return p ? reinterpret_cast<linux_io_engine*>(reinterpret_cast<uintptr_t>(p) | uintptr_t(1)) : nullptr;
+            }
+
+            static bool is_worker_engine_ptr(const linux_io_engine* p) noexcept {
+                return (reinterpret_cast<uintptr_t>(p) & uintptr_t(1)) != 0;
+            }
+
+            static linux_io_engine* untag_engine_ptr(linux_io_engine* p) noexcept {
+                return reinterpret_cast<linux_io_engine*>(reinterpret_cast<uintptr_t>(p) & ~uintptr_t(1));
             }
         };
 
@@ -220,11 +241,22 @@ namespace fast_task::io {
         void wake_eventfd(int fd) noexcept;
         void drain_eventfd(int fd) noexcept;
 
-        struct FT_API_LOCAL linux_io_backend : io_backend {
+        // Low-bit pointer tag on io_request::owner_engine_ distinguishes Tier-1 worker_uring
+        // rings (bit 0 == 1) from Tier-2 shared linux_io_backend engines (bit 0 == 0).
+        // Align requirement guarantees bit 0 is always free.
+        struct FT_API_LOCAL linux_io_engine {
+            virtual ~linux_io_engine() = default;
+            virtual void wake() noexcept = 0;
+            virtual void submit_cancel(io_request* cancel_req, io_request* target, bool allow_spawn) noexcept = 0;
+        };
+        static_assert(alignof(linux_io_engine) >= 2, "linux_io_engine must be at least 2-byte aligned for low-bit tagging");
+
+        struct FT_API_LOCAL linux_io_backend : io_backend, linux_io_engine {
             int wakeup_eventfd = -1;
             int init_error = 0;
             moodycamel::ConcurrentQueue<io_request*> queue;
             std::atomic<uint32_t> pending_submissions{0};
+            std::atomic<bool> wake_sent{false};
             std::mutex file_append_mtx;
 
             ~linux_io_backend() override {
@@ -238,8 +270,41 @@ namespace fast_task::io {
                 wake_eventfd(wakeup_eventfd);
             }
 
+            void submit_cancel(io_request* cancel_req, io_request* target, bool allow_spawn) noexcept override {
+                auto& req = linux_io_access::data(cancel_req);
+                req.opcode = operations::async_cancel;
+                req.cancel_target = target;
+                try {
+                    submit(cancel_req, allow_spawn, false);
+                } catch (...) {
+                    linux_io_access::clear_in_flight(cancel_req);
+                }
+            }
+
+            void notify_submission_coalesced(bool allow_spawn) noexcept {
+                if (!allow_spawn) {
+                    fast_task::util::driver_notify_io_submission_no_spawn();
+                    return;
+                }
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                if (!wake_sent.load(std::memory_order_acquire) &&
+                    !wake_sent.exchange(true, std::memory_order_acq_rel)) {
+                    fast_task::util::driver_notify_io_submission();
+                }
+            }
+
+            void clear_wake_sent() noexcept {
+                wake_sent.store(false, std::memory_order_release);
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+            }
+
             virtual void submit(io_request* handle, bool allow_spawn, bool is_resubmit) = 0;
+            virtual void submit_bulk(io_request** handles, size_t count, bool allow_spawn, bool pre_marked) {
+                for (size_t i = 0; i < count; ++i)
+                    submit(handles[i], allow_spawn, pre_marked);
+            }
             virtual void cleanup_fd(int) noexcept {}
+            virtual void unregister_fixed_fd(int) noexcept {}
             virtual bool is_fd_epoch_current(int, uint32_t) noexcept {
                 return true;
             }
@@ -251,6 +316,7 @@ namespace fast_task::io {
             io_request* submit_head = nullptr;
             io_request* submit_tail = nullptr;
             std::vector<fast_task::native::thread> threads;
+            uint16_t max_threads = 0; // 0 = auto clamp(hw_concurrency, 2, 4)
             bool starting = false;
             bool started = false;
             bool stop = false;
@@ -261,18 +327,41 @@ namespace fast_task::io {
             std::atomic<uint32_t> ready_completions{0};
         };
 
+        ssize_t raw_pwrite_append(int fd, const void* buf, uint32_t len) noexcept;
         int32_t fallback_append_write(linux_io_backend& st, int fd, const void* buf, uint32_t len) noexcept;
 
+        int32_t file_pool_execute_inline(linux_io_backend& base, io_request* handle) noexcept;
         void file_pool_submit(linux_io_backend& base, file_pool_state& fp, io_request* handle);
         bool file_pool_try_cancel(file_pool_state& fp, io_request* target) noexcept;
         io_request* file_pool_cancel_fd(file_pool_state& fp, int fd) noexcept;
         bool file_pool_drain_completions(linux_io_backend& base, file_pool_state& fp, void (*complete_fn)(linux_io_backend&, io_request*, int32_t, uint32_t) noexcept) noexcept;
         void file_pool_shutdown(linux_io_backend& base, file_pool_state& fp, void (*complete_fn)(linux_io_backend&, io_request*, int32_t, uint32_t) noexcept) noexcept;
 
+        // Shared socket helpers implemented in epoll_socket_ops.cpp.
+        uint32_t poll_mask_to_epoll(short mask) noexcept;
+        int32_t epoll_to_poll_mask(uint32_t ev) noexcept;
+        op_status try_execute_socket_op(io_request* h, int32_t& out_res, uint32_t& out_poll_mask);
+
+        struct epoll_options {
+            uint16_t file_pool_threads = 0;      // 0 = auto (clamp(hw_concurrency, 2, 4))
+            bool file_inline_on_worker = false;  // epoll_file_mode::inline_on_worker
+            uint32_t fast_fd_table_limit = 4096; // flat vector limit before hash-map fallback
+            uint16_t max_events_per_wait = 64;   // epoll_wait batch size [8, 512]
+        };
+
+        struct uring_options {
+            uint32_t entries = 1024;
+            uint32_t fixed_file_slots = 1024;
+            bool adaptive_ring_sizing = true;
+            bool enable_sqpoll = false;
+            uint32_t sqpoll_idle_ms = 2000;
+            bool single_poller_dedicated = false;
+        };
+
 #if FT_ENABLE_IO_URING
-        linux_io_backend* try_create_uring_reactor(int wakeup_eventfd, int& out_err);
+        linux_io_backend* try_create_uring_reactor(int wakeup_eventfd, int& out_err, const uring_options& opts = {});
 #endif
-        linux_io_backend* create_epoll_reactor(int wakeup_eventfd, int& out_err);
+        linux_io_backend* create_epoll_reactor(int wakeup_eventfd, int& out_err, const epoll_options& opts = {});
     }
 }
 

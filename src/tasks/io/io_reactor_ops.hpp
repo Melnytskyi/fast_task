@@ -15,6 +15,7 @@ namespace fast_task::io {
         virtual bool has_ready_work() noexcept = 0;
         virtual bool poll(int timeout_ms) = 0;
         virtual bool poll_one_for_cancel() noexcept { return false; }
+        virtual int pollable_fd() const noexcept { return -1; }
         virtual void wake() noexcept = 0;
         virtual void shutdown_drain() noexcept {}
     };
@@ -71,6 +72,18 @@ namespace fast_task::io {
             completing_request_guard(const completing_request_guard&) = delete;
             completing_request_guard& operator=(const completing_request_guard&) = delete;
             ~completing_request_guard() noexcept;
+        };
+
+        struct FT_API_LOCAL completing_batch_guard {
+            const void* prev = nullptr;
+            bool tier1_local = false;
+
+            explicit completing_batch_guard(bool is_tier1_local = false) noexcept;
+            completing_batch_guard(const completing_batch_guard&) = delete;
+            completing_batch_guard& operator=(const completing_batch_guard&) = delete;
+            ~completing_batch_guard() noexcept;
+
+            void set_request(const void* req) noexcept;
         };
 
         io_backend* create_platform_reactor();

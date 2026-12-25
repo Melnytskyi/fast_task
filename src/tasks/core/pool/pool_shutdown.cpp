@@ -128,10 +128,7 @@ namespace fast_task {
         if (!storage.is_global &&
             !glob.shutdown.executors_down.load(std::memory_order_acquire) &&
             glob.driver.driver_needed()) {
-            if (glob.driver.try_claim()) {
-                driver_context::lock_guard driver_guard(glob.driver, std::adopt_lock);
-                glob.driver.poll(nullptr);
-            }
+            (void)glob.driver.try_poll_once(nullptr, /*handoff_after=*/false);
             if (glob.driver.driver_needed())
                 glob.driver.handoff();
         }

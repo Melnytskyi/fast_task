@@ -31,6 +31,17 @@
     #include <sanitizer/tsan_interface.h>
 #endif
 
+#if defined(__SANITIZE_ADDRESS__)
+    #define FT_ASAN_ENABLED 1
+#elif defined(__has_feature)
+    #if __has_feature(address_sanitizer)
+        #define FT_ASAN_ENABLED 1
+    #endif
+#endif
+#ifdef FT_ASAN_ENABLED
+    #include <sanitizer/common_interface_defs.h>
+#endif
+
 namespace fast_task {
     struct FT_API_LOCAL task_object::execution_data {
         fast_task::time_point::rep timeout = fast_task::time_point::min().time_since_epoch().count();
@@ -46,6 +57,11 @@ namespace fast_task {
         void* stack_ptr = nullptr;
         size_t stack_size = 0;
         unsigned int valgrind_stack_id = 0;
+#endif
+#ifdef FT_ASAN_ENABLED
+        void* asan_fake_stack = nullptr;
+        const void* asan_caller_stack_bottom = nullptr;
+        size_t asan_caller_stack_size = 0;
 #endif
 #if defined(FT_EXCEPTION_POLICY_PRESERVE)
         std::exception_ptr switch_preserve;

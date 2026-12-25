@@ -45,6 +45,8 @@ namespace fast_task {
 
     inline void wake_control(worker_pool_storage& pool) noexcept {
         pool.work_event.notify_all();
+        if (pool.io_park.has_waiters())
+            pool.io_park.wake_all();
         pool.dormant_event.notify_all();
         glob.driver.wake();
     }

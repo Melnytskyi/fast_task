@@ -1,0 +1,282 @@
+// Copyright Danyil Melnytskyi 2022-Present
+//
+// Distributed under the Boost Software License, Version 1.0.
+// (See accompanying file LICENSE or copy at
+// http://www.boost.org/LICENSE_1_0.txt)
+
+#ifndef SRC_NET_UDP_WIN_INTERNAL
+#define SRC_NET_UDP_WIN_INTERNAL
+
+#ifdef _WIN32
+
+#include "net_win_common.hpp"
+
+namespace fast_task::net {
+    class FT_API_LOCAL udp_handle {
+        SOCKET sock = INVALID_SOCKET;
+
+    public:
+        static void* operator new(size_t size) {
+            if (size <= small_64_allocator::block_size - sizeof(uint16_t))
+                return alloc_pool_64();
+            return ::operator new(size);
+        }
+
+        static void operator delete(void* p, size_t size) noexcept {
+            if (!p)
+                return;
+            if (size <= small_64_allocator::block_size - sizeof(uint16_t))
+                free_pool_64(p);
+            else
+                ::operator delete(p);
+        }
+
+        explicit udp_handle(SOCKET s) : sock(s) {
+            if (sock != INVALID_SOCKET)
+                io::register_handle(reinterpret_cast<HANDLE>(sock), nullptr);
+        }
+
+        ~udp_handle() {
+            close_socket();
+        }
+
+        udp_handle(const udp_handle&) = delete;
+        udp_handle& operator=(const udp_handle&) = delete;
+
+        SOCKET get_socket() const noexcept {
+            return sock;
+        }
+
+        bool set_configuration(const udp_configuration& config) {
+            int cfg = !config.allow_ip4;
+            if (setsockopt(sock, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<char*>(&cfg), sizeof(cfg)) == SOCKET_ERROR)
+                return false;
+
+            cfg = config.reuse_address ? 1 : 0;
+            if (setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<char*>(&cfg), sizeof(cfg)) == SOCKET_ERROR)
+                return false;
+
+            cfg = config.enable_broadcast ? 1 : 0;
+            if (setsockopt(sock, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<char*>(&cfg), sizeof(cfg)) == SOCKET_ERROR)
+                return false;
+
+            cfg = static_cast<int>(config.recv_timeout_ms);
+            if (setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<char*>(&cfg), sizeof(cfg)) == SOCKET_ERROR)
+                return false;
+
+            cfg = static_cast<int>(config.send_timeout_ms);
+            if (setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<char*>(&cfg), sizeof(cfg)) == SOCKET_ERROR)
+                return false;
+
+            if (config.recv_buffer_size > 0) {
+                cfg = static_cast<int>(config.recv_buffer_size);
+                if (setsockopt(sock, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<char*>(&cfg), sizeof(cfg)) == SOCKET_ERROR)
+                    return false;
+            }
+
+            if (config.send_buffer_size > 0) {
+                cfg = static_cast<int>(config.send_buffer_size);
+                if (setsockopt(sock, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<char*>(&cfg), sizeof(cfg)) == SOCKET_ERROR)
+                    return false;
+            }
+
+            if (config.dont_fragment) {
+                cfg = 1;
+                if (setsockopt(sock, IPPROTO_IPV6, IPV6_DONTFRAG, reinterpret_cast<char*>(&cfg), sizeof(cfg)) == SOCKET_ERROR)
+                    return false;
+                if (config.allow_ip4) {
+                    if (setsockopt(sock, IPPROTO_IP, IP_DONTFRAGMENT, reinterpret_cast<char*>(&cfg), sizeof(cfg)) == SOCKET_ERROR)
+                        return false;
+                }
+            }
+
+            cfg = config.multicast_loopback ? 1 : 0;
+            if (setsockopt(sock, IPPROTO_IPV6, IPV6_MULTICAST_LOOP, reinterpret_cast<char*>(&cfg), sizeof(cfg)) == SOCKET_ERROR)
+                return false;
+
+            cfg = config.multicast_ttl;
+            if (setsockopt(sock, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, reinterpret_cast<char*>(&cfg), sizeof(cfg)) == SOCKET_ERROR)
+                return false;
+
+            DWORD argp = 1;
+            if (ioctlsocket(sock, FIONBIO, &argp) == SOCKET_ERROR)
+                return false;
+
+            return true;
+        }
+
+        void close_socket() {
+            if (sock != INVALID_SOCKET) {
+                HANDLE hSock = reinterpret_cast<HANDLE>(sock);
+                ::CancelIoEx(hSock, nullptr);
+                io::unregister_handle(hSock);
+                closesocket(sock);
+                sock = INVALID_SOCKET;
+            }
+        }
+
+        address local_address() {
+            if (sock == INVALID_SOCKET)
+                return {};
+            universal_address addr{};
+            int socklen = sizeof(universal_address);
+            if (::getsockname(sock, reinterpret_cast<sockaddr*>(&addr), &socklen) == SOCKET_ERROR)
+                return {};
+            return to_address(addr);
+        }
+
+        address remote_address() {
+            if (sock == INVALID_SOCKET)
+                return {};
+            universal_address addr{};
+            int socklen = sizeof(universal_address);
+            if (::getpeername(sock, reinterpret_cast<sockaddr*>(&addr), &socklen) == SOCKET_ERROR)
+                return {};
+            return to_address(addr);
+        }
+    };
+
+    struct FT_API_LOCAL udp_recv_state : public native_state {
+        address* out_sender;
+        uint32_t* out_bytes;
+        int32_t bytes_io = 0;
+        DWORD flags = 0;
+        WSABUF buf{};
+        sockaddr_in6 sender_addr{};
+        INT sender_len = sizeof(sockaddr_in6);
+
+        udp_recv_state(udp_handle* h, address* sender, uint32_t* bytes, uint8_t* data, uint32_t size)
+            : native_state(&net_iocp_callback), out_sender(sender), out_bytes(bytes) {
+            io_sock = h ? h->get_socket() : INVALID_SOCKET;
+            out_processed_bytes = &bytes_io;
+            buf.buf = reinterpret_cast<char*>(data);
+            buf.len = size;
+            on_complete = [](void* base) {
+                auto* s = static_cast<udp_recv_state*>(base);
+                if (s->out_bytes)
+                    *s->out_bytes = s->bytes_io >= 0 ? static_cast<uint32_t>(s->bytes_io) : 0;
+                if (s->out_sender && s->error == 0)
+                    *s->out_sender = to_address(static_cast<void*>(&s->sender_addr));
+            };
+        }
+    };
+    static_assert(sizeof(udp_recv_state) <= sizeof(opaque_network_state::data), "udp_recv_state exceeded opaque_network_state::data");
+
+    struct udp_send_state : public native_state {
+        uint32_t* out_bytes;
+        int32_t bytes_io = 0;
+        WSABUF buf{};
+        sockaddr_in6 dest_addr{};
+
+        udp_send_state(udp_handle* h, uint32_t* bytes, const uint8_t* data, uint32_t size, const address* to = nullptr)
+            : native_state(&net_iocp_callback), out_bytes(bytes) {
+            io_sock = h ? h->get_socket() : INVALID_SOCKET;
+            out_processed_bytes = &bytes_io;
+            buf.buf = const_cast<char*>(reinterpret_cast<const char*>(data));
+            buf.len = size;
+            if (to)
+                memcpy(&dest_addr, to->get_data(), sizeof(dest_addr));
+            on_complete = [](void* base) {
+                auto* s = static_cast<udp_send_state*>(base);
+                if (s->out_bytes)
+                    *s->out_bytes = s->bytes_io >= 0 ? static_cast<uint32_t>(s->bytes_io) : 0;
+            };
+        }
+    };
+    static_assert(sizeof(udp_send_state) <= sizeof(opaque_network_state::data), "udp_send_state exceeded opaque_network_state::data");
+
+    struct udp_recvv_state : public native_state {
+        static constexpr size_t inline_cap = 6;
+        address* out_sender;
+        uint32_t* out_bytes;
+        int32_t bytes_io = 0;
+        DWORD flags = 0;
+        WSABUF* bufs = nullptr;
+        sockaddr_in6 sender_addr{};
+        INT sender_len = sizeof(sockaddr_in6);
+        uint8_t alloc_tier = 0;
+        WSABUF inline_bufs[inline_cap];
+
+        udp_recvv_state(udp_handle* h, address* sender, uint32_t* bytes)
+            : native_state(&net_iocp_callback), out_sender(sender), out_bytes(bytes) {
+            io_sock = h ? h->get_socket() : INVALID_SOCKET;
+            out_processed_bytes = &bytes_io;
+            on_complete = [](void* base) {
+                auto* s = static_cast<udp_recvv_state*>(base);
+                if (s->out_bytes)
+                    *s->out_bytes = s->bytes_io >= 0 ? static_cast<uint32_t>(s->bytes_io) : 0;
+                if (s->out_sender && s->error == 0)
+                    *s->out_sender = to_address(static_cast<void*>(&s->sender_addr));
+                free_wsabufs(s->bufs, s->alloc_tier);
+            };
+        }
+
+        ~udp_recvv_state() {
+            cancel_and_wait();
+            free_wsabufs(bufs, alloc_tier);
+        }
+    };
+    static_assert(sizeof(udp_recvv_state) <= sizeof(opaque_network_state::data), "udp_recvv_state exceeded opaque_network_state::data");
+
+    struct udp_sendv_state : public native_state {
+        static constexpr size_t inline_cap = 6;
+        uint32_t* out_bytes;
+        int32_t bytes_io = 0;
+        WSABUF* bufs = nullptr;
+        sockaddr_in6 dest_addr{};
+        uint8_t alloc_tier = 0;
+        WSABUF inline_bufs[inline_cap];
+
+        udp_sendv_state(udp_handle* h, uint32_t* bytes, const address* to = nullptr)
+            : native_state(&net_iocp_callback), out_bytes(bytes) {
+            io_sock = h ? h->get_socket() : INVALID_SOCKET;
+            out_processed_bytes = &bytes_io;
+            if (to)
+                memcpy(&dest_addr, to->get_data(), sizeof(dest_addr));
+            on_complete = [](void* base) {
+                auto* s = static_cast<udp_sendv_state*>(base);
+                if (s->out_bytes)
+                    *s->out_bytes = s->bytes_io >= 0 ? static_cast<uint32_t>(s->bytes_io) : 0;
+                free_wsabufs(s->bufs, s->alloc_tier);
+            };
+        }
+
+        ~udp_sendv_state() {
+            cancel_and_wait();
+            free_wsabufs(bufs, alloc_tier);
+        }
+    };
+    static_assert(sizeof(udp_sendv_state) <= sizeof(opaque_network_state::data), "udp_sendv_state exceeded opaque_network_state::data");
+
+    struct udp_peer_iov_state : public native_state {
+        static constexpr size_t inline_cap = 8;
+        uint32_t* out_bytes;
+        int32_t bytes_io = 0;
+        DWORD flags = 0;
+        WSABUF* bufs = nullptr;
+        uint8_t alloc_tier = 0;
+        WSABUF inline_bufs[inline_cap];
+
+        udp_peer_iov_state(udp_handle* h, uint32_t* bytes)
+            : native_state(&net_iocp_callback), out_bytes(bytes) {
+            io_sock = h ? h->get_socket() : INVALID_SOCKET;
+            out_processed_bytes = &bytes_io;
+            on_complete = [](void* base) {
+                auto* s = static_cast<udp_peer_iov_state*>(base);
+                if (s->out_bytes)
+                    *s->out_bytes = s->bytes_io >= 0 ? static_cast<uint32_t>(s->bytes_io) : 0;
+                free_wsabufs(s->bufs, s->alloc_tier);
+            };
+        }
+
+        ~udp_peer_iov_state() {
+            cancel_and_wait();
+            free_wsabufs(bufs, alloc_tier);
+        }
+    };
+    static_assert(sizeof(udp_peer_iov_state) <= sizeof(opaque_network_state::data), "udp_peer_iov_state exceeded opaque_network_state::data");
+}
+
+#endif /* _WIN32 */
+
+#endif /* SRC_NET_UDP_WIN_INTERNAL */

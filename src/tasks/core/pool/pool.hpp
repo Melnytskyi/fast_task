@@ -66,6 +66,11 @@ namespace fast_task {
         alignas(64) std::atomic<int64_t> retired_exec_delta{0};
         std::atomic<int64_t> retired_in_run{0};
         std::atomic<uint64_t> retired_completed{0};
+        // Memory-ordering contract (C-11):
+        // - fold_seq is bumped odd->even with release around retired counter folding under
+        //   counter_fold_lock; lock-free readers retry while odd or changed, pairing acquire
+        //   loads with the seq_cst fence emitted on worker counter retirement so stats never
+        //   observe a half-folded slot.
         std::atomic<uint64_t> fold_seq{0};
         mutable fast_task::native::spin_lock counter_fold_lock;
 
@@ -76,12 +81,29 @@ namespace fast_task {
         scheduler_event idle_event;
     };
 
+    struct io_park_waiter;
+
+    struct FT_API_LOCAL io_park_list {
+        fast_task::native::spin_lock lock;
+        io_park_waiter* head = nullptr;
+        std::atomic<uint32_t> count{0};
+
+        bool has_waiters() const noexcept {
+            return count.load(std::memory_order_acquire) != 0;
+        }
+        void push(io_park_waiter* w) noexcept;
+        void remove(io_park_waiter* w) noexcept;
+        bool wake_one() noexcept;
+        void wake_all() noexcept;
+    };
+
     struct alignas(64) FT_API_LOCAL worker_pool_storage {
         scheduler::worker_pool_options config;
         worker_pool_runtime runtime;
         threads_manager threads;
         scheduler_event work_event;
         scheduler_event dormant_event;
+        io_park_list io_park;
 
         worker_pool_ops ops{};
         scheduler::worker_pool* public_handle = nullptr;
@@ -110,6 +132,10 @@ namespace fast_task {
         static constexpr uint64_t host_total_mask = host_field_mask;
         static constexpr uint64_t host_driver_mask = host_field_mask << 21;
         static constexpr uint64_t host_nondriver_mask = host_field_mask << 42;
+        // Memory-ordering contract (C-11):
+        // - All increments and park-side decrements use seq_cst so busy_spin wake paths
+        //   (seq_cst fence + relaxed/acquire load) cannot miss a newly parked host waiter
+        //   and cannot race a waking producer into a lost wakeup.
         alignas(64) std::atomic<uint64_t> host_waiter_word{0};
 
         void add_host_waiter(bool driver_capable, bool track_total) noexcept {
@@ -176,6 +202,12 @@ namespace fast_task {
 
     struct FT_API_LOCAL no_registry {};
 
+    enum class registry_kind : uint8_t {
+        global_slots, // Uses glob.pools.registry (no per-pool storage)
+        local_reg,    // Uses per-pool binded_executor_registry
+        local_bank,   // Uses per-pool counter_bank<FT_BINDED_MAX_SLOTS>
+    };
+
     struct FT_API_LOCAL pool_policy_pack {
         scheduler::queue_policy queue = scheduler::queue_policy::work_stealing_lifo;
         scheduler::idle_policy idle = scheduler::idle_policy::wait;
@@ -192,24 +224,47 @@ namespace fast_task {
         constexpr bool has_registry() const noexcept {
             return queue == scheduler::queue_policy::work_stealing_lifo && scale != worker_scale::single_fixed;
         }
+
+        constexpr registry_kind reg_kind() const noexcept {
+            if (is_global)
+                return registry_kind::global_slots;
+            return has_registry() ? registry_kind::local_reg : registry_kind::local_bank;
+        }
+    };
+
+    template <registry_kind R>
+    using registry_storage_for = std::conditional_t<
+        R == registry_kind::local_reg,
+        binded_executor_registry,
+        std::conditional_t<R == registry_kind::local_bank, counter_bank<FT_BINDED_MAX_SLOTS>, no_registry>>;
+
+    // Factored layout bases keep registry/counter and queue helpers templated only
+    // on registry_kind (3x) and queue_policy (2x) instead of the full 84-way matrix (C-04).
+    template <registry_kind R>
+    struct FT_API_LOCAL pool_registry_base : worker_pool_storage {
+        registry_storage_for<R> registry_data;
+    };
+
+    template <scheduler::queue_policy Q, registry_kind R>
+    struct FT_API_LOCAL pool_layout_base : pool_registry_base<R> {
+        queue_storage<Q> queue_data;
+
+        pool_layout_base() : queue_data() {}
+    };
+
+    template <scheduler::queue_policy Q, registry_kind R, scheduler::worker_balancer B>
+    struct FT_API_LOCAL pool_destroy_base : pool_layout_base<Q, R> {
+        pool_balancer<B> balancer;
     };
 
     template <pool_policy_pack P>
-    struct FT_API_LOCAL configured_worker_pool_storage : worker_pool_storage {
+    struct FT_API_LOCAL configured_worker_pool_storage : pool_destroy_base<P.queue, P.reg_kind(), P.balancer> {
         static constexpr pool_policy_pack policy = P;
+        static constexpr registry_kind reg_k = P.reg_kind();
         static constexpr bool uses_global_registry = P.is_global && P.has_registry();
         static constexpr bool uses_local_registry = !P.is_global && P.has_registry();
         static constexpr bool uses_local_counter_bank = !P.is_global && !uses_local_registry;
         static constexpr bool has_registry = uses_global_registry || uses_local_registry;
-
-        using registry_storage_t = std::conditional_t<
-            uses_local_registry,
-            binded_executor_registry,
-            std::conditional_t<uses_local_counter_bank, counter_bank<FT_BINDED_MAX_SLOTS>, no_registry>>;
-
-        queue_storage<P.queue> queue_data;
-        registry_storage_t registry_data;
-        pool_balancer<P.balancer> balancer;
 
         configured_worker_pool_storage();
 

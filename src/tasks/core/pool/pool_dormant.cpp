@@ -9,6 +9,7 @@
 #include <tasks/core/pool/pool_lifecycle.hpp>
 #include <tasks/core/pool/pool_table.hpp>
 #include <tasks/core/runtime/runtime.hpp>
+#include <tasks/io/worker_io.hpp>
 
 namespace fast_task {
     void refresh_dormant_sharing() noexcept {
@@ -26,8 +27,10 @@ namespace fast_task {
             glob.pools.dormant_broker.open = true;
     }
 
-    bool claim_dormant_slot(worker_pool_storage& pool, bool spawned) noexcept {
+    bool claim_dormant_slot(worker_pool_storage& pool, bool spawned, executors_local* loc) noexcept {
         if (!spawned || !pool.threads.surplus())
+            return false;
+        if (io::worker_io::has_local_active_io(loc))
             return false;
         for (;;) {
             if (pool.runtime.stop_requested.load(std::memory_order_acquire))

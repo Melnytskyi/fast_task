@@ -11,8 +11,9 @@
 #include <tasks/core/pool/pool.hpp>
 
 namespace fast_task {
+    struct executors_local;
     void FT_API_LOCAL refresh_dormant_sharing() noexcept;
-    bool FT_API_LOCAL claim_dormant_slot(worker_pool_storage& pool, bool spawned) noexcept;
+    bool FT_API_LOCAL claim_dormant_slot(worker_pool_storage& pool, bool spawned, executors_local* loc = nullptr) noexcept;
     bool FT_API_LOCAL try_borrow_dormant(worker_pool_storage& borrower) noexcept;
     FT_API_LOCAL worker_pool_storage* take_dormant_lease(worker_pool_storage& home) noexcept;
     void FT_API_LOCAL return_dormant_lease(worker_pool_storage& home, worker_pool_storage& borrower) noexcept;

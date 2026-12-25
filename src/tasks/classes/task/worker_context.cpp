@@ -16,6 +16,7 @@
 #include <tasks/util/cpu_topology.hpp>
 #include <tasks/util/interrupt.hpp>
 #include <tasks/io/io_reactor.hpp>
+#include <tasks/io/worker_io.hpp>
 
 namespace fast_task::scheduler {
 
@@ -107,6 +108,7 @@ namespace fast_task::scheduler {
         if (!joined)
             return;
         interrupt::uninstall_timer_handle_local();
+        fast_task::io::worker_io::on_worker_thread_exit(&local);
         joined = false;
         const bool was_spawned = spawned;
         spawned = false;
@@ -243,15 +245,7 @@ namespace fast_task::scheduler {
         size_t done = run_batch(&local, count);
 
         if (done < count && local.driver_polling_enabled && glob.driver.driver_needed()) {
-            if (glob.driver.try_claim()) {
-                {
-                    driver_context::lock_guard driver_guard(glob.driver, std::adopt_lock);
-                    glob.driver.poll(&local);
-                }
-                std::atomic_thread_fence(std::memory_order_seq_cst);
-                if (glob.driver.driver_needed())
-                    glob.driver.handoff();
-            }
+            (void)glob.driver.try_poll_once(&local, /*handoff_after=*/true);
             done += run_batch(&local, count - done);
         }
         return done;
@@ -267,14 +261,8 @@ namespace fast_task::scheduler {
         bool retire = false;
         size_t total = run_batch(&local, SIZE_MAX, &retire);
 
-        if (!retire && local.driver_polling_enabled && glob.driver.driver_needed() && glob.driver.try_claim()) {
-            {
-                driver_context::lock_guard driver_guard(glob.driver, std::adopt_lock);
-                glob.driver.poll(&local);
-            }
-            std::atomic_thread_fence(std::memory_order_seq_cst);
-            if (glob.driver.driver_needed())
-                glob.driver.handoff();
+        if (!retire && local.driver_polling_enabled && glob.driver.driver_needed() &&
+            glob.driver.try_poll_once(&local, /*handoff_after=*/true)) {
             total += run_batch(&local, SIZE_MAX);
         }
         return total;
@@ -370,7 +358,7 @@ namespace fast_task::scheduler {
                 if (local.driver_polling_enabled && glob.driver.driver_needed() &&
                     (!glob.driver.driver_lock.is_locked() ||
                      (glob.driver.handoff_epoch.load(std::memory_order_seq_cst) != handoff_seq && driver_claimable(&local)) ||
-                     io::io_reactor::has_ready_work()))
+                     fast_task::io::io_reactor::has_ready_work()))
                     return true;
                 return false;
             };
@@ -468,7 +456,7 @@ namespace fast_task::scheduler {
                 if (local.driver_polling_enabled && glob.driver.driver_needed() &&
                     (!glob.driver.driver_lock.is_locked() ||
                      (glob.driver.handoff_epoch.load(std::memory_order_seq_cst) != handoff_seq && driver_claimable(&local)) ||
-                     io::io_reactor::has_ready_work()))
+                     fast_task::io::io_reactor::has_ready_work()))
                     return true;
                 return false;
             };

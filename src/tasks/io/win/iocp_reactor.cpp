@@ -30,15 +30,21 @@
 namespace fast_task::io {
     namespace {
         constexpr ULONG_PTR WAKEUP_KEY = 0;
+        std::atomic<bool> g_skip_iocp_on_sync_success{true};
 
         struct iocp_reactor_state final : io_backend {
             HANDLE hCompletionPort = NULL;
             std::atomic<uint32_t> posted_packets{0};
             std::mutex handles_mtx;
             std::unordered_set<HANDLE> registered_handles;
+            ULONG dequeue_batch_size = 64;
+            uint32_t shutdown_drain_timeout_ms = 2000;
 
-            iocp_reactor_state() {
-                hCompletionPort = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
+            explicit iocp_reactor_state(const iocp_options& opts)
+                : dequeue_batch_size(static_cast<ULONG>(std::clamp<uint16_t>(opts.dequeue_batch_size, 1, 256))),
+                  shutdown_drain_timeout_ms(opts.shutdown_drain_timeout_ms > 0 ? opts.shutdown_drain_timeout_ms : 2000u) {
+                g_skip_iocp_on_sync_success.store(opts.skip_completion_port_on_sync_success, std::memory_order_release);
+                hCompletionPort = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, opts.concurrency_hint);
                 if (hCompletionPort == NULL)
                     throw std::runtime_error("CreateIoCompletionPort failed");
             }
@@ -81,11 +87,21 @@ namespace fast_task::io {
                     return false;
                 bool processed = false;
                 DWORD wait_ms = timeout_ms < 0 ? INFINITE : static_cast<DWORD>(timeout_ms);
+                OVERLAPPED_ENTRY stack_batch[64];
+                std::vector<OVERLAPPED_ENTRY> heap_batch;
+                OVERLAPPED_ENTRY* batch = stack_batch;
+                ULONG batch_cap = std::min<ULONG>(dequeue_batch_size, 64);
+                if (dequeue_batch_size > 64) {
+                    try {
+                        heap_batch.resize(dequeue_batch_size);
+                        batch = heap_batch.data();
+                        batch_cap = dequeue_batch_size;
+                    } catch (...) {
+                    }
+                }
                 for (;;) {
                     if (!allow_when_stopped && detail::reactor_context().stopped.load(std::memory_order_acquire))
                         break;
-                    constexpr ULONG batch_cap = 64;
-                    OVERLAPPED_ENTRY batch[batch_cap];
                     uint32_t post_snap = posted_packets.load(std::memory_order_acquire);
                     ULONG entries_count = 0;
                     auto status = GetQueuedCompletionStatusEx(
@@ -150,7 +166,7 @@ namespace fast_task::io {
                         ::CancelIoEx(h, nullptr);
                 }
 
-                auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+                auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(shutdown_drain_timeout_ms);
                 bool retried_cancel = false;
                 for (;;) {
                     const uint64_t remaining = detail::reactor_context().active_ops.load(std::memory_order_acquire);
@@ -174,7 +190,7 @@ namespace fast_task::io {
                                 any_non_wakeup = true;
                         }
                         if (any_non_wakeup) {
-                            deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+                            deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(shutdown_drain_timeout_ms);
                             continue;
                         }
                     }
@@ -248,9 +264,17 @@ namespace fast_task::io {
     }
 
     namespace detail {
-        io_backend* create_platform_reactor() {
-            return new iocp_reactor_state();
+        io_backend* create_iocp_reactor(const iocp_options& opts) {
+            return new iocp_reactor_state(opts);
         }
+
+        io_backend* create_platform_reactor() {
+            return create_iocp_reactor(iocp_options{});
+        }
+    }
+
+    bool iocp_skip_completion_on_sync_success() noexcept {
+        return g_skip_iocp_on_sync_success.load(std::memory_order_acquire);
     }
 
     bool register_handle(HANDLE hFile, void* data) {

@@ -8,7 +8,9 @@
 #include <fast_task.hpp>
 #include <fast_task/c_api.h>
 #include <fast_task/internal/task_object.hpp>
+#include <chrono>
 #include <stdexcept>
+#include <thread>
 #include <type_traits>
 
 namespace {
@@ -110,6 +112,14 @@ TEST(AbiLayoutTest, TaskInplaceVtableAndSboLifecycle) {
     std::atomic<int> cancelled{0};
     std::atomic<int> destructed{0};
 
+    // await_task()/await_notify_cancel() wakes before the worker drops its final execution ref.
+    auto wait_destructed = [&](int expected) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (destructed.load(std::memory_order_acquire) < expected && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+        EXPECT_EQ(destructed.load(std::memory_order_acquire), expected);
+    };
+
     {
         auto [t, st] = fast_task::task::create_inplace<small_state>(&vtable, false, false, &started, &awaited, &cancelled, &destructed, 5);
         ASSERT_NE(st, nullptr);
@@ -119,7 +129,7 @@ TEST(AbiLayoutTest, TaskInplaceVtableAndSboLifecycle) {
     EXPECT_EQ(started.load(), 5);
     EXPECT_GE(awaited.load(), 1);
     EXPECT_EQ(cancelled.load(), 0);
-    EXPECT_EQ(destructed.load(), 1);
+    wait_destructed(1);
 
     // Cancel unstarted queued inplace task triggers on_cancel and on_destruct without running on_start
     {
@@ -138,7 +148,7 @@ TEST(AbiLayoutTest, TaskInplaceVtableAndSboLifecycle) {
     }
     EXPECT_EQ(started.load(), 5);
     EXPECT_EQ(cancelled.load(), 1);
-    EXPECT_EQ(destructed.load(), 2);
+    wait_destructed(2);
     fast_task::scheduler::shut_down();
 
     // Designated initializer compatibility check for worker_pool_options (M-13)
