@@ -203,25 +203,30 @@ namespace fast_task::scheduler {
     void worker_pool::schedule_until(task&& t, fast_task::time_point time_point) {
         auto* pool = &storage_of(*this);
         bind(t);
-        if (!pool->runtime.paused.load(std::memory_order_acquire)) {
-            if (pool->config.fixed_workers) {
-                const uint16_t max_workers = pool->threads.max_limit();
-                if (max_workers != 0 && pool->threads.target() == 0)
-                    spawn_pool_worker(*pool, max_workers);
-            } else if (pool->threads.dormant() != 0) {
-                pool->dormant_event.notify_one();
-            } else if (pool->threads.active() == 0 && pool->threads.target() == 0) {
-                bool skip_spawn = false;
-                if (pool->threads.live() != 0) {
-                    if (!pool->is_global) {
-                        skip_spawn = true;
-                    } else if (!pool->explicitly_configured || (pool->config.initial_workers == 0 && pool->threads.min_limit() == 0)) {
-                        if (auto* loc = get_loc(); loc && loc->owner_pool == pool && !loc->is_task_thread)
+        {
+            fast_task::shared_lock guard(pool->no_race);
+            if (!pool->closing.load(std::memory_order_acquire) &&
+                !pool->runtime.stop_requested.load(std::memory_order_acquire) &&
+                !pool->runtime.paused.load(std::memory_order_acquire)) {
+                if (pool->config.fixed_workers) {
+                    const uint16_t max_workers = pool->threads.max_limit();
+                    if (max_workers != 0 && pool->threads.target() == 0)
+                        spawn_pool_worker(*pool, max_workers);
+                } else if (pool->threads.dormant() != 0) {
+                    pool->dormant_event.notify_one();
+                } else if (pool->threads.active() == 0 && pool->threads.target() == 0) {
+                    bool skip_spawn = false;
+                    if (pool->threads.live() != 0) {
+                        if (!pool->is_global) {
                             skip_spawn = true;
+                        } else if (!pool->explicitly_configured || (pool->config.initial_workers == 0 && pool->threads.min_limit() == 0)) {
+                            if (auto* loc = get_loc(); loc && loc->owner_pool == pool && !loc->is_task_thread)
+                                skip_spawn = true;
+                        }
                     }
+                    if (!skip_spawn)
+                        spawn_pool_worker(*pool, 1);
                 }
-                if (!skip_spawn)
-                    spawn_pool_worker(*pool, 1);
             }
         }
         scheduler::schedule_until(std::move(t), time_point);

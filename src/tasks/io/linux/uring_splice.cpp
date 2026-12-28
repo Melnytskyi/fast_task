@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <climits>
 #include <fcntl.h>
 #include <liburing.h>
 #undef BLOCK_SIZE
@@ -22,6 +23,10 @@
 namespace fast_task::io::detail {
     namespace {
         constexpr uint32_t MAX_SPLICE_CHUNK = 65536u;
+
+        inline int32_t saturate_splice_total(uint64_t total) noexcept {
+            return total > static_cast<uint64_t>(INT32_MAX) ? INT32_MAX : static_cast<int32_t>(total);
+        }
     }
 
     void prep_uring_splice_sqe(io_uring_sqe* sqe, io_request* h, linux_request_data& req) noexcept {
@@ -75,7 +80,7 @@ namespace fast_task::io::detail {
     bool advance_uring_splice_cqe(io_request* h, linux_request_data& req, int32_t& res) noexcept {
         if (req.opcode == operations::sendv_file_postfix) {
             if (res >= 0)
-                res += static_cast<int32_t>(req.splice_total);
+                res = saturate_splice_total(req.splice_total + static_cast<uint64_t>(res));
             return false;
         }
 
@@ -96,7 +101,7 @@ namespace fast_task::io::detail {
                 req.send_file_v.splice_stage = static_cast<uint8_t>(splice_stage_t::postfix);
                 return check_cancel();
             }
-            res = static_cast<int32_t>(req.splice_total);
+            res = saturate_splice_total(req.splice_total);
             return false;
         };
 
@@ -132,7 +137,7 @@ namespace fast_task::io::detail {
 
         case splice_stage_t::file_to_pipe:
             if (req.splice_fds.len == 0) {
-                res = static_cast<int32_t>(req.splice_total);
+                res = saturate_splice_total(req.splice_total);
                 return false;
             }
             if (res > 0) {
@@ -188,7 +193,7 @@ namespace fast_task::io::detail {
                 req.splice_total += adv;
                 if (req.send_file_v.postfix_len > 0)
                     return check_cancel();
-                res = static_cast<int32_t>(req.splice_total);
+                res = saturate_splice_total(req.splice_total);
                 return false;
             }
             if (res == -EAGAIN || res == -EWOULDBLOCK) {

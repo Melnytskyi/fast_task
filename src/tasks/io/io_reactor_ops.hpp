@@ -7,6 +7,7 @@
 #ifndef SRC_TASKS_IO_IO_REACTOR_OPS
 #define SRC_TASKS_IO_IO_REACTOR_OPS
 
+#include <fast_task/interrupt.hpp>
 #include <tasks/io/io_reactor.hpp>
 
 namespace fast_task::io {
@@ -17,6 +18,8 @@ namespace fast_task::io {
         virtual bool poll_one_for_cancel() noexcept { return false; }
         virtual int pollable_fd() const noexcept { return -1; }
         virtual void wake() noexcept = 0;
+        virtual void on_dedicated_poller_start() noexcept {}
+        virtual void on_dedicated_poller_stop() noexcept {}
         virtual void shutdown_drain() noexcept {}
     };
 
@@ -66,6 +69,7 @@ namespace fast_task::io {
         };
 
         struct FT_API_LOCAL completing_request_guard {
+            interrupt_unsafe_region ir;
             const void* prev = nullptr;
 
             explicit completing_request_guard(const void* req) noexcept;
@@ -75,6 +79,7 @@ namespace fast_task::io {
         };
 
         struct FT_API_LOCAL completing_batch_guard {
+            interrupt_unsafe_region ir;
             const void* prev = nullptr;
             bool tier1_local = false;
 

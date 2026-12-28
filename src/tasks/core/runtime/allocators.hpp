@@ -7,6 +7,7 @@
 #ifndef FAST_TASK_CORE_ALLOCATORS
 #define FAST_TASK_CORE_ALLOCATORS
 
+#include <atomic>
 #include <fast_task/shared.hpp>
 #include <tasks/util/fixed_pool_allocator.hpp>
 #include <tasks/util/fixed_task_allocator.hpp>
@@ -33,7 +34,7 @@ namespace fast_task {
         static void drain_all();
     };
 
-    extern FT_API_LOCAL bool alloc_globals_alive;
+    extern FT_API_LOCAL std::atomic<bool> alloc_globals_alive;
 
     NOINLINE allocators_local_t& get_alloc_loc() noexcept;
 

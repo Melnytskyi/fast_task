@@ -10,7 +10,7 @@ add_executable(benchmark_runner
     benchmark_net.cpp
 )
 
-target_link_libraries(benchmark_runner PRIVATE fast_task)
+target_link_libraries(benchmark_runner PRIVATE fast_task fast_task_sanitizers)
 target_include_directories(benchmark_runner PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${PROJECT_SOURCE_DIR}/benchmark
@@ -19,9 +19,11 @@ set_target_properties(benchmark_runner PROPERTIES
     CXX_STANDARD 23
     CXX_EXTENSIONS OFF
 )
-if(NOT (MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang"))
-    set_property(TARGET benchmark_runner PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
-    set_property(TARGET benchmark_runner PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELWITHDEBINFO TRUE)
+if(NOT FAST_TASK_SANITIZERS AND NOT (MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang"))
+    if(NOT FAST_TASK_STATIC OR FAST_TASK_ENABLE_IPO)
+        set_property(TARGET benchmark_runner PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+        set_property(TARGET benchmark_runner PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELWITHDEBINFO TRUE)
+    endif()
 endif()
 
 if(MSVC)

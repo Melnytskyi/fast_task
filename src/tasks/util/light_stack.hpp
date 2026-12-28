@@ -19,6 +19,7 @@ namespace fast_task {
         light_stack(std::size_t size = traits_type::default_size()) BOOST_NOEXCEPT_OR_NOTHROW;
         stack_context allocate();
         void deallocate(stack_context& sctx);
+        static void drain_pool() noexcept;
 
         static bool flush_used_stacks;
         static size_t max_buffer_size;

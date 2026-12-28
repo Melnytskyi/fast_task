@@ -89,7 +89,7 @@ namespace fast_task::scheduler {
         stats.shutting_down =
             glob.shutdown.executors_down.load(std::memory_order_acquire) ||
             glob.shutdown.requested.load(std::memory_order_acquire);
-        stats.timers_pending = glob.timing.wheel.size();
+        stats.timers_pending = glob.timing.wheel.size() + glob.timing.locals.total_size();
 
         for (uint16_t i = 0; i < pool_table_size; ++i) {
             auto pool = acquire_pool_ref(static_cast<uint8_t>(i));

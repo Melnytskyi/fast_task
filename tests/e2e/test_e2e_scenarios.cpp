@@ -229,7 +229,7 @@ TEST(E2EScenarios, Scenario2_PriorityRequestRouterWithRateLimiterAndDeadlines) {
     // Request with deadline timeout
     router_pool.post(fast_task::task::create([&] {
         fast_task::deadline_timer dt(15ms);
-        if (dt.wait() == fast_task::deadline_timer::status::timeouted)
+        if (dt.wait() == fast_task::deadline_timer::status::timed_out)
             timed_out_count.fetch_add(1, std::memory_order_relaxed);
         all_done.count_down();
     }, nullptr, fast_task::no_deadline, fast_task::task_priority::high));

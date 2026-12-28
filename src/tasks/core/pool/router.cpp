@@ -105,6 +105,13 @@ namespace fast_task {
             if (global.threads.max_limit() != 0)
                 scheduler::ensure_global_worker();
         }
+        inline void spin_wait_migrating(task_object& td, uint64_t& cur) noexcept {
+            unsigned mig_spins = 0;
+            do {
+                spin_backoff(mig_spins);
+                cur = td.control.load(std::memory_order_acquire);
+            } while ((cur & task_object::ctrl_pool_migrating_bit) != 0);
+        }
     }
 
     void route_start(task&& tsk) {
@@ -118,7 +125,6 @@ namespace fast_task {
         bool did_account = false;
 
         uint64_t cur = td.control.load(std::memory_order_acquire);
-        unsigned mig_spins = 0;
         for (;;) {
             const auto st = task_object::extract_status(cur);
             if (st == task_object::status_e::running ||
@@ -138,17 +144,16 @@ namespace fast_task {
                 return;
             }
 
+            if ((cur & task_object::ctrl_pool_migrating_bit) != 0) {
+                spin_wait_migrating(td, cur);
+                continue;
+            }
+
             was_created = (st == task_object::status_e::created);
             if (!was_created) {
                 const uint64_t next = task_object::with_status(cur, task_object::status_e::scheduled);
                 if (td.control.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire))
                     break;
-                continue;
-            }
-
-            if ((cur & task_object::ctrl_pool_migrating_bit) != 0) {
-                spin_backoff(mig_spins);
-                cur = td.control.load(std::memory_order_acquire);
                 continue;
             }
 
@@ -217,6 +222,10 @@ namespace fast_task {
                         return;
                     continue;
                 }
+                if ((cur & task_object::ctrl_pool_migrating_bit) != 0) {
+                    spin_wait_migrating(td, cur);
+                    continue;
+                }
                 created = (st == task_object::status_e::created);
                 const uint64_t next = task_object::with_status(cur, task_object::status_e::scheduled);
                 if (next == cur || td.control.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire))
@@ -234,6 +243,7 @@ namespace fast_task {
 
         const bool need_resolve_or_account =
             created ||
+            (cur_ctrl & task_object::ctrl_pool_migrating_bit) != 0 ||
             slot_state == task_object::unassigned_pool_slot ||
             !pool ||
             (!pool->is_global && pool->closing.load(std::memory_order_acquire)) ||
@@ -329,9 +339,7 @@ namespace fast_task {
         auto& td = get_data(task);
         auto* loc = get_loc();
         worker_pool_storage* target = &pool;
-        bool was_created = false;
         bool did_account = false;
-        (void)was_created;
 
         uint64_t cur = td.control.load(std::memory_order_acquire);
         for (;;) {
@@ -357,12 +365,7 @@ namespace fast_task {
 
             if (st == task_object::status_e::created) {
                 if ((cur & task_object::ctrl_pool_migrating_bit) != 0) {
-                    unsigned mig_spins = 0;
-                    do {
-                        spin_backoff(mig_spins);
-                        cur = td.control.load(std::memory_order_acquire);
-                    } while ((cur & task_object::ctrl_pool_migrating_bit) != 0 &&
-                             task_object::extract_status(cur) == task_object::status_e::created);
+                    spin_wait_migrating(td, cur);
                     continue;
                 }
                 const bool want_acc = ((cur & static_cast<uint64_t>(task_object::state_f::exec_accounted)) == 0) &&
@@ -374,7 +377,6 @@ namespace fast_task {
                 if (want_acc)
                     next |= static_cast<uint64_t>(task_object::state_f::exec_accounted);
                 if (td.control.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                    was_created = true;
                     did_account = want_acc;
                     break;
                 }
@@ -404,7 +406,6 @@ namespace fast_task {
                 if (want_acc)
                     next |= static_cast<uint64_t>(task_object::state_f::exec_accounted);
                 if (td.control.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                    was_created = false;
                     did_account = want_acc;
                     goto routed;
                 }

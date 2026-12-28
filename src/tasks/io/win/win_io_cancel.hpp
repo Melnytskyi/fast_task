@@ -62,12 +62,15 @@ namespace fast_task::io::detail {
 
     template <class DoneFn, class FallbackWaitFn>
     inline void pump_cancel_drain_win(DoneFn&& is_done, const void* drain_handle, FallbackWaitFn&& fallback_wait) noexcept {
+        // Never return while !is_done() because the kernel may still write into OVERLAPPED/buffers (D-03).
         while (!is_done()) {
             if (io::io_reactor::is_stopped()) {
-                if (io::io_reactor::wait_for_shutdown_drain(drain_handle) ||
-                    io::io_reactor::is_shutdown_drained())
+                if (!io::io_reactor::is_shutdown_drained())
+                    (void)io::io_reactor::wait_for_shutdown_drain(drain_handle);
+                if (is_done())
                     break;
-                (void)io::io_reactor::drive_step(/*for_cancel=*/true);
+                if (!io::io_reactor::drive_step(/*for_cancel=*/true))
+                    fallback_wait();
                 continue;
             }
             if (!io::io_reactor::drive_step(/*for_cancel=*/false))

@@ -1,7 +1,6 @@
+add_library(fast_task_sanitizers INTERFACE)
 add_library(fast_task_flags INTERFACE)
-
-
-target_compile_definitions(fast_task_flags INTERFACE ENABLE_BOOST_PREPROCESSOR=1)
+target_link_libraries(fast_task_flags INTERFACE fast_task_sanitizers)
 
 if(FAST_TASK_ENABLE_DEBUG_API)
     target_compile_definitions(fast_task_flags INTERFACE FT_DEBUG_API_ENABLED)
@@ -27,23 +26,40 @@ endif()
 if(FAST_TASK_ENABLE_PREEMPTIVE_SCHEDULER)
     target_compile_definitions(fast_task_flags INTERFACE FT_ENABLE_PREEMPTIVE_SCHEDULER)
 endif()
+
+set(_ft_hardening_mode "${FAST_TASK_HARDENING}")
+if(_ft_hardening_mode STREQUAL "AUTO")
+    if(FAST_TASK_BUILD_TESTS OR NOT CMAKE_BUILD_TYPE MATCHES "^(Release|MinSizeRel)$")
+        set(_ft_hardening_mode "EXTENSIVE")
+    else()
+        set(_ft_hardening_mode "FAST")
+    endif()
+endif()
+if(_ft_hardening_mode STREQUAL "NONE")
+    set(_ft_hardening_level 0)
+elseif(_ft_hardening_mode STREQUAL "FAST")
+    set(_ft_hardening_level 1)
+elseif(_ft_hardening_mode STREQUAL "EXTENSIVE")
+    set(_ft_hardening_level 2)
+else()
+    set(_ft_hardening_level 3)
+endif()
+target_compile_definitions(fast_task_flags INTERFACE FT_HARDENING_LEVEL=${_ft_hardening_level})
+
 if(FAST_TASK_EXCEPTION_POLICY STREQUAL "CHECK")
     target_compile_definitions(fast_task_flags INTERFACE FT_EXCEPTION_POLICY_CHECK)
 elseif(FAST_TASK_EXCEPTION_POLICY STREQUAL "PRESERVE")
     target_compile_definitions(fast_task_flags INTERFACE FT_EXCEPTION_POLICY_PRESERVE)
+elseif(_ft_hardening_level GREATER_EQUAL 3)
+    target_compile_definitions(fast_task_flags INTERFACE FT_EXCEPTION_POLICY_CHECK)
 endif()
+unset(_ft_hardening_mode)
+unset(_ft_hardening_level)
 target_compile_definitions(fast_task_flags INTERFACE FT_TASK_TRANSFERS_LIMIT=${FAST_TASK_TASK_TRANSFERS_LIMIT})
 target_compile_definitions(fast_task_flags INTERFACE FT_GUARD_PAGE_COUNT=${FAST_TASK_GUARD_PAGE_COUNT})
 
 if(FAST_TASK_TIMER_PRECISION STREQUAL "1us")
     target_compile_definitions(fast_task_flags INTERFACE FT_TIMER_PRECISION=1)
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-        target_compile_definitions(fast_task_flags INTERFACE FT_HAS_HIRES_TIMER)
-    elseif(WIN32)
-        target_compile_definitions(fast_task_flags INTERFACE FT_HAS_HIRES_TIMER)
-    elseif(APPLE)
-        target_compile_definitions(fast_task_flags INTERFACE FT_HAS_HIRES_TIMER)
-    endif()
 elseif(FAST_TASK_TIMER_PRECISION STREQUAL "10ms")
     target_compile_definitions(fast_task_flags INTERFACE FT_TIMER_PRECISION=10000)
 else()
@@ -108,21 +124,25 @@ if(FAST_TASK_SANITIZERS)
     string(REPLACE ";" "," _ft_san_csv "${_ft_san_list}")
     if(MSVC AND NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
         if("address" IN_LIST _ft_san_list)
-            add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/fsanitize=address>)
-            add_link_options(/INCREMENTAL:NO)
+            target_compile_options(fast_task_sanitizers INTERFACE $<$<OR:$<COMPILE_LANGUAGE:C>,$<COMPILE_LANGUAGE:CXX>>:/fsanitize=address>)
+            target_link_options(fast_task_sanitizers INTERFACE /INCREMENTAL:NO)
         else()
             message(FATAL_ERROR "fast_task: MSVC only supports FAST_TASK_SANITIZERS=address (got '${FAST_TASK_SANITIZERS}').")
         endif()
     elseif(MSVC)
-        add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fsanitize=${_ft_san_csv}>)
-        # Silence LNK4217 from LLVM's static clang_rt.ubsan_standalone runtime importing _errno from libucrt.
-        add_link_options(/IGNORE:4217)
-    else()
-        add_compile_options(
-            $<$<COMPILE_LANGUAGE:CXX>:-fsanitize=${_ft_san_csv}>
-            $<$<COMPILE_LANGUAGE:CXX>:-fno-omit-frame-pointer>
+        target_compile_options(fast_task_sanitizers INTERFACE
+            $<$<OR:$<COMPILE_LANGUAGE:C>,$<COMPILE_LANGUAGE:CXX>>:-fsanitize=${_ft_san_csv}>
+            $<$<OR:$<COMPILE_LANGUAGE:C>,$<COMPILE_LANGUAGE:CXX>>:-fno-sanitize-recover=all>
         )
-        add_link_options(-fsanitize=${_ft_san_csv})
+        # Silence LNK4217 from LLVM's static clang_rt.ubsan_standalone runtime importing _errno from libucrt.
+        target_link_options(fast_task_sanitizers INTERFACE /IGNORE:4217)
+    else()
+        target_compile_options(fast_task_sanitizers INTERFACE
+            $<$<OR:$<COMPILE_LANGUAGE:C>,$<COMPILE_LANGUAGE:CXX>>:-fsanitize=${_ft_san_csv}>
+            $<$<OR:$<COMPILE_LANGUAGE:C>,$<COMPILE_LANGUAGE:CXX>>:-fno-sanitize-recover=all>
+            $<$<OR:$<COMPILE_LANGUAGE:C>,$<COMPILE_LANGUAGE:CXX>>:-fno-omit-frame-pointer>
+        )
+        target_link_options(fast_task_sanitizers INTERFACE -fsanitize=${_ft_san_csv})
     endif()
     unset(_ft_san_list)
     unset(_ft_san_csv)

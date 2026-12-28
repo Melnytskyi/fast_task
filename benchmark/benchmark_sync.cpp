@@ -89,6 +89,51 @@ BENCHMARK(sync_mutex_contention_with_native, sync_mutex_scales) {
         std::terminate(); //sanity check
 }
 
+BENCHMARK(sync_slim_mutex_lock_unlock, sync_mutex_scales) {
+    fast_task::task t = fast_task::task::run([scale = scale] {
+        fast_task::slim_mutex mtx;
+        for (uint64_t i = 0; i < scale; ++i) {
+            mtx.lock();
+            mtx.unlock();
+        }
+    });
+
+    t.await_task();
+}
+
+BENCHMARK(sync_slim_mutex_lock_unlock_native, sync_mutex_scales) {
+    fast_task::slim_mutex mtx;
+    for (uint64_t i = 0; i < scale; ++i) {
+        mtx.lock();
+        mtx.unlock();
+    }
+}
+
+BENCHMARK(sync_slim_mutex_contention, sync_mutex_scales) {
+    fast_task::slim_mutex mtx;
+    uint64_t counter{0};
+
+    auto t1 = fast_task::task::run([&] {
+        for (uint64_t i = 0; i < scale; ++i) {
+            mtx.lock();
+            counter++;
+            mtx.unlock();
+        }
+    });
+    auto t2 = fast_task::task::run([&] {
+        for (uint64_t i = 0; i < scale; ++i) {
+            mtx.lock();
+            counter++;
+            mtx.unlock();
+        }
+    });
+
+    t1.await_task();
+    t2.await_task();
+    if (counter != scale * 2)
+        std::terminate();
+}
+
 BENCHMARK(sync_semaphore_lock_release, sync_mutex_scales) {
     fast_task::task t = fast_task::task::run([scale = scale] {
         fast_task::semaphore sem;
@@ -149,6 +194,38 @@ BENCHMARK(sync_rw_mutex_read_lock_unlock_native, sync_mutex_scales) {
 
 BENCHMARK(sync_rw_mutex_write_lock_unlock_native, sync_mutex_scales) {
     fast_task::rw_mutex mtx;
+    for (uint64_t i = 0; i < scale; ++i) {
+        mtx.write_lock();
+        mtx.write_unlock();
+    }
+}
+
+BENCHMARK(sync_slim_rw_mutex_read_lock_unlock, sync_mutex_scales) {
+    fast_task::task t = fast_task::task::run([scale = scale] {
+        fast_task::slim_rw_mutex mtx;
+        for (uint64_t i = 0; i < scale; ++i) {
+            mtx.read_lock();
+            mtx.read_unlock();
+        }
+    });
+
+    t.await_task();
+}
+
+BENCHMARK(sync_slim_rw_mutex_write_lock_unlock, sync_mutex_scales) {
+    fast_task::task t = fast_task::task::run([scale = scale] {
+        fast_task::slim_rw_mutex mtx;
+        for (uint64_t i = 0; i < scale; ++i) {
+            mtx.write_lock();
+            mtx.write_unlock();
+        }
+    });
+
+    t.await_task();
+}
+
+BENCHMARK(sync_slim_rw_mutex_write_lock_unlock_native, sync_mutex_scales) {
+    fast_task::slim_rw_mutex mtx;
     for (uint64_t i = 0; i < scale; ++i) {
         mtx.write_lock();
         mtx.write_unlock();

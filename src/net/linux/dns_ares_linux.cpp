@@ -85,7 +85,7 @@ namespace fast_task::net {
             add_ref();
             ph->owner = this;
             try {
-                io::post_poll_add(ph, ph->fd, ph->events);
+                io::post_op(ph, {.op = io::io_op::poll_add, .fd = ph->fd, .events = static_cast<short>(ph->events)});
             } catch (...) {
                 ph->is_active = false;
                 ph->owner = nullptr;
@@ -311,6 +311,7 @@ namespace fast_task::net {
         try {
             std::lock_guard<std::recursive_mutex> lk(impl->mut);
             if (status == ARES_SUCCESS && result) {
+                size_t matched = 0;
                 for (auto* node = result->nodes; node; node = node->ai_next) {
                     if (impl->preferred_family != address::family::none) {
                         address::family nf = address::family::none;
@@ -322,6 +323,7 @@ namespace fast_task::net {
                             continue;
                     }
                     address addr = to_address(node->ai_addr);
+                    ++matched;
                     if (impl->out_single) {
                         *impl->out_single = addr;
                         impl->out_single = nullptr;
@@ -330,9 +332,13 @@ namespace fast_task::net {
                         impl->out_multi->push_back(addr);
                     }
                 }
+                if (matched == 0 && impl->out_error)
+                    *impl->out_error = ARES_ENODATA | ARES_ERR_BIT;
             } else if (status != ARES_SUCCESS) {
                 if (impl->out_error)
-                    *impl->out_error = status;
+                    *impl->out_error = status | ARES_ERR_BIT;
+            } else if (impl->out_error) {
+                *impl->out_error = ARES_ENODATA | ARES_ERR_BIT;
             }
 
             impl->done = true;
@@ -402,8 +408,8 @@ namespace fast_task::net {
         options.sock_state_cb = ares_sock_state_cb;
         options.sock_state_cb_data = impl;
 
-        if (ares_init_options(&impl->channel, &options, optmask) != ARES_SUCCESS) {
-            rs->error = EINVAL;
+        if (const int init_status = ares_init_options(&impl->channel, &options, optmask); init_status != ARES_SUCCESS) {
+            rs->error = init_status | ARES_ERR_BIT;
             impl->out_single = nullptr;
             impl->out_multi = nullptr;
             impl->out_error = nullptr;

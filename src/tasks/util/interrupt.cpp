@@ -66,12 +66,12 @@ namespace fast_task::interrupt {
         timer_t timerid{};
         bool timer_created = false;
         std::atomic<bool> in_trampoline{false};
-        #if defined(__linux__) && defined(__x86_64__)
+        #if PLATFORM_LINUX && defined(__x86_64__)
         std::unique_ptr<char[]> alt_stack_mem;
         stack_t old_alt_stack{};
         bool alt_stack_installed = false;
         #endif
-        #if defined(__linux__) && defined(__aarch64__)
+        #if PLATFORM_LINUX && defined(__aarch64__)
         ucontext_t* restore_ucontext = nullptr;
         bool defer_arm = false;
         bool has_deferred_its = false;
@@ -90,7 +90,7 @@ namespace fast_task::interrupt {
                 timer_delete(timerid);
                 timer_created = false;
             }
-        #if defined(__linux__) && defined(__x86_64__)
+        #if PLATFORM_LINUX && defined(__x86_64__)
             if (alt_stack_installed) {
                 sigaltstack(&old_alt_stack, nullptr);
                 alt_stack_installed = false;
@@ -409,11 +409,12 @@ namespace fast_task::interrupt {
 }
 
     #else
-        #if defined(__linux__) && defined(__x86_64__)
+        #if PLATFORM_LINUX && defined(__x86_64__)
 extern "C" {
 void ft_linux_preempt_trampoline_sse();
 void ft_linux_preempt_trampoline_avx();
-void ft_linux_preempt_trampoline_avx512();
+void ft_linux_preempt_trampoline_avx512bw();
+void ft_linux_preempt_trampoline_avx512f();
 
 __attribute__((used, noinline)) void ft_linux_preempt_entry() noexcept {
     try {
@@ -444,23 +445,38 @@ namespace fast_task::interrupt {
     }
 
         #define PREEMPTION_SIGNAL (SIGRTMIN + 5)
-        #if defined(__linux__) && defined(__aarch64__)
+        #if PLATFORM_LINUX && defined(__aarch64__)
             #define PREEMPTION_RESTORE_SIGNAL (SIGRTMIN + 6)
         #endif
 
     timer_handle::timer_handle() = default;
 
-        #if defined(__linux__) && defined(__x86_64__)
+        #if PLATFORM_LINUX && defined(__x86_64__)
+    static uint64_t read_xcr0() noexcept {
+        uint32_t eax = 0;
+        uint32_t edx = 0;
+        asm volatile("xgetbv" : "=a"(eax), "=d"(edx) : "c"(0));
+        return (static_cast<uint64_t>(edx) << 32) | eax;
+    }
+
     static void (*select_linux_preempt_trampoline())() {
-        if (psnip_cpu_feature_check(PSNIP_CPU_FEATURE_X86_AVX512F))
-            return ft_linux_preempt_trampoline_avx512;
-        if (psnip_cpu_feature_check(PSNIP_CPU_FEATURE_X86_AVX))
-            return ft_linux_preempt_trampoline_avx;
+        if (psnip_cpu_feature_check(PSNIP_CPU_FEATURE_X86_OSXSAVE)) {
+            const uint64_t xcr0 = read_xcr0();
+            // XCR0 bits: XMM(1) | YMM(2) | opmask(5) | ZMM_Hi256(6) | Hi16_ZMM(7) = 0xE6
+            if ((xcr0 & 0xE6ull) == 0xE6ull && psnip_cpu_feature_check(PSNIP_CPU_FEATURE_X86_AVX512F)) {
+                if (psnip_cpu_feature_check(PSNIP_CPU_FEATURE_X86_AVX512BW))
+                    return ft_linux_preempt_trampoline_avx512bw;
+                return ft_linux_preempt_trampoline_avx512f;
+            }
+            // XCR0 bits: XMM(1) | YMM(2) = 0x06
+            if ((xcr0 & 0x06ull) == 0x06ull && psnip_cpu_feature_check(PSNIP_CPU_FEATURE_X86_AVX))
+                return ft_linux_preempt_trampoline_avx;
+        }
         return ft_linux_preempt_trampoline_sse;
     }
 
     static void (*linux_preempt_trampoline_ptr)() = select_linux_preempt_trampoline();
-        #elif defined(__linux__) && defined(__aarch64__)
+        #elif PLATFORM_LINUX && defined(__aarch64__)
     namespace {
         struct aarch64_ctx_header {
             uint32_t magic;
@@ -582,7 +598,7 @@ namespace fast_task::interrupt {
         }
         std::atomic_signal_fence(std::memory_order_acquire);
 
-        #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+        #if PLATFORM_LINUX && (defined(__x86_64__) || defined(__aarch64__))
         auto* loc = fast_task::get_loc();
         if (!loc || !loc->is_task_thread || !loc->curr_task)
             return;
@@ -657,7 +673,7 @@ namespace fast_task::interrupt {
         struct sigaction sa;
         std::memset(&sa, 0, sizeof(sa));
         sa.sa_sigaction = posix_signal_handler;
-        #if defined(__linux__) && defined(__x86_64__)
+        #if PLATFORM_LINUX && defined(__x86_64__)
         sa.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
         #else
         sa.sa_flags = SA_SIGINFO | SA_RESTART;
@@ -665,7 +681,7 @@ namespace fast_task::interrupt {
         sigemptyset(&sa.sa_mask);
         sigaction(PREEMPTION_SIGNAL, &sa, NULL);
 
-        #if defined(__linux__) && defined(__aarch64__)
+        #if PLATFORM_LINUX && defined(__aarch64__)
         struct sigaction sa_restore;
         std::memset(&sa_restore, 0, sizeof(sa_restore));
         sa_restore.sa_sigaction = posix_restore_signal_handler;
@@ -701,7 +717,7 @@ namespace fast_task::interrupt {
             static_cast<long long>(new_value->it_value.tv_sec) * 1000000000LL +
             static_cast<long long>(new_value->it_value.tv_usec) * 1000LL;
         timer.quantum_ns.store(q_ns, std::memory_order_release);
-        #if defined(__linux__) && defined(__x86_64__)
+        #if PLATFORM_LINUX && defined(__x86_64__)
         if (!timer.alt_stack_installed) {
             constexpr size_t alt_stack_size = 64 * 1024;
             timer.alt_stack_mem = std::make_unique<char[]>(alt_stack_size);
@@ -735,7 +751,7 @@ namespace fast_task::interrupt {
         its.it_interval.tv_nsec = new_value->it_interval.tv_usec * 1000;
 
         auto& t = get_timer();
-        #if defined(__linux__) && defined(__aarch64__)
+        #if PLATFORM_LINUX && defined(__aarch64__)
         if (t.defer_arm) {
             t.deferred_its = its;
             t.has_deferred_its = true;

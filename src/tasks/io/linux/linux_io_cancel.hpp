@@ -148,10 +148,7 @@ namespace fast_task::io::detail {
             }
 #endif
             auto* loc = get_loc();
-            if (loc && loc->is_task_thread)
-                io::post_cancel_handle(&cancel_req, target);
-            else
-                io::post_cancel_handle_no_spawn(&cancel_req, target);
+            io::post_cancel_handle(&cancel_req, target, loc && loc->is_task_thread);
         };
         auto wait_or_drain_stopped = [&]() -> bool {
             if (target_is_local_ring) {
@@ -225,6 +222,44 @@ namespace fast_task::io::detail {
                 else if (target->is_in_flight())
                     target->wait_completed_until(wait_deadline);
             }
+        }
+    }
+
+    struct FT_API_LOCAL async_timeout_cancel_req : public io::io_request {
+        async_timeout_cancel_req() noexcept : io::io_request(&on_done) {}
+
+        static void on_done(io::io_request* req, int32_t, uint32_t) noexcept {
+            req->mark_completed();
+            pool_delete_medium(static_cast<async_timeout_cancel_req*>(req));
+        }
+    };
+
+    inline void cancel_linux_io_request(void* raw) noexcept {
+        auto* ns = static_cast<io::io_request*>(raw);
+        if (!ns || !ns->is_in_flight())
+            return;
+        ns->request_cancel();
+        async_timeout_cancel_req* creq = nullptr;
+        try {
+            creq = pool_new_medium<async_timeout_cancel_req>();
+        } catch (...) {
+            return;
+        }
+#if FT_ENABLE_IO_URING
+        if (auto* owner = ns->owner_engine(); linux_io_access::is_worker_engine_ptr(owner)) {
+            bool submitted_local = false;
+            if (worker_uring_try_submit_cancel(owner, ns, creq, submitted_local))
+                return;
+            if (!ns->is_in_flight()) {
+                pool_delete_medium(creq);
+                return;
+            }
+        }
+#endif
+        try {
+            io::post_cancel_handle(creq, ns, false);
+        } catch (...) {
+            pool_delete_medium(creq);
         }
     }
 }

@@ -28,6 +28,7 @@ namespace fast_task {
         struct worker_io_state;
     }
     struct timer_node;
+    class local_timing_wheel;
 
     struct FT_API_LOCAL executors_local {
         work_stealing_deque<task_object*> local_tasks{1024};
@@ -53,6 +54,7 @@ namespace fast_task {
 
         uint8_t llc_id = 0;
         uint8_t slot_flags = 0;
+        uint8_t local_timer_poll_tasks = 0;
         scheduler::worker_context* host_context = nullptr;
 
         struct consumer_token_storage {
@@ -70,6 +72,7 @@ namespace fast_task {
         bool driver_polling_enabled : 1 = false;
         bool is_spawned : 1 = false;
         bool reaping_local_io : 1 = false;
+        bool is_serving_timers : 1 = false;
 
         struct {
             uint32_t last_slot = UINT32_MAX;
@@ -84,6 +87,7 @@ namespace fast_task {
 
         fast_task::time_point pending_timer = fast_task::time_point::min();
         timer_node* pending_timer_node = nullptr;
+        local_timing_wheel* local_timers = nullptr;
         size_t driver_poll_tasks = 0;
         io::worker_io_state* local_io = nullptr;
         native::spin_lock* pending_unlock_spin = nullptr;

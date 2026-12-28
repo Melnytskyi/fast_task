@@ -11,56 +11,41 @@
 
 namespace fast_task {
     struct FT_API exception : public std::exception {
-        virtual const char* what() const noexcept = 0;
+        ~exception() noexcept override;
+        virtual const char* what() const noexcept override = 0;
     };
 
     //this exception should never be thrown by user code
     struct FT_API invalid_switch final : public exception {
-        inline const char* what() const noexcept override {
-            return "Caught task which switched context but haven't scheduled or marked itself complete. This could happen if the scheduler functions has been called directly or the primitives are broken.";
-        }
+        const char* what() const noexcept override;
     };
 
     struct FT_API invalid_context : public exception {
-        inline const char* what() const noexcept override {
-            return "Used function in invalid context.";
-        }
+        const char* what() const noexcept override;
     };
 
     struct FT_API invalid_coroutine_context_arguments final : public invalid_context {
-        inline const char* what() const noexcept override {
-            return "Used the function with arguments for stackfull context.";
-        }
+        const char* what() const noexcept override;
     };
 
     struct FT_API invalid_coroutine_context final : public invalid_context {
-        inline const char* what() const noexcept override {
-            return "Used the function designed for stackfull context.";
-        }
+        const char* what() const noexcept override;
     };
 
     struct FT_API invalid_native_context : public invalid_context {
-        inline const char* what() const noexcept override {
-            return "Task called native thread only function.";
-        }
+        const char* what() const noexcept override;
     };
 
     struct FT_API no_assignable_workers final : public exception {
-        inline const char* what() const noexcept override {
-            return "Tried to assign task to binded workers, but there's no worker that allows implicit start.";
-        }
+        const char* what() const noexcept override;
     };
 
     struct FT_API file_closed final : public exception {
-        inline const char* what() const noexcept override {
-            return "Tried to use functions on closed file.";
-        }
+        const char* what() const noexcept override;
     };
 
     struct FT_API no_return_value final : public exception {
-        inline const char* what() const noexcept override {
-            return "The coroutine is not started and doesn't has any result.";
-        }
+        const char* what() const noexcept override;
     };
 
     //this exception should never be caught by the user code

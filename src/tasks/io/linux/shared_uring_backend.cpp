@@ -12,7 +12,10 @@
 
 #include <cerrno>
 #include <chrono>
+#include <csignal>
 #include <mutex>
+#include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <tasks/io/linux/uring_core.hpp>
@@ -27,8 +30,7 @@ namespace fast_task::io::detail {
             completing_request_guard comp_guard(h);
             op_finish_guard finish_guard;
             auto cb = linux_io_access::callback(h);
-            const auto op = linux_io_access::data(h).opcode;
-            if (op == operations::async_cancel || !cb) {
+            if (!cb) {
                 finish_guard.release();
                 on_io_op_finished();
                 h->mark_completed();
@@ -47,8 +49,14 @@ namespace fast_task::io::detail {
             uring_core core;
             std::mutex cq_lock;
             std::mutex in_ring_mtx;
-            bool ring_needs_enable = false;
+            std::atomic<bool> ring_needs_enable{false};
             bool single_issuer_mode = false;
+            std::atomic<pid_t> single_issuer_tid{0};
+            std::atomic<bool> in_ring_drained{false};
+
+            static pid_t current_kernel_tid() noexcept {
+                return static_cast<pid_t>(::syscall(SYS_gettid));
+            }
 
             ~shared_uring_backend() override {
                 shutdown_drain();
@@ -71,6 +79,8 @@ namespace fast_task::io::detail {
                     return false;
                 if (pending_submissions.load(std::memory_order_acquire) != 0)
                     return true;
+                if (core.fixed_files.has_stale.load(std::memory_order_acquire))
+                    return true;
                 if (!cq_lock.try_lock())
                     return false;
                 std::lock_guard cq_guard(cq_lock, std::adopt_lock);
@@ -82,9 +92,12 @@ namespace fast_task::io::detail {
                     return false;
                 pending_submissions.fetch_add(1, std::memory_order_release);
                 try {
-                    queue.enqueue(handle);
+                    if (!queue.enqueue(handle)) {
+                        pending_submissions.fetch_sub(1, std::memory_order_acq_rel);
+                        return false;
+                    }
                 } catch (...) {
-                    pending_submissions.fetch_sub(1, std::memory_order_release);
+                    pending_submissions.fetch_sub(1, std::memory_order_acq_rel);
                     throw;
                 }
                 return true;
@@ -95,7 +108,6 @@ namespace fast_task::io::detail {
                     return;
 
                 static constexpr unsigned MAX_CQE_BATCH = 64;
-                io_uring_cqe* cqes[MAX_CQE_BATCH];
                 uring_core::raw_cqe batch[MAX_CQE_BATCH];
                 bool ready[MAX_CQE_BATCH];
 
@@ -103,15 +115,9 @@ namespace fast_task::io::detail {
                     unsigned n = 0;
                     {
                         std::lock_guard cq_guard(cq_lock);
-                        n = io_uring_peek_batch_cqe(&core.ring, cqes, MAX_CQE_BATCH);
+                        n = core.peek_raw_cqes(batch, MAX_CQE_BATCH);
                         if (n == 0)
                             break;
-                        for (unsigned i = 0; i < n; ++i) {
-                            batch[i].user_data = reinterpret_cast<uintptr_t>(io_uring_cqe_get_data(cqes[i]));
-                            batch[i].res = cqes[i]->res;
-                            batch[i].flags = cqes[i]->flags;
-                        }
-                        io_uring_cq_advance(&core.ring, n);
                     }
 
                     bool need_rearm_wake = false;
@@ -185,7 +191,7 @@ namespace fast_task::io::detail {
                         if (req.opcode == operations::write &&
                             req.offset == UINT64_MAX &&
                             (res == -EOPNOTSUPP || res == -ENOTSUP || res == -EINVAL || res == -ENOSYS)) {
-                            res = fallback_append_write(*this, req.fd, req.b.buf, req.b.len);
+                            res = fallback_append_write(req.fd, req.b.buf, req.b.len);
                         }
                         if (req.opcode == operations::sendfile ||
                             req.opcode == operations::sendv_file ||
@@ -214,8 +220,7 @@ namespace fast_task::io::detail {
                             auto* handle = reinterpret_cast<io_request*>(batch[idx].user_data & ~uring_core::LINKED_PREREQ_TAG);
                             batch_guard.set_request(handle);
                             auto cb = linux_io_access::callback(handle);
-                            const auto op = linux_io_access::data(handle).opcode;
-                            if (op == operations::async_cancel || !cb) {
+                            if (!cb) {
                                 handle->mark_completed();
                                 continue;
                             }
@@ -240,7 +245,7 @@ namespace fast_task::io::detail {
 
                 io_request* handles[256];
                 size_t count;
-                while ((count = queue.try_dequeue_bulk(handles, 256)) > 0) {
+                for (int batch_round = 0; batch_round < 4 && (count = queue.try_dequeue_bulk(handles, 256)) > 0; ++batch_round) {
                     bool stalled = false;
                     size_t stalled_at = count;
                     {
@@ -254,12 +259,12 @@ namespace fast_task::io::detail {
                                 continue;
                             }
                             if (status == uring_core::prep_status::sq_full) {
-                                io_uring_submit(&core.ring);
+                                (void)core.submit_ring();
                                 status = core.prep_sqe(handles[i]);
                                 if (status == uring_core::prep_status::sq_full) {
                                     rg.unlock();
                                     drain_cqes();
-                                    io_uring_submit(&core.ring);
+                                    (void)core.submit_ring();
                                     rg.lock();
                                     status = core.prep_sqe(handles[i]);
                                 }
@@ -280,9 +285,13 @@ namespace fast_task::io::detail {
                     if (stalled) {
                         const size_t remaining = count - stalled_at;
                         pending_submissions.fetch_add(static_cast<uint32_t>(remaining), std::memory_order_release);
+                        bool requeued = false;
                         try {
-                            queue.enqueue_bulk(handles + stalled_at, remaining);
+                            requeued = queue.enqueue_bulk(handles + stalled_at, remaining);
                         } catch (...) {
+                            requeued = false;
+                        }
+                        if (!requeued) {
                             pending_submissions.fetch_sub(static_cast<uint32_t>(remaining), std::memory_order_acq_rel);
                             for (size_t j = stalled_at; j < count; ++j)
                                 complete_shared_uring_handle_noexcept(handles[j], -ENOMEM, 0);
@@ -294,22 +303,52 @@ namespace fast_task::io::detail {
                 }
             }
 
+            void on_dedicated_poller_start() noexcept override {
+#ifdef IORING_SETUP_R_DISABLED
+                if (!core.ring_initialized || !single_issuer_mode)
+                    return;
+                if (ring_needs_enable.load(std::memory_order_acquire)) {
+                    single_issuer_tid.store(current_kernel_tid(), std::memory_order_release);
+                    const int eret = io_uring_enable_rings(&core.ring);
+                    ring_needs_enable.store(false, std::memory_order_release);
+                    if (eret < 0) {
+                        drain_queued_for_shutdown(/*same_pid=*/core.is_same_pid());
+                        return;
+                    }
+                    std::lock_guard rg(in_ring_mtx);
+                    (void)core.arm_wakeup();
+                }
+#endif
+            }
+
             bool poll_impl(int timeout_ms, bool allow_when_stopped) {
                 if (!core.ring_initialized || (!allow_when_stopped && reactor_context().stopped.load(std::memory_order_acquire)))
                     return false;
-#ifdef IORING_SETUP_R_DISABLED
-                if (ring_needs_enable) {
-                    ring_needs_enable = false;
-                    if (io_uring_enable_rings(&core.ring) < 0)
+                if (single_issuer_mode) {
+                    if (ring_needs_enable.load(std::memory_order_acquire) ||
+                        single_issuer_tid.load(std::memory_order_acquire) != current_kernel_tid()) {
+                        wake();
                         return false;
-                    std::lock_guard rg(in_ring_mtx);
-                    core.arm_wakeup();
+                    }
                 }
-#endif
                 if (!core.wake_armed && wakeup_eventfd >= 0 && !reactor_context().stopped.load(std::memory_order_acquire)) {
                     std::lock_guard rg(in_ring_mtx);
-                    core.arm_wakeup();
+                    (void)core.arm_wakeup();
                 }
+
+                auto fail_in_ring_on_fatal = [&](int err_code) noexcept {
+                    drain_cqes();
+                    for (;;) {
+                        io_request* req = nullptr;
+                        {
+                            std::lock_guard rg(in_ring_mtx);
+                            req = core.pop_in_ring_head();
+                        }
+                        if (!req)
+                            break;
+                        complete_shared_uring_handle_noexcept(req, err_code, 0);
+                    }
+                };
 
                 auto flush_nonblocking = [&]() -> bool {
                     for (int round = 0; round < 64; ++round) {
@@ -320,9 +359,12 @@ namespace fast_task::io::detail {
                         const bool has_sq = io_uring_sq_ready(&core.ring) != 0;
                         const bool has_overflow = io_uring_cq_has_overflow(&core.ring);
                         if (has_sq || has_overflow) {
-                            const int sret = io_uring_submit(&core.ring);
+                            const int sret = core.submit_ring();
                             if (sret < 0 && sret != -EINTR && sret != -EBUSY && sret != -EAGAIN) {
-                                drain_cqes();
+                                if (sret == -EBADF || sret == -ENXIO)
+                                    fail_in_ring_on_fatal(sret);
+                                else
+                                    drain_cqes();
                                 return false;
                             }
                         }
@@ -357,11 +399,18 @@ namespace fast_task::io::detail {
                     ts.tv_sec = timeout_ms / 1000;
                     ts.tv_nsec = static_cast<long long>(timeout_ms % 1000) * 1000000LL;
                     ts_ptr = &ts;
+                } else if (!core.wake_armed) {
+                    ts.tv_sec = 0;
+                    ts.tv_nsec = 1000000LL;
+                    ts_ptr = &ts;
                 }
 
-                const int ret = io_uring_submit_and_wait_timeout(&core.ring, &cqe, 1, ts_ptr, nullptr);
+                const int ret = core.submit_and_wait_one(cqe, ts_ptr);
                 if (ret < 0 && ret != -ETIME && ret != -EINTR && ret != -EBUSY && ret != -EAGAIN) {
-                    drain_cqes();
+                    if (ret == -EBADF || ret == -ENXIO)
+                        fail_in_ring_on_fatal(ret);
+                    else
+                        drain_cqes();
                     return false;
                 }
 
@@ -381,13 +430,7 @@ namespace fast_task::io::detail {
                 }
             }
 
-            void shutdown_drain() noexcept override {
-                if (!core.ring_initialized)
-                    return;
-                const bool same_pid = core.is_same_pid();
-                if (same_pid && !ring_needs_enable)
-                    drain_cqes(/*draining_for_shutdown=*/true);
-
+            void drain_queued_for_shutdown(bool same_pid) noexcept {
                 io_request* handles[256];
                 size_t count;
                 while ((count = queue.try_dequeue_bulk(handles, 256)) > 0) {
@@ -402,102 +445,105 @@ namespace fast_task::io::detail {
                         }
                     }
                 }
+            }
 
-                if (same_pid && !ring_needs_enable && !single_issuer_mode) {
+            void cancel_and_drain_in_ring_owner() noexcept {
+                if (io_uring_sq_ready(&core.ring) > 0)
+                    io_uring_submit(&core.ring);
+                drain_cqes(/*draining_for_shutdown=*/true);
+
+                bool wake_cancel_pending = core.wake_armed;
+                bool tier2_unused = false;
+                for (int stall_retries = 0; stall_retries < 16;) {
+                    void* cancel_batch[64]{};
+                    io_request* cancel_reqs[64]{};
+                    size_t cancel_count = 0;
+                    {
+                        std::lock_guard rg(in_ring_mtx);
+                        cancel_count = core.collect_cancel_batch(
+                            cancel_batch, cancel_reqs, 64, wake_cancel_pending, tier2_unused);
+                    }
+                    if (cancel_count == 0)
+                        break;
+                    bool sq_stalled = false;
+                    const size_t sent = core.submit_cancel_batch_sqes(cancel_batch, cancel_count, sq_stalled);
+                    // Safe: drain_cqes() has not run yet, so every cancel_reqs[i] is still in_ring.
+                    if (sent > 0) {
+                        std::lock_guard rg(in_ring_mtx);
+                        core.mark_cancel_batch_sent(cancel_reqs, cancel_count, sent);
+                    }
                     if (io_uring_sq_ready(&core.ring) > 0)
                         io_uring_submit(&core.ring);
-                    drain_cqes(/*draining_for_shutdown=*/true);
+                    if (sq_stalled) {
+                        drain_cqes(/*draining_for_shutdown=*/true);
+                        ++stall_retries;
+                    }
+                }
 
-                    bool wake_cancel_pending = core.wake_armed;
-                    for (;;) {
-                        void* cancel_batch[64]{};
-                        size_t cancel_count = 0;
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+                for (;;) {
+                    drain_cqes(/*draining_for_shutdown=*/true);
+                    bool empty = false;
+                    {
+                        std::lock_guard rg(in_ring_mtx);
+                        empty = (core.in_ring_head == nullptr);
+                    }
+                    if (empty)
+                        break;
+                    if (std::chrono::steady_clock::now() >= deadline) {
+                        size_t remaining = 0;
                         {
                             std::lock_guard rg(in_ring_mtx);
-                            if (wake_cancel_pending) {
-                                cancel_batch[cancel_count++] = reinterpret_cast<void*>(uring_core::WAKEUP_USER_DATA);
-                                wake_cancel_pending = false;
-                            }
-                            for (io_request* req = core.in_ring_head; req; req = linux_io_access::ring_next(req)) {
-                                uint8_t& uflags = linux_io_access::uring_flags(req);
-                                if ((uflags & uring_core::URING_CANCEL_SENT) != 0)
-                                    continue;
-                                const bool need_prereq_cancel = (uflags & uring_core::URING_NEED_PREREQ_CANCEL) != 0;
-                                const bool is_close = (uflags & uring_core::URING_IS_CLOSE) != 0;
-                                const size_t needed_keys =
-                                    (need_prereq_cancel ? 1u : 0u) + (is_close ? 0u : 1u);
-                                if (needed_keys == 0) {
-                                    uflags |= uring_core::URING_CANCEL_SENT;
-                                    continue;
-                                }
-                                if (cancel_count + needed_keys > 64)
-                                    break;
-                                uflags |= uring_core::URING_CANCEL_SENT;
-                                if (need_prereq_cancel)
-                                    cancel_batch[cancel_count++] = uring_core::linked_prereq_data(req);
-                                if (!is_close)
-                                    cancel_batch[cancel_count++] = req;
-                            }
+                            remaining = core.in_ring_count;
                         }
-                        if (cancel_count == 0)
-                            break;
-                        bool sq_stalled = false;
-                        for (size_t i = 0; i < cancel_count; ++i) {
-                            io_uring_sqe* sqe = io_uring_get_sqe(&core.ring);
-                            if (!sqe) {
-                                io_uring_submit(&core.ring);
-                                drain_cqes(/*draining_for_shutdown=*/true);
-                                sqe = io_uring_get_sqe(&core.ring);
-                            }
-                            if (!sqe) {
-                                sq_stalled = true;
-                                break;
-                            }
-                            io_uring_prep_cancel(sqe, cancel_batch[i], 0);
-                            io_uring_sqe_set_data(sqe, nullptr);
-                        }
-                        if (io_uring_sq_ready(&core.ring) > 0)
-                            io_uring_submit(&core.ring);
-                        if (sq_stalled)
-                            break;
+                        fast_task::detail::log_printf(
+                            fast_task::log_level::warning,
+                            "io/uring",
+                            "shutdown_drain timed out with %zu in-flight requests remaining",
+                            remaining
+                        );
+                        break;
                     }
 
-                    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
-                    for (;;) {
-                        drain_cqes(/*draining_for_shutdown=*/true);
-                        bool empty = false;
-                        {
-                            std::lock_guard rg(in_ring_mtx);
-                            empty = (core.in_ring_head == nullptr);
-                        }
-                        if (empty)
-                            break;
-                        if (std::chrono::steady_clock::now() >= deadline) {
-                            size_t remaining = 0;
-                            {
-                                std::lock_guard rg(in_ring_mtx);
-                                remaining = core.in_ring_count;
-                            }
-                            fast_task::detail::log_printf(
-                                fast_task::log_level::warning,
-                                "io/uring",
-                                "shutdown_drain timed out with %zu in-flight requests remaining",
-                                remaining
-                            );
-                            break;
-                        }
-
-                        __kernel_timespec ts{};
-                        ts.tv_sec = 0;
-                        ts.tv_nsec = 50000000LL;
-                        io_uring_cqe* cqe = nullptr;
-                        const int wret = io_uring_submit_and_wait_timeout(&core.ring, &cqe, 1, &ts, nullptr);
-                        drain_cqes(/*draining_for_shutdown=*/true);
-                        if (wret < 0 && wret != -ETIME && wret != -EINTR && wret != -EBUSY && wret != -EAGAIN)
-                            break;
-                    }
-
+                    __kernel_timespec ts{};
+                    ts.tv_sec = 0;
+                    ts.tv_nsec = 50000000LL;
+                    io_uring_cqe* cqe = nullptr;
+                    const int wret = io_uring_submit_and_wait_timeout(&core.ring, &cqe, 1, &ts, nullptr);
                     drain_cqes(/*draining_for_shutdown=*/true);
+                    if (wret < 0 && wret != -ETIME && wret != -EINTR && wret != -EBUSY && wret != -EAGAIN)
+                        break;
+                }
+
+                drain_cqes(/*draining_for_shutdown=*/true);
+            }
+
+            void on_dedicated_poller_stop() noexcept override {
+                if (!core.ring_initialized || !single_issuer_mode || ring_needs_enable.load(std::memory_order_acquire))
+                    return;
+                if (!core.is_same_pid() || single_issuer_tid.load(std::memory_order_acquire) != current_kernel_tid())
+                    return;
+                drain_cqes(/*draining_for_shutdown=*/true);
+                drain_queued_for_shutdown(/*same_pid=*/true);
+                cancel_and_drain_in_ring_owner();
+                in_ring_drained.store(true, std::memory_order_release);
+            }
+
+            void shutdown_drain() noexcept override {
+                if (!core.ring_initialized)
+                    return;
+                const bool same_pid = core.is_same_pid();
+                const bool can_touch_ring =
+                    same_pid && !ring_needs_enable.load(std::memory_order_acquire) &&
+                    (!single_issuer_mode || single_issuer_tid.load(std::memory_order_acquire) == current_kernel_tid());
+                if (can_touch_ring)
+                    drain_cqes(/*draining_for_shutdown=*/true);
+
+                drain_queued_for_shutdown(same_pid);
+
+                if (can_touch_ring && !in_ring_drained.load(std::memory_order_acquire)) {
+                    cancel_and_drain_in_ring_owner();
+                    in_ring_drained.store(true, std::memory_order_release);
                 }
                 core.exit();
 
@@ -533,10 +579,12 @@ namespace fast_task::io::detail {
 
                 pending_submissions.fetch_add(1, std::memory_order_release);
                 try {
-                    queue.enqueue(handle);
+                    if (!queue.enqueue(handle))
+                        throw std::bad_alloc();
                 } catch (...) {
-                    pending_submissions.fetch_sub(1, std::memory_order_release);
+                    pending_submissions.fetch_sub(1, std::memory_order_acq_rel);
                     on_io_op_finished();
+                    linux_io_access::owner_engine(handle).store(nullptr, std::memory_order_release);
                     linux_io_access::clear_in_flight(handle);
                     throw;
                 }
@@ -559,10 +607,13 @@ namespace fast_task::io::detail {
                 on_io_op_started_batch(count);
                 pending_submissions.fetch_add(static_cast<uint32_t>(count), std::memory_order_release);
                 try {
-                    queue.enqueue_bulk(handles, count);
+                    if (!queue.enqueue_bulk(handles, count))
+                        throw std::bad_alloc();
                 } catch (...) {
-                    pending_submissions.fetch_sub(static_cast<uint32_t>(count), std::memory_order_release);
+                    pending_submissions.fetch_sub(static_cast<uint32_t>(count), std::memory_order_acq_rel);
                     on_io_op_finished_batch(count);
+                    for (size_t i = 0; i < count; ++i)
+                        linux_io_access::owner_engine(handles[i]).store(nullptr, std::memory_order_release);
                     if (!pre_marked) {
                         for (size_t i = 0; i < count; ++i)
                             linux_io_access::clear_in_flight(handles[i]);
@@ -632,7 +683,7 @@ namespace fast_task::io::detail {
         st->wakeup_eventfd = wakeup_eventfd;
         if (use_single_poller) {
             st->core.wakeup_eventfd = wakeup_eventfd;
-            st->ring_needs_enable = true;
+            st->ring_needs_enable.store(true, std::memory_order_release);
             st->single_issuer_mode = true;
         }
         out_err = 0;

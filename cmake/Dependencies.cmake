@@ -11,7 +11,7 @@ if(FAST_TASK_ENABLE_DEBUG_API)
         FetchContent_Declare(
             cpptrace
             GIT_REPOSITORY https://github.com/jeremy-rifkin/cpptrace.git
-            GIT_TAG        v1.0.4
+            GIT_TAG        3db8da80111171c219ab5839905771386bee06b3 # v1.0.4
         )
         FetchContent_MakeAvailable(cpptrace)
     endif()
@@ -50,7 +50,7 @@ if(NOT concurrentqueue_FOUND)
     FetchContent_Declare(
         concurrentqueue
         GIT_REPOSITORY https://github.com/cameron314/concurrentqueue.git
-        GIT_TAG        v1.0.5
+        GIT_TAG        9afb99746f0f5fc94ac8aef737053ae0481ba8d1 # v1.0.5
     )
     FetchContent_MakeAvailable(concurrentqueue)
     if(NOT TARGET concurrentqueue::concurrentqueue)
@@ -137,7 +137,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         FetchContent_Declare(
             c_ares
             GIT_REPOSITORY https://github.com/c-ares/c-ares.git
-            GIT_TAG        v1.34.5
+            GIT_TAG        d3a507e920e7af18a5efb7f9f1d8044ed4750013 # v1.34.5
         )
         FetchContent_MakeAvailable(c_ares)
         if(TARGET c-ares AND NOT FAST_TASK_STATIC)

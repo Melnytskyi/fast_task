@@ -132,15 +132,7 @@ namespace fast_task::native {
             return *this;
         }
 
-        ~thread() {
-            if (_thread) {
-                try {
-                    detach();
-                } catch (...) {
-                    _thread = nullptr;
-                }
-            }
-        }
+        ~thread() noexcept;
 
         [[nodiscard]] id get_id() const noexcept;
 

@@ -6,6 +6,7 @@
 
 #include <tasks/core/runtime/runtime.hpp>
 #include <tasks/util/cpu_relax.hpp>
+#include <tasks/util/light_stack.hpp>
 #include <tasks/util/macro.hpp>
 
 #if PLATFORM_WINDOWS
@@ -54,7 +55,7 @@ namespace fast_task {
 
     scheduler_runtime glob;
 
-    bool alloc_globals_alive = true;
+    std::atomic<bool> alloc_globals_alive{true};
 
     namespace {
         constexpr uint32_t ALLOC_GLOBALS_DEAD_BIT = 1u << 31;
@@ -82,7 +83,7 @@ namespace fast_task {
     }
 
     void free_pool_64(void* p) noexcept {
-        if (alloc_globals_alive)
+        if (alloc_globals_alive.load(std::memory_order_acquire))
             get_alloc_loc().small_64_cache.deallocate(glob.allocators.small_64, p);
     }
 
@@ -91,7 +92,7 @@ namespace fast_task {
     }
 
     void free_pool_128(void* p) noexcept {
-        if (alloc_globals_alive)
+        if (alloc_globals_alive.load(std::memory_order_acquire))
             get_alloc_loc().exec_128_cache.deallocate(glob.allocators.exec_128, p);
     }
 
@@ -100,7 +101,7 @@ namespace fast_task {
     }
 
     void free_pool_256(void* p) noexcept {
-        if (alloc_globals_alive)
+        if (alloc_globals_alive.load(std::memory_order_acquire))
             get_alloc_loc().medium_256_cache.deallocate(glob.allocators.medium_256, p);
     }
 
@@ -171,12 +172,13 @@ namespace fast_task {
             scheduler::shut_down();
         io::io_reactor::shutdown(io);
         allocators_local_t::drain_all();
+        light_stack::drain_pool();
         uint32_t alloc_cur = alloc_globals_state.fetch_or(ALLOC_GLOBALS_DEAD_BIT, std::memory_order_acq_rel) | ALLOC_GLOBALS_DEAD_BIT;
         while ((alloc_cur & ~ALLOC_GLOBALS_DEAD_BIT) != 0) {
             native_futex_wait(&alloc_globals_state, alloc_cur);
             alloc_cur = alloc_globals_state.load(std::memory_order_acquire);
         }
-        alloc_globals_alive = false;
+        alloc_globals_alive.store(false, std::memory_order_release);
 
         driver.unregister_driver_pool(global_pool_index);
         if (auto* storage = pools.slots[global_pool_index].exchange(nullptr, std::memory_order_acq_rel))

@@ -5,6 +5,7 @@
 // http://www.boost.org/LICENSE_1_0.txt)
 
 #include <cassert>
+#include <fast_task/internal/contract.hpp>
 #include <fast_task/internal/futex.hpp>
 #include <fast_task/task.hpp>
 #include <tasks/core/execution/task_access.hpp>
@@ -59,7 +60,12 @@ namespace fast_task {
 
     limiter::~limiter() {
         FT_DEBUG_ONLY(unregister_object(this));
+#if FT_HARDENING_LEVEL >= FT_HARDENING_FAST
+    #if FT_HARDENING_LEVEL >= FT_HARDENING_DEBUG
         if (futex::has_waiters(&values.state)) {
+    #else
+        if ((values.state.load(std::memory_order_relaxed) & LIM_HAS_WAITER) != 0 && futex::has_waiters(&values.state)) {
+    #endif
             fast_task::detail::log_emit(fast_task::log_level::error, "sync", "fast_task::limiter destroyed while waited");
             assert(false && "Tried to destroy waited limiter");
             std::terminate();
@@ -73,6 +79,7 @@ namespace fast_task {
             fast_task::detail::log_emit(fast_task::log_level::error, "sync", "fast_task::limiter destroyed while locked");
             assert(false && "Tried to destroy locked limiter");
         }
+#endif
     }
 
     void limiter::check_deadlock(size_t lock_id) {

@@ -140,10 +140,12 @@ namespace {
         explicit tcp_echo_pair(size_t) : listener(fn::tcp_listener::bind(loopback_addr(0))) {
             addr = listener->local_address();
             auto accept_task = ft::task::create([&] {
-                server = listener->accept();
+                if (auto r = listener->accept(ft::as_expected))
+                    server = std::move(*r);
             });
             ft::scheduler::start(accept_task);
-            client = fn::tcp_socket::connect(addr);
+            if (auto r = fn::tcp_socket::connect(ft::as_expected, addr))
+                client = std::move(*r);
             accept_task.await_task();
         }
 
@@ -160,14 +162,14 @@ namespace {
 
 // ---- TCP Benchmarks ----
 BENCHMARK_CPU(net_tcp_connect_accept_close, net_conn_scales) {
-    auto listener = fn::tcp_listener::bind(loopback_addr(0));
+    auto listener = fn::tcp_listener::bind(ft::as_expected, loopback_addr(0));
     if (!listener)
         return;
     const auto addr = listener->local_address();
 
     auto srv = ft::task::create([&] {
         for (uint64_t i = 0; i < scale; ++i) {
-            auto s = listener->accept();
+            auto s = listener->accept(ft::as_expected);
             if (s)
                 s->close();
         }
@@ -176,7 +178,7 @@ BENCHMARK_CPU(net_tcp_connect_accept_close, net_conn_scales) {
 
     auto cli = ft::task::create([&] {
         for (uint64_t i = 0; i < scale; ++i) {
-            auto c = fn::tcp_socket::connect(addr);
+            auto c = fn::tcp_socket::connect(ft::as_expected, addr);
             if (c)
                 c->close();
         }
@@ -516,15 +518,18 @@ BENCHMARK_CUSTOM(net_tcp_vectored_sendv_recvv, net_pp_scales, tcp_echo_pair) {
 
 BENCHMARK_IO(net_tcp_send_file_64k, net_sf_scales, prepare_sendfile_fixture) {
     static constexpr uint32_t sf_size = 65536;
-    auto listener = fn::tcp_listener::bind(loopback_addr(0));
+    auto listener = fn::tcp_listener::bind(ft::as_expected, loopback_addr(0));
     if (!listener)
         return;
     const auto addr = listener->local_address();
 
     std::optional<fn::tcp_socket> server;
-    auto acc = ft::task::create([&] { server = listener->accept(); });
+    auto acc = ft::task::create([&] {
+        if (auto r = listener->accept(ft::as_expected))
+            server = std::move(*r);
+    });
     ft::scheduler::start(acc);
-    auto client = fn::tcp_socket::connect(addr);
+    auto client = fn::tcp_socket::connect(ft::as_expected, addr);
     acc.await_task();
 
     auto fh = ff::file_handle::open(path, ff::open_mode::read, ff::on_open_action::open_exists);
@@ -589,7 +594,7 @@ namespace {
         size_t msg_size,
         std::atomic<uint64_t>& total
     ) {
-        auto sock = co_await fn::tcp_socket::async_connect(addr);
+        auto sock = co_await fn::tcp_socket::async_connect(addr).as_expected();
         if (!sock)
             co_return;
         std::vector<uint8_t> tx(msg_size, 0x5A);
@@ -715,13 +720,13 @@ namespace {
             servers.reserve(pair_count);
             auto accept_task = ft::task::create([&] {
                 for (size_t i = 0; i < pair_count; ++i) {
-                    if (auto s = listener->accept())
+                    if (auto s = listener->accept(ft::as_expected))
                         servers.push_back(std::move(*s));
                 }
             });
             ft::scheduler::start(accept_task);
             for (size_t i = 0; i < pair_count; ++i) {
-                if (auto c = fn::tcp_socket::connect(addr))
+                if (auto c = fn::tcp_socket::connect(ft::as_expected, addr))
                     clients.push_back(std::move(*c));
             }
             accept_task.await_task();
@@ -741,7 +746,7 @@ namespace {
 BENCHMARK_CPU(net_tcp_concurrent_echo, net_multi_scales) {
     static constexpr size_t num_clients = 32;
     static constexpr size_t msg_size = 64;
-    auto listener = fn::tcp_listener::bind(loopback_addr(0));
+    auto listener = fn::tcp_listener::bind(ft::as_expected, loopback_addr(0));
     if (!listener)
         return;
     const auto addr = listener->local_address();
@@ -758,7 +763,7 @@ BENCHMARK_CPU(net_tcp_concurrent_echo, net_multi_scales) {
     srv_tasks.reserve(active_clients);
     auto acceptor = ft::task::create([&] {
         for (size_t k = 0; k < active_clients; ++k) {
-            auto s = listener->accept();
+            auto s = listener->accept(ft::as_expected);
             if (!s)
                 break;
             auto c = tcp_echo_server_owned_coro(std::move(*s), iters_per_pair, msg_size);
@@ -865,8 +870,8 @@ BENCHMARK_CUSTOM(net_tcp_multiworker_pipeline_4k, net_multi_scales, tcp_multi_ec
 // ---- UDP Benchmarks ----
 BENCHMARK_CPU(net_udp_sync_ping_pong_64b, net_pp_scales) {
     static constexpr size_t msg_size = 64;
-    auto srv_sock = fn::udp_socket::bind(loopback_addr(0));
-    auto cli_sock = fn::udp_socket::bind(loopback_addr(0));
+    auto srv_sock = fn::udp_socket::bind(ft::as_expected, loopback_addr(0));
+    auto cli_sock = fn::udp_socket::bind(ft::as_expected, loopback_addr(0));
     if (!srv_sock || !cli_sock)
         return;
     const auto srv_addr = srv_sock->local_address();
@@ -902,8 +907,8 @@ BENCHMARK_CPU(net_udp_sync_ping_pong_64b, net_pp_scales) {
 
 BENCHMARK_CPU(net_udp_coro_ping_pong_64b, net_pp_scales) {
     static constexpr size_t msg_size = 64;
-    auto srv_sock = fn::udp_socket::bind(loopback_addr(0));
-    auto cli_sock = fn::udp_socket::bind(loopback_addr(0));
+    auto srv_sock = fn::udp_socket::bind(ft::as_expected, loopback_addr(0));
+    auto cli_sock = fn::udp_socket::bind(ft::as_expected, loopback_addr(0));
     if (!srv_sock || !cli_sock)
         return;
     const auto srv_addr = srv_sock->local_address();
@@ -942,8 +947,8 @@ BENCHMARK_CPU(net_udp_coro_ping_pong_64b, net_pp_scales) {
 BENCHMARK_CPU(net_udp_vectored_sendv_recvv, net_pp_scales) {
     static constexpr size_t chunk = 256;
     static constexpr size_t count = 4;
-    auto srv_sock = fn::udp_socket::bind(loopback_addr(0));
-    auto cli_sock = fn::udp_socket::bind(loopback_addr(0));
+    auto srv_sock = fn::udp_socket::bind(ft::as_expected, loopback_addr(0));
+    auto cli_sock = fn::udp_socket::bind(ft::as_expected, loopback_addr(0));
     if (!srv_sock || !cli_sock)
         return;
     const auto srv_addr = srv_sock->local_address();

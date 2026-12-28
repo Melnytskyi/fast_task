@@ -49,7 +49,6 @@ namespace fast_task::io {
             read,
             write,
             readv,
-            writev,
             poll_add,
             async_cancel,
             sendv_file_postfix,
@@ -85,12 +84,6 @@ namespace fast_task::io {
         struct buf_args {
             const void* buf;
             uint32_t len;
-            int32_t buf_index;
-        };
-
-        struct open_args {
-            const char* pPath;
-            mode_t mode;
         };
 
         struct splice_args {
@@ -129,6 +122,11 @@ namespace fast_task::io {
             int32_t res;
         };
 
+        struct ring_multi_args {
+            int32_t main_res;
+            uint32_t main_flags;
+        };
+
         struct linux_request_data {
             operations opcode = operations::nop;
             int fd = 0;
@@ -137,20 +135,16 @@ namespace fast_task::io {
             union {
                 iov_args v;
                 buf_args b;
-                open_args f_o;
                 splice_args splice_fds;
                 vector_args vector;
                 msghdr* pMsg;
-                uint64_t range;
                 short mask;
-                int how;
             };
 
             union {
                 addr_recv_args addr_recv;
                 addr_target_args addr_target;
                 send_file_v_args send_file_v;
-                uint64_t user_data;
                 void* cancel_target;
                 file_comp_args file_comp;
             };
@@ -158,10 +152,9 @@ namespace fast_task::io {
             int32_t flags = 0;
             int32_t linked_error = 0;
             union {
-                uint32_t splice_total = 0;
-                int32_t ring_main_res;
+                uint64_t splice_total = 0;
+                ring_multi_args ring_multi;
             };
-            uint32_t ring_main_flags = 0;
         };
 
         static_assert(std::is_trivially_destructible_v<linux_request_data>, "linux_request_data must be trivially destructible");
@@ -211,11 +204,11 @@ namespace fast_task::io {
             }
 
             static int32_t& ring_main_res(io_request* req) noexcept {
-                return data(req).ring_main_res;
+                return data(req).ring_multi.main_res;
             }
 
             static uint32_t& ring_main_flags(io_request* req) noexcept {
-                return data(req).ring_main_flags;
+                return data(req).ring_multi.main_flags;
             }
 
             static std::atomic<linux_io_engine*>& owner_engine(io_request* req) noexcept {
@@ -257,7 +250,6 @@ namespace fast_task::io {
             moodycamel::ConcurrentQueue<io_request*> queue;
             std::atomic<uint32_t> pending_submissions{0};
             std::atomic<bool> wake_sent{false};
-            std::mutex file_append_mtx;
 
             ~linux_io_backend() override {
                 if (wakeup_eventfd >= 0) {
@@ -328,7 +320,7 @@ namespace fast_task::io {
         };
 
         ssize_t raw_pwrite_append(int fd, const void* buf, uint32_t len) noexcept;
-        int32_t fallback_append_write(linux_io_backend& st, int fd, const void* buf, uint32_t len) noexcept;
+        int32_t fallback_append_write(int fd, const void* buf, uint32_t len) noexcept;
 
         int32_t file_pool_execute_inline(linux_io_backend& base, io_request* handle) noexcept;
         void file_pool_submit(linux_io_backend& base, file_pool_state& fp, io_request* handle);

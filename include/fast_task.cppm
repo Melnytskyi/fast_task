@@ -16,6 +16,11 @@ export module fast_task;
 
 export namespace fast_task {
     using ::fast_task::abi_version;
+    using ::fast_task::as_expected;
+    using ::fast_task::as_expected_t;
+    using ::fast_task::coro_resume_hook_token;
+    using ::fast_task::install_coro_resume_hook;
+    using ::fast_task::uninstall_coro_resume_hook;
     using ::fast_task::log_callback_t;
     using ::fast_task::log_level;
     using ::fast_task::reset_log_callback;
@@ -57,6 +62,8 @@ export namespace fast_task {
     using ::fast_task::mutex;
     using ::fast_task::recursive_mutex;
     using ::fast_task::rw_mutex;
+    using ::fast_task::slim_mutex;
+    using ::fast_task::slim_rw_mutex;
     using ::fast_task::timed_mutex;
     using ::fast_task::condition_variable;
     using ::fast_task::condition_variable_any;
@@ -187,8 +194,8 @@ export namespace fast_task::scheduler {
 
 export namespace fast_task::scheduler::io {
     using ::fast_task::scheduler::io::active_backend;
-    using ::fast_task::scheduler::io::c_result;
     using ::fast_task::scheduler::io::configure;
+    using ::fast_task::scheduler::io::configure_result;
     using ::fast_task::scheduler::io::current_backend;
     using ::fast_task::scheduler::io::polling_mode;
 }
@@ -258,6 +265,7 @@ export namespace fast_task::file {
     using ::fast_task::file::file_flags;
     using ::fast_task::file::io_errors;
     using ::fast_task::file::io_operation;
+    using ::fast_task::file::opaque_file_state;
     using ::fast_task::file::file_handle;
     using ::fast_task::file::async_filebuf;
     using ::fast_task::file::async_iofstream;

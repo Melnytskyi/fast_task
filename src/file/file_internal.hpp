@@ -7,6 +7,7 @@
 #ifndef SRC_FILE_INTERNAL
 #define SRC_FILE_INTERNAL
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -26,6 +27,8 @@ namespace fast_task::file {
         void file_op_add_ref(File_* f) noexcept;
         void file_op_release_ref(File_* f) noexcept;
         void file_op_cancel(File_* f) noexcept;
+        void file_op_cancel_and_drain(File_* f) noexcept;
+        bool file_op_owns_buffer(const File_* f) noexcept;
         bool file_op_is_done(const File_* f) noexcept;
         io_errors file_op_get_error_raw(const File_* f) noexcept;
         uint32_t file_op_bytes_transferred(const File_* f) noexcept;
@@ -39,47 +42,6 @@ namespace fast_task::file {
         void file_op_set_on_done(File_* f, file_done_fn cb, void* ctx) noexcept;
         void* file_op_take_on_done_ctx(File_* f) noexcept;
         void file_op_start(File_* f, bool allow_batch = true, bool already_begun = false);
-
-        // --- file_manager platform bridge ---
-        file_manager* fm_open(const std::filesystem::path& path, open_mode open, on_open_action action, share_mode share, file_flags flags, pointer_mode pmode, std::string* err_out);
-        void fm_close_and_release(file_manager* fm) noexcept;
-        mutex* fm_mimic_mutex(file_manager* fm) noexcept;
-        void fm_enable_mimic_mutex(file_manager* fm);
-
-        uint32_t fm_read(file_manager* fm, uint8_t* data, uint32_t size, bool require_all);
-        uint32_t fm_read_at(file_manager* fm, uint64_t offset, uint8_t* data, uint32_t size, bool require_all);
-        void fm_write_inline(file_manager* fm, const uint8_t* data, uint32_t size);
-        void fm_write_inline_at(file_manager* fm, uint64_t offset, const uint8_t* data, uint32_t size);
-        void fm_append_inline(file_manager* fm, const uint8_t* data, uint32_t size);
-
-        bool fm_seek_pos(file_manager* fm, int64_t offset, pointer_offset off_mode, pointer ptr);
-        bool fm_seek_pos(file_manager* fm, int64_t offset, pointer_offset off_mode);
-        int64_t fm_tell_pos(file_manager* fm, pointer ptr);
-        bool fm_flush(file_manager* fm);
-        int64_t fm_file_size(file_manager* fm);
-        std::string fm_get_path(const file_manager* fm);
-
-        File_* fm_fmake_read(file_manager* fm, uint32_t size, bool require_all);
-        File_* fm_fmake_read_at(file_manager* fm, uint64_t offset, uint32_t size, bool require_all);
-        File_* fm_fmake_read_borrowed(file_manager* fm, uint8_t* data, uint32_t size, bool require_all);
-        File_* fm_fmake_read_at_borrowed(file_manager* fm, uint64_t offset, uint8_t* data, uint32_t size, bool require_all);
-        File_* fm_fmake_write(file_manager* fm, const uint8_t* data, uint32_t size);
-        File_* fm_fmake_write_at(file_manager* fm, uint64_t offset, const uint8_t* data, uint32_t size);
-        File_* fm_fmake_append(file_manager* fm, const uint8_t* data, uint32_t size);
-
-        future_ptr<std::vector<uint8_t>> fm_fut_read(file_manager* fm, uint32_t size, bool require_all);
-        future_ptr<std::vector<uint8_t>> fm_fut_read_at(file_manager* fm, uint64_t offset, uint32_t size, bool require_all);
-        future_ptr<uint32_t> fm_fut_read_borrowed(file_manager* fm, uint8_t* data, uint32_t size, bool require_all);
-        future_ptr<uint32_t> fm_fut_read_at_borrowed(file_manager* fm, uint64_t offset, uint8_t* data, uint32_t size, bool require_all);
-        future_ptr<void> fm_fut_write(file_manager* fm, const uint8_t* data, uint32_t size);
-        future_ptr<void> fm_fut_write_at(file_manager* fm, uint64_t offset, const uint8_t* data, uint32_t size);
-        future_ptr<void> fm_fut_append(file_manager* fm, const uint8_t* data, uint32_t size);
-
-        bool fm_enter_read(file_manager* fm, const task& t, opaque_file_state& state, uint8_t* data, uint32_t size, bool require_all, uint32_t& out_bytes);
-        bool fm_enter_read_at(file_manager* fm, const task& t, opaque_file_state& state, uint64_t offset, uint8_t* data, uint32_t size, bool require_all, uint32_t& out_bytes);
-        bool fm_enter_write(file_manager* fm, const task& t, opaque_file_state& state, const uint8_t* data, uint32_t size);
-        bool fm_enter_write_at(file_manager* fm, const task& t, opaque_file_state& state, uint64_t offset, const uint8_t* data, uint32_t size);
-        bool fm_enter_append(file_manager* fm, const task& t, opaque_file_state& state, const uint8_t* data, uint32_t size);
 
         // --- Pooled direct-completion future helpers ---
         template <typename T>
@@ -98,11 +60,10 @@ namespace fast_task::file {
         future_ptr<uint32_t> start_file_future_u32(File_* file, bool already_begun = false);
         future_ptr<void> start_file_future_void(File_* file, bool already_begun = false);
 
-        // Shared seek_pos/tell_pos logic for Linux and Windows file_manager (P-01).
         template <class FileSizeFn>
         inline bool seek_pos_common(
-            uint64_t& read_pointer,
-            uint64_t& write_pointer,
+            std::atomic<uint64_t>& read_pointer,
+            std::atomic<uint64_t>& write_pointer,
             pointer_mode pmode,
             int64_t offset,
             pointer_offset off_mode,
@@ -112,27 +73,31 @@ namespace fast_task::file {
             auto assign = [&](uint64_t pos) {
                 if (pmode == pointer_mode::separated) {
                     if (ptr == pointer::read)
-                        read_pointer = pos;
+                        read_pointer.store(pos, std::memory_order_release);
                     else if (ptr == pointer::write)
-                        write_pointer = pos;
+                        write_pointer.store(pos, std::memory_order_release);
                 } else {
-                    read_pointer = write_pointer = pos;
+                    read_pointer.store(pos, std::memory_order_release);
+                    write_pointer.store(pos, std::memory_order_release);
                 }
             };
             switch (off_mode) {
             case pointer_offset::begin:
                 assign(static_cast<uint64_t>(offset));
                 return true;
-            case pointer_offset::current:
+            case pointer_offset::current: {
+                const uint64_t delta = static_cast<uint64_t>(offset);
                 if (pmode == pointer_mode::separated) {
                     if (ptr == pointer::read)
-                        read_pointer += offset;
+                        read_pointer.fetch_add(delta, std::memory_order_acq_rel);
                     else if (ptr == pointer::write)
-                        write_pointer += offset;
+                        write_pointer.fetch_add(delta, std::memory_order_acq_rel);
                 } else {
-                    read_pointer = write_pointer += offset;
+                    const uint64_t next = write_pointer.fetch_add(delta, std::memory_order_acq_rel) + delta;
+                    read_pointer.store(next, std::memory_order_release);
                 }
                 return true;
+            }
             case pointer_offset::end: {
                 const int64_t size = file_size_fn();
                 if (size == -1)
@@ -147,8 +112,8 @@ namespace fast_task::file {
 
         template <class FileSizeFn>
         inline bool seek_pos_both_common(
-            uint64_t& read_pointer,
-            uint64_t& write_pointer,
+            std::atomic<uint64_t>& read_pointer,
+            std::atomic<uint64_t>& write_pointer,
             int64_t offset,
             pointer_offset off_mode,
             FileSizeFn&& file_size_fn

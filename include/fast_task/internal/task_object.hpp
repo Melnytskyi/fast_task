@@ -151,7 +151,7 @@ namespace fast_task {
         std::atomic<execution_data*> exdata;                //  0..7   (8B) [also re-used in allocator as free_node::next]
         std::atomic<uint64_t> control;                      //  8..15  (8B)
         std::atomic<void*> tls_data;                        // 16..23  (8B)
-        std::atomic<void*> unused;                          // 24..31  (8B) [reserved for task timeouts]
+        std::atomic<void*> active_timer_node;               // 24..31  (8B) [pooled/local timer_node* for task timeouts]
         const task_vtable* vtable;                          // 32..39  (8B)
         std::atomic<to_start_override*> on_start_override;  // 40..47  (8B)
         std::atomic<uint32_t> link_counter;                 // 48..51  (4B)
@@ -169,28 +169,19 @@ namespace fast_task {
         void set_awaked(bool state) noexcept;
         void reset_wait_flags() noexcept;
         bool get_pool_assigned() const noexcept;
-        void set_pool_assigned(bool state) noexcept;
         uint32_t get_pool_slot() const noexcept;
         uint8_t get_pool_index() const noexcept;
-        void set_pool_slot(uint32_t slot_state) noexcept;
-        void set_pool_slot(uint8_t index, uint32_t gen) noexcept;
         bool get_is_restartable() const noexcept;
         void set_is_restartable(bool state) noexcept;
         bool get_is_on_scheduler() const noexcept;
-        void set_is_on_scheduler(bool state) noexcept;
         bool get_is_sbo() const noexcept;
-        void set_is_sbo(bool state) noexcept;
         bool get_is_aborted() const noexcept;
         bool get_cancellation_requested() const noexcept;
         void set_cancellation_requested(bool state) noexcept;
         bool get_invalid_switch_caught() const noexcept;
         void set_invalid_switch_caught(bool state) noexcept;
         bool get_completed() const noexcept;
-        void set_completed(bool state) noexcept;
-        bool get_resume_requested() const noexcept;
-        void set_resume_requested(bool state) noexcept;
         bool get_exec_accounted() const noexcept;
-        void set_exec_accounted(bool state) noexcept;
         execution_mode get_execution_mode() const noexcept;
 
         uint16_t get_awake_check() const noexcept;
@@ -200,18 +191,18 @@ namespace fast_task {
         void set_priority(task_priority p) noexcept;
 
         status_e get_status() const noexcept;
-        void set_status(status_e) noexcept;
 
         bool is_scheduled() const noexcept; // status != created
         bool is_created() const noexcept;   // status == created
         bool is_running() const noexcept;   // status == running
-        bool is_suspended() const noexcept; // status == suspended
         bool is_ended() const noexcept;     // status == ended
         bool is_released() const noexcept;  // status == released
 
         void* user_data() const noexcept;
         void end_of_life_notify();
         bool claim_completion_for_end(uint32_t* out_pool_slot = nullptr) noexcept;
+        bool publish_ended_status(bool clear_resume_requested = false, bool clear_restartable = false) noexcept;
+        void wake_ended_waiters() noexcept;
         void publish_ended_and_notify(bool clear_resume_requested = false, bool clear_restartable = false) noexcept;
         bool mark_completed_on_ended(uint32_t* out_pool_slot = nullptr) noexcept;
 

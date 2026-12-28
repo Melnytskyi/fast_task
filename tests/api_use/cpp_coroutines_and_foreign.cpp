@@ -206,7 +206,9 @@ static foreign_task_coro run_foreign_cpp_coro(
     fast_task::manual_reset_event& ev,
     std::atomic<int>& external_step
 ) {
-    /* Option A: built-in fast_task awaitables already support non-fast_task promises! */
+    /* Option A: events/latches accept any std::coroutine_handle<>; for file, net, and
+     * mutex/cv primitives in foreign schedulers, use their enter_* methods with enter_state
+     * / opaque_file_state / opaque_network_state (while async_* targets fast_task coroutines). */
     co_await ev.async_wait();
 
     /* Option B: custom foreign bridge waiting on an arbitrary fast_task::task */

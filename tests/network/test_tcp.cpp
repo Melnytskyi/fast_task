@@ -17,6 +17,16 @@
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
+    #ifndef WIN32_LEAN_AND_MEAN
+        #define WIN32_LEAN_AND_MEAN
+    #endif
+    #ifndef NOMINMAX
+        #define NOMINMAX
+    #endif
+    #include <Windows.h>
+#endif
+
 using namespace fast_task::net;
 namespace ft = fast_task;
 
@@ -28,14 +38,14 @@ class TcpTest : public SchedulerFixture {};
 
 TEST_F(TcpTest, ConnectSendRecv) {
     run_task([] {
-        auto listener = tcp_listener::bind(address("127.0.0.1", 0));
+        auto listener = tcp_listener::bind(fast_task::as_expected, address("127.0.0.1", 0));
         ASSERT_TRUE(listener.has_value());
         uint16_t port = listener->local_address().port();
 
         const std::string msg = "hello tcp";
 
         auto client = ft::task::create([&] {
-            auto sock = tcp_socket::connect(address("127.0.0.1", port));
+            auto sock = tcp_socket::connect(fast_task::as_expected, address("127.0.0.1", port));
             ASSERT_TRUE(sock.has_value());
             int32_t sent = sock->send(
                 std::span<const uint8_t>{reinterpret_cast<const uint8_t*>(msg.data()), msg.size()});
@@ -44,7 +54,7 @@ TEST_F(TcpTest, ConnectSendRecv) {
         });
         ft::scheduler::start(client);
 
-        auto conn = listener->accept();
+        auto conn = listener->accept(fast_task::as_expected);
         ASSERT_TRUE(conn.has_value());
 
         std::vector<uint8_t> buf(64, 0);
@@ -69,12 +79,12 @@ TEST_F(TcpTest, LargeTransfer) {
         send_data[i] = static_cast<uint8_t>(i & 0xFF);
 
     run_task([&] {
-        auto listener = tcp_listener::bind(address("127.0.0.1", 0));
+        auto listener = tcp_listener::bind(fast_task::as_expected, address("127.0.0.1", 0));
         ASSERT_TRUE(listener.has_value());
         uint16_t port = listener->local_address().port();
 
         auto sender = ft::task::create([&] {
-            auto sock = tcp_socket::connect(address("127.0.0.1", port));
+            auto sock = tcp_socket::connect(fast_task::as_expected, address("127.0.0.1", port));
             ASSERT_TRUE(sock.has_value());
             size_t sent_total = 0;
             while (sent_total < DATA_SIZE) {
@@ -87,7 +97,7 @@ TEST_F(TcpTest, LargeTransfer) {
         });
         ft::scheduler::start(sender);
 
-        auto conn = listener->accept();
+        auto conn = listener->accept(fast_task::as_expected);
         ASSERT_TRUE(conn.has_value());
         listener->close();
 
@@ -114,12 +124,12 @@ TEST_F(TcpTest, LargeTransfer) {
 
 TEST_F(TcpTest, VectoredSendRecv) {
     run_task([] {
-        auto listener = tcp_listener::bind(address("127.0.0.1", 0));
+        auto listener = tcp_listener::bind(fast_task::as_expected, address("127.0.0.1", 0));
         ASSERT_TRUE(listener.has_value());
         uint16_t port = listener->local_address().port();
 
         auto client = ft::task::create([&] {
-            auto sock = tcp_socket::connect(address("127.0.0.1", port));
+            auto sock = tcp_socket::connect(fast_task::as_expected, address("127.0.0.1", port));
             ASSERT_TRUE(sock.has_value());
 
             const uint8_t a[] = {'A', 'B'};
@@ -132,7 +142,7 @@ TEST_F(TcpTest, VectoredSendRecv) {
         });
         ft::scheduler::start(client);
 
-        auto conn = listener->accept();
+        auto conn = listener->accept(fast_task::as_expected);
         ASSERT_TRUE(conn.has_value());
 
         std::array<uint8_t, 2> r1{};
@@ -158,7 +168,7 @@ TEST_F(TcpTest, VectoredSendRecv) {
 
 TEST_F(TcpTest, MultipleAccepts) {
     run_task([] {
-        auto listener = tcp_listener::bind(address("127.0.0.1", 0));
+        auto listener = tcp_listener::bind(fast_task::as_expected, address("127.0.0.1", 0));
         ASSERT_TRUE(listener.has_value());
         uint16_t port = listener->local_address().port();
 
@@ -168,7 +178,7 @@ TEST_F(TcpTest, MultipleAccepts) {
 
         for (int i = 0; i < N; ++i) {
             auto t = ft::task::create([&, i] {
-                auto sock = tcp_socket::connect(address("127.0.0.1", port));
+                auto sock = tcp_socket::connect(fast_task::as_expected, address("127.0.0.1", port));
                 ASSERT_TRUE(sock.has_value());
                 auto val = static_cast<uint8_t>(i + 1);
                 sock->send(std::span<const uint8_t>(&val, 1));
@@ -180,7 +190,7 @@ TEST_F(TcpTest, MultipleAccepts) {
 
         int total = 0;
         for (int i = 0; i < N; ++i) {
-            auto conn = listener->accept();
+            auto conn = listener->accept(fast_task::as_expected);
             ASSERT_TRUE(conn.has_value());
             uint8_t buf{};
             conn->recv(std::span<uint8_t>(&buf, 1));
@@ -202,12 +212,12 @@ TEST_F(TcpTest, MultipleAccepts) {
 
 TEST_F(TcpTest, ShutdownWrite) {
     run_task([] {
-        auto listener = tcp_listener::bind(address("127.0.0.1", 0));
+        auto listener = tcp_listener::bind(fast_task::as_expected, address("127.0.0.1", 0));
         ASSERT_TRUE(listener.has_value());
         uint16_t port = listener->local_address().port();
 
         auto client = ft::task::create([&] {
-            auto sock = tcp_socket::connect(address("127.0.0.1", port));
+            auto sock = tcp_socket::connect(fast_task::as_expected, address("127.0.0.1", port));
             ASSERT_TRUE(sock.has_value());
             const uint8_t data[] = {'X', 'Y', 'Z'};
             sock->send(std::span<const uint8_t>(data, 3));
@@ -215,7 +225,7 @@ TEST_F(TcpTest, ShutdownWrite) {
         });
         ft::scheduler::start(client);
 
-        auto conn = listener->accept();
+        auto conn = listener->accept(fast_task::as_expected);
         ASSERT_TRUE(conn.has_value());
 
         std::vector<uint8_t> all;
@@ -243,14 +253,14 @@ TEST_F(TcpTest, ShutdownWrite) {
 
 TEST_F(TcpTest, LocalAndRemoteAddress) {
     run_task([] {
-        auto listener = tcp_listener::bind(address("127.0.0.1", 0));
+        auto listener = tcp_listener::bind(fast_task::as_expected, address("127.0.0.1", 0));
         ASSERT_TRUE(listener.has_value());
         uint16_t listen_port = listener->local_address().port();
         EXPECT_GT(listen_port, 0u);
 
         std::atomic<uint16_t> client_local_port{0};
         auto client = ft::task::create([&] {
-            auto sock = tcp_socket::connect(address("127.0.0.1", listen_port));
+            auto sock = tcp_socket::connect(fast_task::as_expected, address("127.0.0.1", listen_port));
             ASSERT_TRUE(sock.has_value());
             client_local_port = sock->local_address().port();
             EXPECT_EQ(sock->remote_address().port(), listen_port);
@@ -258,7 +268,7 @@ TEST_F(TcpTest, LocalAndRemoteAddress) {
         });
         ft::scheduler::start(client);
 
-        auto conn = listener->accept();
+        auto conn = listener->accept(fast_task::as_expected);
         ASSERT_TRUE(conn.has_value());
         EXPECT_EQ(conn->local_address().port(), listen_port);
 
@@ -293,14 +303,14 @@ TEST_F(TcpTest, SendFileLargeAndSliced) {
             f.flush();
         }
 
-        auto listener = tcp_listener::bind(address("127.0.0.1", 0));
+        auto listener = tcp_listener::bind(fast_task::as_expected, address("127.0.0.1", 0));
         ASSERT_TRUE(listener.has_value());
         uint16_t port = listener->local_address().port();
 
         // Part A: full file via path (data_len == 0 -> UINT32_MAX)
         {
             auto sender = ft::task::create([&] {
-                auto sock = tcp_socket::connect(address("127.0.0.1", port));
+                auto sock = tcp_socket::connect(fast_task::as_expected, address("127.0.0.1", port));
                 ASSERT_TRUE(sock.has_value());
                 std::string path_str = tmp_path.string();
                 int32_t sent = sock->send_file(path_str.c_str(), path_str.size(), 0, 0, 0);
@@ -309,7 +319,7 @@ TEST_F(TcpTest, SendFileLargeAndSliced) {
             });
             ft::scheduler::start(sender);
 
-            auto conn = listener->accept();
+            auto conn = listener->accept(fast_task::as_expected);
             ASSERT_TRUE(conn.has_value());
             std::vector<uint8_t> recvd;
             recvd.reserve(FILE_SIZE);
@@ -332,7 +342,7 @@ TEST_F(TcpTest, SendFileLargeAndSliced) {
             ASSERT_TRUE(fh.is_open());
 
             auto sender = ft::task::create([&] {
-                auto sock = tcp_socket::connect(address("127.0.0.1", port));
+                auto sock = tcp_socket::connect(fast_task::as_expected, address("127.0.0.1", port));
                 ASSERT_TRUE(sock.has_value());
                 int32_t sent = sock->send_file(fh, static_cast<uint32_t>(SLICE_LEN), SLICE_OFFSET, 0);
                 EXPECT_EQ(sent, static_cast<int32_t>(SLICE_LEN));
@@ -340,7 +350,7 @@ TEST_F(TcpTest, SendFileLargeAndSliced) {
             });
             ft::scheduler::start(sender);
 
-            auto conn = listener->accept();
+            auto conn = listener->accept(fast_task::as_expected);
             ASSERT_TRUE(conn.has_value());
             std::vector<uint8_t> recvd;
             recvd.reserve(SLICE_LEN);
@@ -391,12 +401,12 @@ TEST_F(TcpTest, SendvFilePrefixAndPostfix) {
         auto fh = ft::file::file_handle::open(tmp_path, ft::file::open_mode::read, ft::file::on_open_action::open_exists);
         ASSERT_TRUE(fh.is_open());
 
-        auto listener = tcp_listener::bind(address("127.0.0.1", 0));
+        auto listener = tcp_listener::bind(fast_task::as_expected, address("127.0.0.1", 0));
         ASSERT_TRUE(listener.has_value());
         uint16_t port = listener->local_address().port();
 
         auto sender = ft::task::create([&] {
-            auto sock = tcp_socket::connect(address("127.0.0.1", port));
+            auto sock = tcp_socket::connect(fast_task::as_expected, address("127.0.0.1", port));
             ASSERT_TRUE(sock.has_value());
             std::span<const uint8_t> prefix{reinterpret_cast<const uint8_t*>(prefix_str.data()), prefix_str.size()};
             std::span<const uint8_t> postfix{reinterpret_cast<const uint8_t*>(postfix_str.data()), postfix_str.size()};
@@ -406,7 +416,7 @@ TEST_F(TcpTest, SendvFilePrefixAndPostfix) {
         });
         ft::scheduler::start(sender);
 
-        auto conn = listener->accept();
+        auto conn = listener->accept(fast_task::as_expected);
         ASSERT_TRUE(conn.has_value());
         listener->close();
 
@@ -436,7 +446,7 @@ TEST_F(TcpTest, SendvFilePrefixAndPostfix) {
 
 TEST_F(TcpTest, CancelActiveAcceptAndRecv) {
     run_task([] {
-        auto listener = tcp_listener::bind(address("127.0.0.1", 0));
+        auto listener = tcp_listener::bind(fast_task::as_expected, address("127.0.0.1", 0));
         ASSERT_TRUE(listener.has_value());
         uint16_t port = listener->local_address().port();
 
@@ -451,7 +461,7 @@ TEST_F(TcpTest, CancelActiveAcceptAndRecv) {
 
         // Listener must remain usable after accept cancellation
         auto client = ft::task::create([&] {
-            auto sock = tcp_socket::connect(address("127.0.0.1", port));
+            auto sock = tcp_socket::connect(fast_task::as_expected, address("127.0.0.1", port));
             ASSERT_TRUE(sock.has_value());
             std::this_thread::sleep_for(std::chrono::milliseconds(40));
             const std::string msg = "after_cancel";
@@ -463,7 +473,7 @@ TEST_F(TcpTest, CancelActiveAcceptAndRecv) {
         });
         ft::scheduler::start(client);
 
-        auto conn = listener->accept();
+        auto conn = listener->accept(fast_task::as_expected);
         ASSERT_TRUE(conn.has_value());
 
         // Cancel an active recv on conn via ~native_state()
@@ -504,52 +514,50 @@ TEST_F(TcpTest, SendFileAndSendvFilePeerCloseNoSigpipe) {
         auto fh = ft::file::file_handle::open(tmp_path, ft::file::open_mode::read, ft::file::on_open_action::open_exists);
         ASSERT_TRUE(fh.is_open());
 
-        auto listener = tcp_listener::bind(address("127.0.0.1", 0));
+        auto listener = tcp_listener::bind(fast_task::as_expected, address("127.0.0.1", 0));
         ASSERT_TRUE(listener.has_value());
         uint16_t port = listener->local_address().port();
 
-        // Part A: send_file after peer closes socket -> must return error without SIGPIPE crash
+        // Part A: send_file after peer closes socket -> must throw without SIGPIPE crash
         {
             std::atomic<bool> peer_closed{false};
             auto sender = ft::task::create([&] {
-                auto sock = tcp_socket::connect(address("127.0.0.1", port));
+                auto sock = tcp_socket::connect(fast_task::as_expected, address("127.0.0.1", port));
                 ASSERT_TRUE(sock.has_value());
                 while (!peer_closed.load(std::memory_order_acquire))
                     ft::this_task::sleep_for(std::chrono::milliseconds(1));
                 ft::this_task::sleep_for(std::chrono::milliseconds(20));
-                int32_t sent = sock->send_file(fh, static_cast<uint32_t>(FILE_SIZE), 0, 0);
-                EXPECT_LT(sent, 0);
+                EXPECT_THROW((void)sock->send_file(fh, static_cast<uint32_t>(FILE_SIZE), 0, 0), std::system_error);
                 sock->close();
             });
             ft::scheduler::start(sender);
 
-            auto conn = listener->accept();
+            auto conn = listener->accept(fast_task::as_expected);
             ASSERT_TRUE(conn.has_value());
             conn->close();
             peer_closed.store(true, std::memory_order_release);
             sender.await_task();
         }
 
-        // Part B: sendv_file after peer closes socket -> must return error without SIGPIPE crash
+        // Part B: sendv_file after peer closes socket -> must throw without SIGPIPE crash
         {
             std::atomic<bool> peer_closed{false};
             const std::string pre = "HDR:";
             const std::string post = ":TRL";
             auto sender = ft::task::create([&] {
-                auto sock = tcp_socket::connect(address("127.0.0.1", port));
+                auto sock = tcp_socket::connect(fast_task::as_expected, address("127.0.0.1", port));
                 ASSERT_TRUE(sock.has_value());
                 while (!peer_closed.load(std::memory_order_acquire))
                     ft::this_task::sleep_for(std::chrono::milliseconds(1));
                 ft::this_task::sleep_for(std::chrono::milliseconds(20));
                 std::span<const uint8_t> p1(reinterpret_cast<const uint8_t*>(pre.data()), pre.size());
                 std::span<const uint8_t> p2(reinterpret_cast<const uint8_t*>(post.data()), post.size());
-                int32_t sent = sock->sendv_file(p1, p2, fh, static_cast<uint32_t>(FILE_SIZE), 0, 0);
-                EXPECT_LT(sent, 0);
+                EXPECT_THROW((void)sock->sendv_file(p1, p2, fh, static_cast<uint32_t>(FILE_SIZE), 0, 0), std::system_error);
                 sock->close();
             });
             ft::scheduler::start(sender);
 
-            auto conn = listener->accept();
+            auto conn = listener->accept(fast_task::as_expected);
             ASSERT_TRUE(conn.has_value());
             conn->close();
             peer_closed.store(true, std::memory_order_release);
@@ -564,13 +572,13 @@ TEST_F(TcpTest, SendFileAndSendvFilePeerCloseNoSigpipe) {
 
 TEST_F(TcpTest, FdReuseAfterSocketDestructorWithOutlivingState) {
     run_task([] {
-        auto listener = tcp_listener::bind(address("127.0.0.1", 0));
+        auto listener = tcp_listener::bind(fast_task::as_expected, address("127.0.0.1", 0));
         ASSERT_TRUE(listener.has_value());
         uint16_t port = listener->local_address().port();
 
         std::atomic<bool> stop_c1{false};
         auto c1_task = ft::task::create([&] {
-            auto s = tcp_socket::connect(address("127.0.0.1", port));
+            auto s = tcp_socket::connect(fast_task::as_expected, address("127.0.0.1", port));
             if (s.has_value()) {
                 while (!stop_c1.load(std::memory_order_acquire))
                     ft::this_task::sleep_for(std::chrono::milliseconds(2));
@@ -579,7 +587,7 @@ TEST_F(TcpTest, FdReuseAfterSocketDestructorWithOutlivingState) {
         });
         ft::scheduler::start(c1_task);
 
-        auto s1 = listener->accept();
+        std::optional<tcp_socket> s1 = listener->accept();
         ASSERT_TRUE(s1.has_value());
 
         // Arm enter_recv on s1, keep st_old alive AFTER s1 is destroyed via ~manager()
@@ -592,7 +600,7 @@ TEST_F(TcpTest, FdReuseAfterSocketDestructorWithOutlivingState) {
 
         std::atomic<bool> send_now{false};
         auto c2_task = ft::task::create([&] {
-            auto s2_cli = tcp_socket::connect(address("127.0.0.1", port));
+            auto s2_cli = tcp_socket::connect(fast_task::as_expected, address("127.0.0.1", port));
             ASSERT_TRUE(s2_cli.has_value());
             while (!send_now.load(std::memory_order_acquire))
                 ft::this_task::sleep_for(std::chrono::milliseconds(1));
@@ -606,7 +614,7 @@ TEST_F(TcpTest, FdReuseAfterSocketDestructorWithOutlivingState) {
 
         // Destroy s1 without close() -> ~manager() must clean epoll slot before ::close(fd)
         s1.reset();
-        auto s2 = listener->accept();
+        auto s2 = listener->accept(fast_task::as_expected);
         ASSERT_TRUE(s2.has_value());
         send_now.store(true, std::memory_order_release);
 
@@ -645,7 +653,7 @@ TEST(TcpDriverDeadlockTest, CancelInFlightStateInsideSingleFixedDriverWorker) {
 
         std::atomic<bool> done{false};
         auto t = ft::task::create([&] {
-            auto listener = tcp_listener::bind(address("127.0.0.1", 0));
+            auto listener = tcp_listener::bind(fast_task::as_expected, address("127.0.0.1", 0));
             ASSERT_TRUE(listener.has_value());
 
             // Schedule a timer task so the single fixed driver worker parks on driver_context
@@ -679,6 +687,12 @@ TEST(TcpDriverDeadlockTest, CancelInFlightStateInsideSingleFixedDriverWorker) {
 
 namespace {
     size_t count_open_fds() {
+#ifdef _WIN32
+        DWORD handle_count = 0;
+        if (::GetProcessHandleCount(::GetCurrentProcess(), &handle_count))
+            return static_cast<size_t>(handle_count);
+        return 0;
+#else
         size_t count = 0;
         std::error_code ec;
         for (auto it = std::filesystem::directory_iterator("/proc/self/fd", ec);
@@ -695,24 +709,25 @@ namespace {
             ++count;
         }
         return count;
+#endif
     }
 } // namespace
 
 TEST_F(TcpTest, ConcurrentAcceptImmediateCancelNoFdLeak) {
     run_task([] {
-        auto listener = tcp_listener::bind(address("127.0.0.1", 0));
+        auto listener = tcp_listener::bind(fast_task::as_expected, address("127.0.0.1", 0));
         ASSERT_TRUE(listener.has_value());
         const uint16_t port = listener->local_address().port();
 
         // Warm up once before measuring baseline open FDs.
         {
             auto c = ft::task::create([port] {
-                auto s = tcp_socket::connect(address("127.0.0.1", port));
+                auto s = tcp_socket::connect(fast_task::as_expected, address("127.0.0.1", port));
                 if (s.has_value())
                     s->close();
             });
             ft::scheduler::start(c);
-            auto a = listener->accept();
+            auto a = listener->accept(fast_task::as_expected);
             if (a.has_value())
                 a->close();
             c.await_task();
@@ -725,7 +740,7 @@ TEST_F(TcpTest, ConcurrentAcceptImmediateCancelNoFdLeak) {
         for (int t = 0; t < 2; ++t) {
             auto ct = ft::task::create([port, &stop_clients] {
                 while (!stop_clients.load(std::memory_order_acquire)) {
-                    auto s = tcp_socket::connect(address("127.0.0.1", port));
+                    auto s = tcp_socket::connect(fast_task::as_expected, address("127.0.0.1", port));
                     if (s.has_value())
                         s->close();
                 }
@@ -774,7 +789,7 @@ TEST(TcpDriverDeadlockTest, NativeCloseWithGlobalMaxWorkersZero) {
     // Case A: 0 pools and 0 global workers -> native close/reset must not deadlock or spawn global workers.
     configure_zero_global();
     {
-        auto listener = tcp_listener::bind(address("127.0.0.1", 0));
+        auto listener = tcp_listener::bind(fast_task::as_expected, address("127.0.0.1", 0));
         ASSERT_TRUE(listener.has_value());
         EXPECT_TRUE(listener->is_open());
         listener->close();
@@ -793,7 +808,7 @@ TEST(TcpDriverDeadlockTest, NativeCloseWithGlobalMaxWorkersZero) {
         popts.allow_driver_polling = true;
         auto pool = ft::scheduler::worker_pool::create(popts);
 
-        auto listener = tcp_listener::bind(address("127.0.0.1", 0));
+        auto listener = tcp_listener::bind(fast_task::as_expected, address("127.0.0.1", 0));
         ASSERT_TRUE(listener.has_value());
         const uint16_t port = listener->local_address().port();
 
@@ -843,7 +858,7 @@ TEST(TcpShutdownDrainTest, CancelFastConnectLinkedSqeAndShutdownDrain) {
     ft::scheduler::worker_pool::configure_global(gopts);
 
     {
-        auto listener = tcp_listener::bind(address("127.0.0.1", 0));
+        auto listener = tcp_listener::bind(fast_task::as_expected, address("127.0.0.1", 0));
         ASSERT_TRUE(listener.has_value());
         const uint16_t port = listener->local_address().port();
 
@@ -918,7 +933,7 @@ TEST(TcpShutdownDrainTest, ProcessExitRunsIoReactorShutdownDrainWithLiveOps) {
             ft::scheduler::worker_pool::configure_global(gopts);
 
             // Keep live accept/connect handles active until std::exit -> ~scheduler_runtime().
-            static auto listener = tcp_listener::bind(address("127.0.0.1", 0));
+            static auto listener = tcp_listener::bind(fast_task::as_expected, address("127.0.0.1", 0));
             if (!listener.has_value())
                 std::exit(2);
             const uint16_t port = listener->local_address().port();
@@ -958,7 +973,7 @@ TEST(TcpShutdownDrainTest, MultiRestartAndHighConcurrencySaturationCleanlyDrains
         gopts.allow_driver_polling = true;
         ft::scheduler::worker_pool::configure_global(gopts);
 
-        auto listener = tcp_listener::bind(address("127.0.0.1", 0));
+        auto listener = tcp_listener::bind(fast_task::as_expected, address("127.0.0.1", 0));
         ASSERT_TRUE(listener.has_value());
         const uint16_t port = listener->local_address().port();
 
@@ -968,7 +983,7 @@ TEST(TcpShutdownDrainTest, MultiRestartAndHighConcurrencySaturationCleanlyDrains
 
         auto srv = ft::task::create([&] {
             for (int i = 0; i < batch; ++i) {
-                auto conn = listener->accept();
+                auto conn = listener->accept(fast_task::as_expected);
                 if (!conn.has_value())
                     break;
                 ft::scheduler::start(ft::task::create([s = std::move(*conn), &accepted_ok]() mutable {
@@ -989,7 +1004,7 @@ TEST(TcpShutdownDrainTest, MultiRestartAndHighConcurrencySaturationCleanlyDrains
         clients.reserve(static_cast<size_t>(batch));
         for (int i = 0; i < batch; ++i) {
             auto c = ft::task::create([&, i] {
-                auto sock = tcp_socket::connect(address("127.0.0.1", port));
+                auto sock = tcp_socket::connect(fast_task::as_expected, address("127.0.0.1", port));
                 if (!sock.has_value())
                     return;
                 const uint8_t msg[8] = {'P', 'I', 'N', 'G', static_cast<uint8_t>(i & 0xFF), 1, 0, 1};
@@ -1014,7 +1029,7 @@ TEST(TcpShutdownDrainTest, MultiRestartAndHighConcurrencySaturationCleanlyDrains
 
     // Exercise >1200 concurrent reactor ops (saturates default 1024-SQE io_uring queue with 1 FD).
     {
-        auto udp_rx = udp_socket::bind(address("127.0.0.1", 0));
+        auto udp_rx = udp_socket::bind(fast_task::as_expected, address("127.0.0.1", 0));
         ASSERT_TRUE(udp_rx.has_value());
         constexpr int kOps = 1300;
         struct pending_recv {

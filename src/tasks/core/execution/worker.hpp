@@ -28,7 +28,7 @@ namespace fast_task {
 
     void FT_API_LOCAL taskExecutor(worker_entry_options options = {});
 
-    void FT_API_LOCAL pool_worker_main(uint8_t slot);
+    void FT_API_LOCAL pool_worker_main(uint32_t slot_token);
 
     template <counter_mode C>
     bool FT_API_LOCAL execute_task();

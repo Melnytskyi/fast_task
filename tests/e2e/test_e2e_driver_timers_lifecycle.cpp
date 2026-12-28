@@ -123,7 +123,7 @@ TEST(DriverTimersLifecycleT1, DeadlineTimerTimeoutCancelAndTaskWait) {
     });
     pool.post(timeout_task);
     timeout_task.await_task();
-    EXPECT_EQ(timeout_status, fast_task::deadline_timer::status::timeouted);
+    EXPECT_EQ(timeout_status, fast_task::deadline_timer::status::timed_out);
 
     fast_task::deadline_timer cancel_timer(5000ms);
     auto waiter_task = fast_task::task::create([&] {
@@ -165,7 +165,7 @@ TEST(DriverTimersLifecycleT1, DeadlineTimerAsyncWaitCallback) {
     }
 
     EXPECT_TRUE(called.load(std::memory_order_acquire));
-    EXPECT_EQ(received, fast_task::deadline_timer::status::timeouted);
+    EXPECT_EQ(received, fast_task::deadline_timer::status::timed_out);
     fast_task::scheduler::shut_down();
 }
 
@@ -499,7 +499,7 @@ TEST(DriverTimersLifecycleT2, DeadlineTimerExpiredAndNoWaiterCancel) {
     t.await_task();
 
     EXPECT_TRUE(expired_timed_out);
-    EXPECT_EQ(expired_status, fast_task::deadline_timer::status::timeouted);
+    EXPECT_EQ(expired_status, fast_task::deadline_timer::status::timed_out);
     EXPECT_EQ(expired_cancel_count, 0u);
     EXPECT_FALSE(future_timed_out);
     EXPECT_EQ(future_cancel_count, 0u);
@@ -621,7 +621,7 @@ TEST(DriverTimersLifecycleT3, MixedTimersPauseResumeAndStwOnFixedCountersDisable
     pool.pause();
     auto w1 = fast_task::task::create([&] {
         fast_task::deadline_timer dt(15ms);
-        if (dt.wait() == fast_task::deadline_timer::status::timeouted)
+        if (dt.wait() == fast_task::deadline_timer::status::timed_out)
             timer_ran.fetch_add(1, std::memory_order_relaxed);
     });
     pool.post(w1);

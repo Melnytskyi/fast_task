@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cassert>
 #include <concurrentqueue/moodycamel/concurrentqueue.h>
+#include <mutex>
 #include <string.h>
 #include <vector>
 
@@ -17,10 +18,29 @@
 namespace fast_task {
     typedef boost::context::stack_context stack_context;
 
-    moodycamel::ConcurrentQueue<light_stack::stack_context> stack_allocations(10000);
+    std::atomic<bool> stack_pool_alive{true};
+    std::atomic<moodycamel::ConcurrentQueue<light_stack::stack_context>*> stack_pool_ptr{nullptr};
+    std::mutex stack_pool_mtx;
     std::atomic_size_t stack_allocations_buffer = 0;
     bool light_stack::flush_used_stacks = 0;
     size_t light_stack::max_buffer_size = 0;
+
+    static moodycamel::ConcurrentQueue<stack_context>* get_stack_pool(bool create) {
+        if (!stack_pool_alive.load(std::memory_order_acquire))
+            return nullptr;
+        auto* q = stack_pool_ptr.load(std::memory_order_acquire);
+        if (q || !create)
+            return q;
+        std::lock_guard<std::mutex> lk(stack_pool_mtx);
+        if (!stack_pool_alive.load(std::memory_order_acquire))
+            return nullptr;
+        q = stack_pool_ptr.load(std::memory_order_relaxed);
+        if (!q) {
+            q = new moodycamel::ConcurrentQueue<stack_context>(10000);
+            stack_pool_ptr.store(q, std::memory_order_release);
+        }
+        return q;
+    }
 }
 #if PLATFORM_WINDOWS
     #define WIN32_LEAN_AND_MEAN
@@ -87,66 +107,26 @@ namespace fast_task {
         const size_t size__ = std::max(((size + guard_page_size + page_size - 1) / page_size) * page_size, min_stack_size);
 
         stack_context result;
-        while (stack_allocations.try_dequeue(result)) {
-            stack_allocations_buffer--;
-            if (result.size < size__) {
-                destroy_stack(result);
-                continue;
+        if (auto* pool = get_stack_pool(false)) {
+            while (pool->try_dequeue(result)) {
+                stack_allocations_buffer--;
+                if (result.size < size__) {
+                    destroy_stack(result);
+                    continue;
+                }
+                if (flush_used_stacks) {
+                    const size_t max_clear = result.size > guard_page_size ? result.size - guard_page_size : 0;
+                    const size_t clear_size = std::min(page_size * 3, max_clear);
+                    if (clear_size > 0)
+                        memset(static_cast<char*>(result.sp) - clear_size, 0xCC, clear_size);
+                }
+                return result;
             }
-            if (flush_used_stacks) {
-                const size_t max_clear = result.size > guard_page_size ? result.size - guard_page_size : 0;
-                const size_t clear_size = std::min(page_size * 3, max_clear);
-                if (clear_size > 0)
-                    memset(static_cast<char*>(result.sp) - clear_size, 0xCC, clear_size);
-            }
-            return result;
         }
         return create_stack(size__);
     }
-
-    static void unlimited_buffer(stack_context& sctx) {
-        stack_allocations_buffer++;
-        if (!stack_allocations.enqueue(sctx)) {
-            stack_allocations_buffer--;
-            destroy_stack(sctx);
-        }
-    }
-
-    static void limited_buffer(stack_context& sctx) {
-        if (++stack_allocations_buffer <= light_stack::max_buffer_size) {
-            if (!stack_allocations.enqueue(sctx)) {
-                stack_allocations_buffer--;
-                destroy_stack(sctx);
-            }
-        } else {
-            stack_allocations_buffer--;
-            destroy_stack(sctx);
-        }
-    }
-
-    void light_stack::deallocate(stack_context& sctx) {
-        assert(sctx.sp);
-        if (!max_buffer_size)
-            unlimited_buffer(sctx);
-        else if (max_buffer_size != SIZE_MAX)
-            limited_buffer(sctx);
-        else
-            destroy_stack(sctx);
-    }
-
-    struct stack_pool_drainer {
-        ~stack_pool_drainer() {
-            stack_context sctx;
-            while (stack_allocations.try_dequeue(sctx)) {
-                stack_allocations_buffer--;
-                destroy_stack(sctx);
-            }
-        }
-    };
-    static stack_pool_drainer pool_drainer;
 }
 #elif PLATFORM_LINUX
-    #include <mutex>
     #include <sys/mman.h>
     #include <sys/stat.h>
     #include <unistd.h>
@@ -233,46 +213,56 @@ namespace fast_task {
         const size_t size__ = std::max(((size + guard_page_size + page_size - 1) / page_size) * page_size, min_stack_size);
 
         stack_context result;
-        while (stack_allocations.try_dequeue(result)) {
-            stack_allocations_buffer--;
-            if (result.size < size__) {
-                destroy_stack(result);
-                continue;
-            }
-            if (flush_used_stacks) {
-                auto* stack_base = static_cast<char*>(result.sp) - result.size;
-                const size_t clear_offset = std::min(guard_page_size, result.size);
-                if (clear_offset < result.size)
-                    memset(stack_base + clear_offset, 0xCC, result.size - clear_offset);
-            }
+        if (auto* pool = get_stack_pool(false)) {
+            while (pool->try_dequeue(result)) {
+                stack_allocations_buffer--;
+                if (result.size < size__) {
+                    destroy_stack(result);
+                    continue;
+                }
+                if (flush_used_stacks) {
+                    auto* stack_base = static_cast<char*>(result.sp) - result.size;
+                    const size_t clear_offset = std::min(guard_page_size, result.size);
+                    if (clear_offset < result.size)
+                        memset(stack_base + clear_offset, 0xCC, result.size - clear_offset);
+                }
     #ifdef FT_LS_ASAN
-            {
-                auto* stack_base = static_cast<char*>(result.sp) - result.size;
-                const size_t clear_offset = std::min(guard_page_size, result.size);
-                if (clear_offset < result.size)
-                    __asan_unpoison_memory_region(stack_base + clear_offset, result.size - clear_offset);
-            }
+                {
+                    auto* stack_base = static_cast<char*>(result.sp) - result.size;
+                    const size_t clear_offset = std::min(guard_page_size, result.size);
+                    if (clear_offset < result.size)
+                        __asan_unpoison_memory_region(stack_base + clear_offset, result.size - clear_offset);
+                }
     #endif
-            return result;
+                return result;
+            }
         }
         return create_stack(size__);
     }
+}
 
-    static void unlimited_buffer(stack_context& sctx) {
-        stack_allocations_buffer++;
-        if (!stack_allocations.enqueue(sctx)) {
+#else
+    #error Unsupported platform
+#endif
+
+namespace fast_task {
+    static void cache_stack(stack_context& sctx, bool limited) {
+        auto* pool = get_stack_pool(true);
+        if (!pool) {
+            destroy_stack(sctx);
+            return;
+        }
+        if (limited) {
+            if (++stack_allocations_buffer <= light_stack::max_buffer_size) {
+                if (pool->enqueue(sctx))
+                    return;
+            }
             stack_allocations_buffer--;
             destroy_stack(sctx);
+            return;
         }
-    }
-
-    static void limited_buffer(stack_context& sctx) {
-        if (++stack_allocations_buffer <= light_stack::max_buffer_size) {
-            if (!stack_allocations.enqueue(sctx)) {
-                stack_allocations_buffer--;
-                destroy_stack(sctx);
-            }
-        } else {
+        stack_allocations_buffer++;
+        if (!pool->enqueue(sctx)) {
             stack_allocations_buffer--;
             destroy_stack(sctx);
         }
@@ -280,26 +270,29 @@ namespace fast_task {
 
     void light_stack::deallocate(stack_context& sctx) {
         assert(sctx.sp);
+        if (!stack_pool_alive.load(std::memory_order_acquire)) {
+            destroy_stack(sctx);
+            return;
+        }
         if (!max_buffer_size)
-            unlimited_buffer(sctx);
+            cache_stack(sctx, false);
         else if (max_buffer_size != SIZE_MAX)
-            limited_buffer(sctx);
+            cache_stack(sctx, true);
         else
             destroy_stack(sctx);
     }
 
-    struct stack_pool_drainer {
-        ~stack_pool_drainer() {
-            stack_context sctx;
-            while (stack_allocations.try_dequeue(sctx)) {
-                stack_allocations_buffer--;
-                destroy_stack(sctx);
-            }
+    void light_stack::drain_pool() noexcept {
+        stack_pool_alive.store(false, std::memory_order_seq_cst);
+        std::lock_guard<std::mutex> lk(stack_pool_mtx);
+        auto* pool = stack_pool_ptr.exchange(nullptr, std::memory_order_acq_rel);
+        if (!pool)
+            return;
+        stack_context sctx;
+        while (pool->try_dequeue(sctx)) {
+            stack_allocations_buffer--;
+            destroy_stack(sctx);
         }
-    };
-    static stack_pool_drainer pool_drainer;
+        delete pool;
+    }
 }
-
-#else
-    #error Unsupported platform
-#endif

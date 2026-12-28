@@ -12,26 +12,26 @@
 #include "net_linux_common.hpp"
 
 namespace fast_task::net {
-    class udp_handle {
+    union FT_API_LOCAL udp_sockaddr_compact {
+        sockaddr_in6 v6;
+        sockaddr_in v4;
+    };
+
+    inline bool copy_udp_sockaddr(const address& addr, bool is_ipv6_socket, udp_sockaddr_compact& out, socklen_t& out_len) noexcept {
+        sockaddr_storage tmp{};
+        if (!copy_sockaddr_for_socket(addr, is_ipv6_socket, tmp, out_len) || out_len > sizeof(out))
+            return false;
+        std::memset(&out, 0, sizeof(out));
+        std::memcpy(&out, &tmp, static_cast<size_t>(out_len));
+        return true;
+    }
+
+    class udp_handle : public detail::small_64_pooled {
         std::atomic<int> sock{-1};
+        bool ipv6_socket_ = true;
 
     public:
-        static void* operator new(size_t size) {
-            if (size <= small_64_allocator::block_size - sizeof(uint16_t))
-                return alloc_pool_64();
-            return ::operator new(size);
-        }
-
-        static void operator delete(void* p, size_t size) noexcept {
-            if (!p)
-                return;
-            if (size <= small_64_allocator::block_size - sizeof(uint16_t))
-                free_pool_64(p);
-            else
-                ::operator delete(p);
-        }
-
-        explicit udp_handle(int s) : sock(s) {}
+        explicit udp_handle(int s, bool ipv6 = true) : sock(s), ipv6_socket_(ipv6) {}
 
         ~udp_handle() {
             int fd = sock.exchange(INVALID_SOCKET, std::memory_order_acq_rel);
@@ -43,6 +43,10 @@ namespace fast_task::net {
 
         udp_handle(const udp_handle&) = delete;
         udp_handle& operator=(const udp_handle&) = delete;
+
+        bool is_ipv6() const noexcept {
+            return ipv6_socket_;
+        }
 
         int get_socket() const noexcept {
             return sock.load(std::memory_order_acquire);
@@ -56,9 +60,12 @@ namespace fast_task::net {
             int fd = get_socket();
             if (fd == INVALID_SOCKET)
                 return false;
-            int cfg = !config.allow_ip4;
-            if (setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &cfg, sizeof(cfg)) == -1)
-                return false;
+            int cfg = 0;
+            if (ipv6_socket_) {
+                cfg = !config.allow_ip4;
+                if (setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &cfg, sizeof(cfg)) == -1)
+                    return false;
+            }
 
             cfg = config.reuse_address ? 1 : 0;
             if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &cfg, sizeof(cfg)) == -1)
@@ -91,10 +98,12 @@ namespace fast_task::net {
             }
 
             if (config.dont_fragment) {
-                cfg = IPV6_PMTUDISC_DO;
-                if (setsockopt(fd, IPPROTO_IPV6, IPV6_MTU_DISCOVER, &cfg, sizeof(cfg)) == -1)
-                    return false;
-                if (config.allow_ip4) {
+                if (ipv6_socket_) {
+                    cfg = IPV6_PMTUDISC_DO;
+                    if (setsockopt(fd, IPPROTO_IPV6, IPV6_MTU_DISCOVER, &cfg, sizeof(cfg)) == -1)
+                        return false;
+                }
+                if (config.allow_ip4 || !ipv6_socket_) {
                     cfg = IP_PMTUDISC_DO;
                     if (setsockopt(fd, IPPROTO_IP, IP_MTU_DISCOVER, &cfg, sizeof(cfg)) == -1)
                         return false;
@@ -102,12 +111,24 @@ namespace fast_task::net {
             }
 
             cfg = config.multicast_loopback ? 1 : 0;
-            if (setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_LOOP, &cfg, sizeof(cfg)) == -1)
-                return false;
+            if (ipv6_socket_) {
+                if (setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_LOOP, &cfg, sizeof(cfg)) == -1)
+                    return false;
+            }
+            if (config.allow_ip4 || !ipv6_socket_) {
+                unsigned char loop_v4 = config.multicast_loopback ? 1 : 0;
+                (void)setsockopt(fd, IPPROTO_IP, IP_MULTICAST_LOOP, &loop_v4, sizeof(loop_v4));
+            }
 
             cfg = config.multicast_ttl;
-            if (setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, &cfg, sizeof(cfg)) == -1)
-                return false;
+            if (ipv6_socket_) {
+                if (setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, &cfg, sizeof(cfg)) == -1)
+                    return false;
+            }
+            if (config.allow_ip4 || !ipv6_socket_) {
+                unsigned char ttl_v4 = config.multicast_ttl;
+                (void)setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl_v4, sizeof(ttl_v4));
+            }
 
             return true;
         }
@@ -170,9 +191,9 @@ namespace fast_task::net {
         int32_t bytes_io = 0;
         struct iovec iov{};
         struct msghdr msg{};
-        sockaddr_in6 dest_addr{};
+        udp_sockaddr_compact dest_addr{};
 
-        udp_send_state(io::io_callback h, uint32_t* bytes, const uint8_t* data, size_t size, const address* to = nullptr)
+        udp_send_state(io::io_callback h, uint32_t* bytes, const uint8_t* data, size_t size, const address* to = nullptr, bool is_ipv6 = true)
             : native_state(h), out_bytes(bytes) {
             out_processed_bytes = &bytes_io;
             iov.iov_base = const_cast<uint8_t*>(data);
@@ -180,9 +201,11 @@ namespace fast_task::net {
             msg.msg_iov = &iov;
             msg.msg_iovlen = 1;
             if (to) {
-                memcpy(&dest_addr, to->get_data(), sizeof(dest_addr));
-                msg.msg_name = &dest_addr;
-                msg.msg_namelen = sizeof(dest_addr);
+                socklen_t dlen = 0;
+                if (copy_udp_sockaddr(*to, is_ipv6, dest_addr, dlen)) {
+                    msg.msg_name = &dest_addr;
+                    msg.msg_namelen = dlen;
+                }
             }
             on_complete = [](void* base) {
                 auto* s = static_cast<udp_send_state*>(base);
@@ -233,18 +256,20 @@ namespace fast_task::net {
         uint32_t* out_bytes;
         struct iovec* bufs = nullptr;
         struct msghdr msg{};
-        sockaddr_in6 dest_addr{};
+        udp_sockaddr_compact dest_addr{};
         int32_t bytes_io = 0;
         uint8_t alloc_tier = 0;
         struct iovec inline_bufs[inline_cap];
 
-        udp_sendv_state(io::io_callback h, uint32_t* bytes, const address* to = nullptr)
+        udp_sendv_state(io::io_callback h, uint32_t* bytes, const address* to = nullptr, bool is_ipv6 = true)
             : native_state(h), out_bytes(bytes) {
             out_processed_bytes = &bytes_io;
             if (to) {
-                memcpy(&dest_addr, to->get_data(), sizeof(dest_addr));
-                msg.msg_name = &dest_addr;
-                msg.msg_namelen = sizeof(dest_addr);
+                socklen_t dlen = 0;
+                if (copy_udp_sockaddr(*to, is_ipv6, dest_addr, dlen)) {
+                    msg.msg_name = &dest_addr;
+                    msg.msg_namelen = dlen;
+                }
             }
             on_complete = [](void* base) {
                 auto* s = static_cast<udp_sendv_state*>(base);

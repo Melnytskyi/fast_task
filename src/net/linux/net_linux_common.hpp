@@ -30,6 +30,7 @@
 #include <tasks/core/execution/executors_local.hpp>
 #include <tasks/core/execution/worker.hpp>
 #include <tasks/core/notify/driver.hpp>
+#include <tasks/core/notify/io_deadline.hpp>
 #include <tasks/core/pool/router.hpp>
 #include <tasks/core/runtime/allocators.hpp>
 #include <tasks/core/runtime/runtime.hpp>
@@ -43,6 +44,72 @@ namespace fast_task::net {
     using io::detail::wait_native_io;
 
     extern thread_local native_waiter* tl_sync_waiter;
+
+    constexpr int ARES_ERR_BIT = 0x40000000;
+
+    inline bool copy_sockaddr_for_socket(const address& addr, bool is_ipv6_socket, sockaddr_storage& out, socklen_t& out_len) noexcept {
+        std::memset(&out, 0, sizeof(out));
+        const size_t sz = addr.data_size();
+        if (sz == 0 || sz > sizeof(out) || !addr.get_data()) {
+            out_len = 0;
+            return false;
+        }
+        std::memcpy(&out, addr.get_data(), sz);
+        if (is_ipv6_socket) {
+            if (out.ss_family == AF_INET6) {
+                out_len = sizeof(sockaddr_in6);
+                return true;
+            }
+            if (out.ss_family == AF_INET) {
+                sockaddr_in sin{};
+                std::memcpy(&sin, &out, sizeof(sin));
+                sockaddr_in6 sin6{};
+                sin6.sin6_family = AF_INET6;
+                sin6.sin6_port = sin.sin_port;
+                sin6.sin6_addr.s6_addr[10] = 0xFF;
+                sin6.sin6_addr.s6_addr[11] = 0xFF;
+                std::memcpy(&sin6.sin6_addr.s6_addr[12], &sin.sin_addr, sizeof(sin.sin_addr));
+                std::memset(&out, 0, sizeof(out));
+                std::memcpy(&out, &sin6, sizeof(sin6));
+                out_len = sizeof(sockaddr_in6);
+                return true;
+            }
+            out_len = static_cast<socklen_t>(sz);
+            return true;
+        }
+        // IPv4-only fallback socket (C-18): extract IPv4 address from v4-mapped sockaddr_in6 or sockaddr_in.
+        if (out.ss_family == AF_INET) {
+            out_len = sizeof(sockaddr_in);
+            return true;
+        }
+        if (out.ss_family == AF_INET6) {
+            sockaddr_in6 sin6{};
+            std::memcpy(&sin6, &out, sizeof(sin6));
+            sockaddr_in sin{};
+            sin.sin_family = AF_INET;
+            sin.sin_port = sin6.sin6_port;
+            if (IN6_IS_ADDR_V4MAPPED(&sin6.sin6_addr)) {
+                std::memcpy(&sin.sin_addr, &sin6.sin6_addr.s6_addr[12], sizeof(sin.sin_addr));
+            } else if (IN6_IS_ADDR_UNSPECIFIED(&sin6.sin6_addr)) {
+                sin.sin_addr.s_addr = INADDR_ANY;
+            } else if (IN6_IS_ADDR_LOOPBACK(&sin6.sin6_addr)) {
+                sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            } else {
+                out_len = 0;
+                return false;
+            }
+            std::memset(&out, 0, sizeof(out));
+            std::memcpy(&out, &sin, sizeof(sin));
+            out_len = sizeof(sockaddr_in);
+            return true;
+        }
+        out_len = 0;
+        return false;
+    }
+
+    inline void cancel_linux_socket_op(void* raw) noexcept {
+        io::detail::cancel_linux_io_request(raw);
+    }
 
     inline bool set_socket_timeout(int sock, int optname, uint32_t timeout_ms) {
         timeval tv;
@@ -73,13 +140,36 @@ namespace fast_task::net {
         detail::free_tier_array<struct iovec>(ptr, tier);
     }
 
+    template <class SyscallFn, class OnSuccessFn, class OnErrorFn>
+    inline bool try_speculative_sock_io(SyscallFn&& call, OnSuccessFn&& on_ok, OnErrorFn&& on_err) noexcept {
+        if (io::worker_io::prefer_batched_submission())
+            return false;
+        for (;;) {
+            const auto n = call();
+            if (n >= 0) {
+                on_ok(n);
+                return true;
+            }
+            const int err = errno;
+            if (err == EINTR)
+                continue;
+            if (err == EAGAIN || err == EWOULDBLOCK)
+                return false;
+            on_err(err);
+            return true;
+        }
+    }
+
     struct FT_API_LOCAL native_state : public io::io_request {
         task awaiting_task;
         int32_t* out_processed_bytes = nullptr;
         native_waiter* waiter = nullptr;
         void (*on_complete)(void*) = nullptr;
+        fast_task::io_deadline_node* deadline = nullptr;
         int error = 0;
         std::atomic<bool> cancelled_by_dtor{false};
+        bool deadline_is_awaiter = false;
+        bool awaiter_timed_out = false;
 
         explicit native_state(io::io_callback cb)
             : io::io_request(cb), waiter(tl_sync_waiter) {
@@ -94,6 +184,7 @@ namespace fast_task::net {
 
         ~native_state() {
             cancel_and_wait();
+            fast_task::io_deadline_node::disarm(deadline);
         }
     };
 
@@ -101,16 +192,50 @@ namespace fast_task::net {
         int error = 0;
     };
 
-    void sync_net_noop_destruct(void*) noexcept;
-
     inline void store_sync_net_error(opaque_network_state& state, int err) noexcept {
         state.release();
-        auto* hdr = new (state.data) sync_net_header{err};
-        (void)hdr;
-        state.destruct = &sync_net_noop_destruct;
+        new (state.data) sync_net_header{err};
+        state.state_kind = 2;
     }
 
-    static_assert(sizeof(native_state) <= 160, "native_state exceeded 160 bytes");
+    static_assert(sizeof(native_state) <= 168, "native_state exceeded 168 bytes");
+
+    inline bool arm_linux_net_deadline(native_state& ns, uint32_t timeout_ms = 0) noexcept {
+        const auto awaiter_dl = fast_task::consume_next_io_deadline();
+        fast_task::time_point effective_dl = awaiter_dl;
+        bool is_awaiter = (awaiter_dl != fast_task::time_point::max());
+        if (timeout_ms > 0) {
+            const auto cfg_dl = fast_task::deadline_after(std::chrono::milliseconds(timeout_ms));
+            if (cfg_dl < effective_dl) {
+                effective_dl = cfg_dl;
+                is_awaiter = false;
+            }
+        }
+        if (effective_dl == fast_task::time_point::max())
+            return true;
+        ns.deadline_is_awaiter = is_awaiter;
+        ns.deadline = fast_task::io_deadline_node::arm_at(effective_dl, &ns, &cancel_linux_socket_op);
+        if (ns.deadline == fast_task::io_deadline_node::already_expired_sentinel()) {
+            ns.deadline = nullptr;
+            if (is_awaiter)
+                ns.awaiter_timed_out = true;
+            ns.error = is_awaiter ? ECANCELED : ETIMEDOUT;
+            return false;
+        }
+        return true;
+    }
+
+    inline void disarm_linux_net_deadline(native_state& ns) noexcept {
+        if (!ns.deadline)
+            return;
+        const bool fired = fast_task::io_deadline_node::disarm(ns.deadline);
+        if (fired && (ns.error == ECANCELED || ns.error == ETIMEDOUT)) {
+            if (ns.deadline_is_awaiter)
+                ns.awaiter_timed_out = true;
+            else
+                ns.error = ETIMEDOUT;
+        }
+    }
 
     io::io_callback socket_completion_mgr() noexcept;
     io::io_callback common_net_completion_mgr() noexcept;
@@ -129,12 +254,12 @@ namespace fast_task::net {
         try {
             if (loc && loc->is_task_thread) {
                 ns.awaiting_task = loc->curr_task;
-                io::post_close(&ns, fd);
+                io::post_op(&ns, {.op = io::io_op::close, .fd = fd});
                 swapCtx();
             } else {
                 native_waiter w;
                 ns.waiter = &w;
-                io::post_close_no_spawn(&ns, fd);
+                io::post_op(&ns, {.op = io::io_op::close, .mode = io::post_mode::no_spawn, .fd = fd});
                 wait_native_io(w);
             }
         } catch (...) {
@@ -146,26 +271,59 @@ namespace fast_task::net {
         }
     }
 
-    class tcp_socket::manager {
+    inline bool configure_tcp_socket_options(int fd, bool ipv6_socket, const tcp_configuration& config, uint32_t* recv_timeout_out = nullptr, uint32_t* send_timeout_out = nullptr) noexcept {
+        if (fd == INVALID_SOCKET)
+            return false;
+        int cfg = 0;
+        if (ipv6_socket) {
+            cfg = !config.allow_ip4;
+            if (setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &cfg, sizeof(cfg)) == -1)
+                return false;
+        }
+        cfg = config.disable_delay ? 1 : 0;
+        if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &cfg, sizeof(cfg)) == -1)
+            return false;
+        if (recv_timeout_out)
+            *recv_timeout_out = config.recv_timeout_ms;
+        if (send_timeout_out)
+            *send_timeout_out = config.send_timeout_ms;
+        if (!set_socket_timeout(fd, SO_RCVTIMEO, config.recv_timeout_ms) ||
+            !set_socket_timeout(fd, SO_SNDTIMEO, config.send_timeout_ms))
+            return false;
+        if (config.buffer_size > 0) {
+            cfg = static_cast<int>(config.buffer_size);
+            if (setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &cfg, sizeof(cfg)) == -1 ||
+                setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &cfg, sizeof(cfg)) == -1)
+                return false;
+        }
+        cfg = config.enable_keep_alive;
+        if (setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &cfg, sizeof(cfg)) == -1)
+            return false;
+        if (config.enable_keep_alive) {
+            int kcfg = static_cast<int>(std::max<uint32_t>(1, config.keep_alive_settings.idle_ms / 1000));
+            if (setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &kcfg, sizeof(kcfg)) == -1)
+                return false;
+            kcfg = static_cast<int>(std::max<uint32_t>(1, config.keep_alive_settings.interval_ms / 1000));
+            if (setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &kcfg, sizeof(kcfg)) == -1)
+                return false;
+            kcfg = config.keep_alive_settings.retry_count == 0 ? 3 : config.keep_alive_settings.retry_count;
+            if (setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &kcfg, sizeof(kcfg)) == -1)
+                return false;
+            kcfg = static_cast<int>(config.keep_alive_settings.user_timeout_ms);
+            if (setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &kcfg, sizeof(kcfg)) == -1)
+                return false;
+        }
+        return true;
+    }
+
+    class tcp_socket::manager : public detail::small_64_pooled {
         std::atomic<int> sock{-1};
+        uint32_t recv_timeout_ms_ = 0;
+        uint32_t send_timeout_ms_ = 0;
+        bool ipv6_socket_ = true;
 
     public:
-        static void* operator new(size_t size) {
-            if (size <= small_64_allocator::block_size - sizeof(uint16_t))
-                return alloc_pool_64();
-            return ::operator new(size);
-        }
-
-        static void operator delete(void* p, size_t size) noexcept {
-            if (!p)
-                return;
-            if (size <= small_64_allocator::block_size - sizeof(uint16_t))
-                free_pool_64(p);
-            else
-                ::operator delete(p);
-        }
-
-        explicit manager(int s) : sock(s) {}
+        explicit manager(int s, bool ipv6 = true) : sock(s), ipv6_socket_(ipv6) {}
 
         ~manager() {
             int fd = sock.exchange(INVALID_SOCKET, std::memory_order_acq_rel);
@@ -180,6 +338,18 @@ namespace fast_task::net {
         manager(manager&&) = delete;
         manager& operator=(manager&&) = delete;
 
+        bool is_ipv6() const noexcept {
+            return ipv6_socket_;
+        }
+
+        uint32_t recv_timeout_ms() const noexcept {
+            return recv_timeout_ms_;
+        }
+
+        uint32_t send_timeout_ms() const noexcept {
+            return send_timeout_ms_;
+        }
+
         int get_socket() const noexcept {
             return sock.load(std::memory_order_acquire);
         }
@@ -189,41 +359,7 @@ namespace fast_task::net {
         }
 
         bool set_configuration(const tcp_configuration& config) {
-            int fd = get_socket();
-            if (fd == INVALID_SOCKET)
-                return false;
-            int cfg = !config.allow_ip4;
-            if (setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &cfg, sizeof(cfg)) == -1)
-                return false;
-
-            cfg = !config.enable_delay;
-            if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &cfg, sizeof(cfg)) == -1)
-                return false;
-
-            if (!set_socket_timeout(fd, SO_RCVTIMEO, config.recv_timeout_ms))
-                return false;
-
-            if (!set_socket_timeout(fd, SO_SNDTIMEO, config.send_timeout_ms))
-                return false;
-
-            cfg = config.enable_keep_alive;
-            if (setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &cfg, sizeof(cfg)) == -1)
-                return false;
-            if (config.enable_keep_alive) {
-                int kcfg = static_cast<int>(std::max<uint32_t>(1, config.keep_alive_settings.idle_ms / 1000));
-                if (setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &kcfg, sizeof(kcfg)) == -1)
-                    return false;
-                kcfg = static_cast<int>(std::max<uint32_t>(1, config.keep_alive_settings.interval_ms / 1000));
-                if (setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &kcfg, sizeof(kcfg)) == -1)
-                    return false;
-                kcfg = config.keep_alive_settings.retry_count == 0 ? 3 : config.keep_alive_settings.retry_count;
-                if (setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &kcfg, sizeof(kcfg)) == -1)
-                    return false;
-                kcfg = static_cast<int>(config.keep_alive_settings.user_timeout_ms);
-                if (setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &kcfg, sizeof(kcfg)) == -1)
-                    return false;
-            }
-            return true;
+            return configure_tcp_socket_options(get_socket(), ipv6_socket_, config, &recv_timeout_ms_, &send_timeout_ms_);
         }
     };
 }

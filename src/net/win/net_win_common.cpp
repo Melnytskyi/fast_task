@@ -52,29 +52,31 @@ namespace fast_task::net {
     }
 
     tcp_error opaque_network_state::get_error() const noexcept {
-        if (!destruct)
+        if (state_kind == 0)
             return tcp_error::none;
-        const auto& state = *reinterpret_cast<const native_state*>(this);
-        if (state.error == 0 || WSA_IO_PENDING == state.error)
+        const auto& state = *std::launder(reinterpret_cast<const native_state*>(data));
+        if (state.error == 0 || state.error == WSA_IO_PENDING || state.error == ERROR_IO_PENDING || state.error == WSAEWOULDBLOCK)
             return tcp_error::none;
         switch (state.error) {
         case WSAECONNRESET:
             return tcp_error::remote_close;
         case WSAECONNABORTED:
         case WSA_OPERATION_ABORTED:
+        case ERROR_OPERATION_ABORTED:
+        case WSAECANCELLED:
         case WSAENETRESET:
             return tcp_error::local_close;
-        case WSAEWOULDBLOCK:
-            return tcp_error::none;
         default:
             return tcp_error::undefined_error;
         }
     }
 
     std::error_code opaque_network_state::get_error_code() const noexcept {
-        if (!destruct)
+        if (state_kind == 0)
             return {};
-        const auto& state = *reinterpret_cast<const native_state*>(this);
+        const auto& state = *std::launder(reinterpret_cast<const native_state*>(data));
+        if (state.error == 0 || state.error == WSA_IO_PENDING || state.error == ERROR_IO_PENDING || state.error == WSAEWOULDBLOCK)
+            return {};
         return std::error_code(state.error, std::system_category());
     }
 
@@ -92,18 +94,16 @@ namespace fast_task::net {
         interrupt_unsafe_region ir;
         state->disarm_cancel_handle_only();
         if (state->cancelled.load(std::memory_order_acquire)) {
-            task to_wake = std::move(state->awaiting_task);
+            state->error = WSA_OPERATION_ABORTED;
+            if (state->out_processed_bytes)
+                *state->out_processed_bytes = -1;
+            task dropped_task = std::move(state->awaiting_task);
             native_waiter* to_notify = state->waiter;
             if (to_notify)
                 to_notify->notify();
             state->cb_phase.store(3, std::memory_order_release);
             state->signal_completed();
-            if (to_wake) {
-                try {
-                    transfer_task(std::move(to_wake));
-                } catch (...) {
-                }
-            }
+            (void)dropped_task;
             return;
         }
         if (static_cast<ULONG_PTR>(state->overlapped.Internal) == 0) {
@@ -118,6 +118,7 @@ namespace fast_task::net {
         } else {
             state->error = WSA_OPERATION_ABORTED;
         }
+        disarm_win_net_deadline(*state);
 
         if (state->out_processed_bytes) {
             if (state->error)
@@ -136,15 +137,31 @@ namespace fast_task::net {
         }
         task to_wake = std::move(state->awaiting_task);
         native_waiter* to_notify = state->waiter;
-        if (to_notify)
-            to_notify->notify();
         state->cb_phase.store(3, std::memory_order_release);
         state->signal_completed();
+        if (to_notify)
+            to_notify->notify();
         if (to_wake) {
             try {
                 transfer_task(std::move(to_wake));
             } catch (...) {
             }
+        }
+    }
+
+    namespace detail {
+        void set_next_net_deadline(fast_task::time_point tp) noexcept {
+            fast_task::set_next_io_deadline(tp);
+        }
+
+        void clear_next_net_deadline() noexcept {
+            fast_task::clear_next_io_deadline();
+        }
+
+        bool net_state_timed_out(const opaque_network_state& state) noexcept {
+            if (state.state_kind != 1)
+                return false;
+            return std::launder(reinterpret_cast<const native_state*>(state.data))->awaiter_timed_out;
         }
     }
 

@@ -25,6 +25,7 @@
 #include <tasks/core/pool/pool_ops.hpp>
 #include <tasks/core/pool/queue_storage.hpp>
 #include <tasks/core/pool/threads_manager.hpp>
+#include <tasks/io/io_park_list.hpp>
 
 namespace fast_task {
     constexpr uint8_t user_pool_count = 255;
@@ -79,22 +80,6 @@ namespace fast_task {
 
         alignas(64) std::atomic<uint32_t> idle_waiters{0};
         scheduler_event idle_event;
-    };
-
-    struct io_park_waiter;
-
-    struct FT_API_LOCAL io_park_list {
-        fast_task::native::spin_lock lock;
-        io_park_waiter* head = nullptr;
-        std::atomic<uint32_t> count{0};
-
-        bool has_waiters() const noexcept {
-            return count.load(std::memory_order_acquire) != 0;
-        }
-        void push(io_park_waiter* w) noexcept;
-        void remove(io_park_waiter* w) noexcept;
-        bool wake_one() noexcept;
-        void wake_all() noexcept;
     };
 
     struct alignas(64) FT_API_LOCAL worker_pool_storage {

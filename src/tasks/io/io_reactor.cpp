@@ -54,6 +54,7 @@ namespace fast_task::io {
             ctx.shared_active_ops.store(0, std::memory_order_release);
             ctx.active_worker_rings.store(0, std::memory_order_release);
             ctx.pending_tl_batches.store(0, std::memory_order_release);
+            ctx.pending_remote_cancels.store(0, std::memory_order_release);
             ctx.drain_state.store(1, std::memory_order_release);
             fast_task::native_futex_wake(&ctx.drain_state, UINT32_MAX);
         }
@@ -95,8 +96,10 @@ namespace fast_task::io {
         }
         backend_lease::backend_lease(io_reactor_context* c, io_backend* b) noexcept
             : ctx(c), ptr(b) {
-            if (ctx)
+            if (ctx) {
+                interrupt_unsafe_region::lock();
                 ++tl_io_lease_depth;
+            }
         }
 
         backend_lease::backend_lease(backend_lease&& other) noexcept
@@ -127,13 +130,15 @@ namespace fast_task::io {
                 ptr = nullptr;
                 --tl_io_lease_depth;
                 const uint32_t prev = c->lifecycle.fetch_sub(1, std::memory_order_acq_rel);
-                if (prev == (io_reactor_context::stopping_bit | 1u)) {
+                const uint32_t remaining = (prev - 1u) & ~io_reactor_context::stopping_bit;
+                if ((prev & io_reactor_context::stopping_bit) != 0 && remaining == 0) {
                     fast_task::native_futex_wake(&c->lifecycle, UINT32_MAX);
-                    if (tl_io_lease_depth == 0 && c->finalize_on_last_lease.load(std::memory_order_acquire))
+                    if (tl_io_lease_depth == 0 &&
+                        c->finalize_on_last_lease.load(std::memory_order_acquire)) {
                         finalize_shutdown(*c);
-                } else if (prev == (io_reactor_context::reconfig_bit | 1u)) {
-                    fast_task::native_futex_wake(&c->lifecycle, UINT32_MAX);
+                    }
                 }
+                interrupt_unsafe_region::unlock();
             }
         }
 
@@ -159,15 +164,6 @@ namespace fast_task::io {
             for (;;) {
                 if ((cur & io_reactor_context::stopping_bit) != 0)
                     return backend_lease{};
-                if ((cur & io_reactor_context::reconfig_bit) != 0) {
-                    fast_task::native_futex_wait_until(
-                        &ctx.lifecycle,
-                        cur,
-                        fast_task::clock::now() + std::chrono::milliseconds(1)
-                    );
-                    cur = ctx.lifecycle.load(std::memory_order_acquire);
-                    continue;
-                }
                 if (ctx.lifecycle.compare_exchange_weak(
                         cur, cur + 1, std::memory_order_acquire, std::memory_order_relaxed)) {
                     break;
@@ -187,6 +183,7 @@ namespace fast_task::io {
                 if (!b) {
                     if (io_backend* created = create_platform_reactor()) {
                         ctx.backend.store(created, std::memory_order_release);
+                        mark_io_initialized();
                         b = created;
                     }
                 }
@@ -279,6 +276,19 @@ namespace fast_task::io {
         return tl_io_lease_depth > 0 || tl_completing_request != nullptr;
     }
 
+    bool io_reactor::needs_sendfile_pipes() noexcept {
+#if FT_HAS_IO_URING
+        if (detail::io_is_disabled())
+            return false;
+        const auto cur = scheduler::io::current_backend();
+        if (cur == scheduler::io::active_backend::epoll || cur == scheduler::io::active_backend::disabled)
+            return false;
+        return true;
+#else
+        return false;
+#endif
+    }
+
     bool io_reactor::ensure_initialized() noexcept {
         if (detail::io_is_disabled())
             return false;
@@ -304,7 +314,8 @@ namespace fast_task::io {
             return false;
         return glob.io.active_ops.load(std::memory_order_acquire) != 0 ||
                glob.io.active_worker_rings.load(std::memory_order_acquire) != 0 ||
-               glob.io.pending_tl_batches.load(std::memory_order_acquire) != 0;
+               glob.io.pending_tl_batches.load(std::memory_order_acquire) != 0 ||
+               glob.io.pending_remote_cancels.load(std::memory_order_acquire) != 0;
     }
 
     bool io_reactor::has_shared_active_io() noexcept {
@@ -324,12 +335,18 @@ namespace fast_task::io {
     }
 
     bool io_reactor::poll_all(int timeout_ms) {
+        if (detail::io_is_dedicated_polling())
+            return false;
         if (auto lease = detail::acquire_backend(glob.io, true))
             return lease->poll(timeout_ms);
         return false;
     }
 
     bool io_reactor::poll_for_cancel() noexcept {
+        if (detail::io_is_dedicated_polling() && !tl_io_shutdown_drain_active) {
+            wake_all();
+            return false;
+        }
         auto& ctx = glob.io;
         if (ctx.drain_state.load(std::memory_order_acquire) != 0)
             return false;
@@ -423,11 +440,11 @@ namespace fast_task::io {
         }
 
         while ((ctx.lifecycle.load(std::memory_order_acquire) & ~io_reactor_context::stopping_bit) != 0) {
-            if (io_backend* b = ctx.backend.load(std::memory_order_acquire))
-                b->wake();
             const uint32_t cur = ctx.lifecycle.load(std::memory_order_acquire);
             if ((cur & ~io_reactor_context::stopping_bit) == 0)
                 break;
+            if (io_backend* b = ctx.backend.load(std::memory_order_acquire))
+                b->wake();
             fast_task::native_futex_wait_until(
                 &ctx.lifecycle,
                 cur,

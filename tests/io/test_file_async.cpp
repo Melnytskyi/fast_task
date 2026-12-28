@@ -341,15 +341,16 @@ TEST_F(FileAsyncTest, CancelAndConcurrentReadWrite) {
         ASSERT_TRUE(f.is_open());
         f.fut_write_at(0, seed.data(), static_cast<uint32_t>(seed.size()))->get();
 
-        // Explicit co_await cancel() and destructor cancel on in-flight file operations
+        // Explicit cancel() and destructor cancel on in-flight eager file operations
         auto cancel_coro = [&]() -> fast_task::task_coro<void> {
             {
-                auto h = f.async_read_at(0, static_cast<uint32_t>(SLICE_SIZE));
-                co_await h.cancel();
+                auto h = f.make_read_at(0, static_cast<uint32_t>(SLICE_SIZE));
+                h.cancel();
+                (void)co_await h.as_expected();
             }
             {
-                auto h2 = f.async_read_at(SLICE_SIZE, static_cast<uint32_t>(SLICE_SIZE));
-                // Destroy h2 without awaiting -> ~io_handle() triggers op.cancel()
+                auto h2 = f.make_read_at(SLICE_SIZE, static_cast<uint32_t>(SLICE_SIZE));
+                // Destroy h2 without awaiting -> ~io_operation() triggers cancel & drain
                 (void)h2;
             }
         };
@@ -415,9 +416,10 @@ TEST_F(FileAsyncTest, RepeatedCancelAndReopenCleansEpochAndFilePoolState) {
             auto f = ff::file_handle::open(tmp_path, ff::open_mode::read_write, ff::on_open_action::always_new);
             ASSERT_TRUE(f.is_open());
             auto cancel_coro = [&]() -> fast_task::task_coro<void> {
-                auto h = f.async_write_at(0, payload.data(), static_cast<uint32_t>(payload.size()));
+                auto h = f.make_write_at(0, payload.data(), static_cast<uint32_t>(payload.size()));
+                h.cancel();
                 try {
-                    co_await h.cancel();
+                    (void)co_await h.as_expected();
                 } catch (const std::exception&) {
                 }
             };
@@ -493,7 +495,7 @@ TEST_F(FileAsyncTest, BorrowedReadOverloadsFutureMakeAsyncSafe) {
         EXPECT_EQ(make_got, static_cast<uint32_t>(data.size()));
         EXPECT_EQ(std::string(reinterpret_cast<const char*>(buf.data()), data.size()), data);
 
-        // Borrowed async_read* and safe_async_read*
+        // Borrowed async_read* and async_read*(as_expected, ...)
         bool ok = false;
         auto coro = [&]() -> fast_task::task_coro<void> {
             std::array<uint8_t, 64> local{};
@@ -502,12 +504,12 @@ TEST_F(FileAsyncTest, BorrowedReadOverloadsFutureMakeAsyncSafe) {
                 co_return;
 
             local.fill(0);
-            auto safe_ok = co_await f.safe_async_read_fixed_at(0, std::span<uint8_t>(local.data(), data.size()));
+            auto safe_ok = co_await f.async_read_fixed_at(0, std::span<uint8_t>(local.data(), data.size())).as_expected();
             if (!safe_ok || *safe_ok != data.size())
                 co_return;
 
-            // Fixed read past EOF returns eof error via safe_async_read_fixed_at
-            auto safe_eof = co_await f.safe_async_read_fixed_at(0, local);
+            // Fixed read past EOF returns eof error via async_read_fixed_at(...).as_expected()
+            auto safe_eof = co_await f.async_read_fixed_at(0, local).as_expected();
             if (safe_eof.has_value() || safe_eof.error() != ff::io_errors::eof)
                 co_return;
 
@@ -532,24 +534,24 @@ TEST_F(FileAsyncTest, OpaqueFileStateEnterAndLazyAwaiters) {
         auto coro = [&]() -> fast_task::task_coro<void> {
             // Unawaited lazy awaiter must be a no-op.
             {
-                auto unused = f.lazy_async_write_at(0, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(payload.data()), payload.size()));
+                auto unused = f.async_write_at(0, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(payload.data()), payload.size()));
                 (void)unused;
             }
             if (f.size() != 0)
                 co_return;
 
             // Lazy write + append + read + safe read
-            co_await f.lazy_async_write(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(payload.data()), payload.size()));
-            co_await f.lazy_async_append(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(tail.data()), tail.size()));
+            co_await f.async_write(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(payload.data()), payload.size()));
+            co_await f.async_append(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(tail.data()), tail.size()));
 
             std::array<uint8_t, 64> rbuf{};
-            uint32_t got = co_await f.lazy_async_read_at(0, rbuf);
+            uint32_t got = co_await f.async_read_at(0, rbuf);
             if (got != payload.size() + tail.size())
                 co_return;
             if (std::string(reinterpret_cast<const char*>(rbuf.data()), got) != payload + tail)
                 co_return;
 
-            auto se = co_await f.safe_lazy_async_read_fixed_at(0, rbuf);
+            auto se = co_await f.async_read_fixed_at(0, rbuf).as_expected();
             if (se.has_value() || se.error() != ff::io_errors::eof)
                 co_return;
 
@@ -660,16 +662,16 @@ TEST_F(FileAsyncTest, WarmFileOperationsDoZeroHeapAllocations) {
         g_count_file_allocs = false;
         EXPECT_EQ(g_file_alloc_count, 0u);
 
-        // 3. Strict zero-alloc lazy_async_write_at / lazy_async_read_at: zero heap allocations on hot path.
+        // 3. Strict zero-alloc async_write_at / async_read_at: zero heap allocations on hot path.
         size_t lazy_allocs = 999;
         auto coro = [&]() -> fast_task::task_coro<void> {
-            co_await f.lazy_async_write_at(0, std::span<const uint8_t>(wbuf));
-            (void)co_await f.lazy_async_read_at(0, std::span<uint8_t>(rbuf));
+            co_await f.async_write_at(0, std::span<const uint8_t>(wbuf));
+            (void)co_await f.async_read_at(0, std::span<uint8_t>(rbuf));
 
             g_file_alloc_count = 0;
             g_count_file_allocs = true;
-            co_await f.lazy_async_write_at(0, std::span<const uint8_t>(wbuf));
-            const uint32_t got = co_await f.lazy_async_read_at(0, std::span<uint8_t>(rbuf));
+            co_await f.async_write_at(0, std::span<const uint8_t>(wbuf));
+            const uint32_t got = co_await f.async_read_at(0, std::span<uint8_t>(rbuf));
             g_count_file_allocs = false;
             EXPECT_EQ(got, wbuf.size());
             lazy_allocs = g_file_alloc_count;
@@ -690,7 +692,7 @@ TEST_F(FileAsyncTest, SyncEnterReadWriteReportsBytesAndError) {
         const std::string payload = "Hello, fast_task sync enter fast path!";
         ff::opaque_file_state wst;
         auto write_coro = [&]() -> fast_task::task_coro<void> {
-            co_await f.lazy_async_write_at(0, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(payload.data()), payload.size()));
+            co_await f.async_write_at(0, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(payload.data()), payload.size()));
             EXPECT_EQ(f.read_at(0, reinterpret_cast<uint8_t*>(const_cast<char*>(payload.data())), 0), 0u);
         };
         auto wc = write_coro();
@@ -869,63 +871,66 @@ TEST_F(FileAsyncTest, CrossWorkerFixedFdCloseAndReuseCoherence) {
     std::filesystem::remove(path_b);
 }
 
+namespace fast_task::io::testing {
+    FT_API void reset_backend() noexcept;
+}
+
 TEST_F(FileAsyncTest, IoConfigValidationFallbackAndDisabledMode) {
     namespace sio = fast_task::scheduler::io;
+    fast_task::io::testing::reset_backend();
     struct restore_guard {
-        sio::active_backend prev = sio::current_backend();
         ~restore_guard() noexcept {
-            (void)prev;
-            (void)sio::configure(sio::backend::automatic{});
+            fast_task::io::testing::reset_backend();
         }
     } guard;
 
 #ifndef _WIN32
-    EXPECT_EQ(sio::configure(sio::backend::iocp{}), sio::c_result::invalid_os);
+    EXPECT_EQ(sio::configure(sio::backend::iocp{}), sio::configure_result::invalid_os);
 
     {
         sio::backend::io_uring bad;
         bad.worker_entries = 100; // not a power of two
-        EXPECT_EQ(sio::configure(bad), sio::c_result::invalid_config);
+        EXPECT_EQ(sio::configure(bad), sio::configure_result::invalid_config);
     }
     {
         sio::backend::io_uring bad;
         bad.fixed_file_slots = 40000; // > 32768
-        EXPECT_EQ(sio::configure(bad), sio::c_result::invalid_config);
+        EXPECT_EQ(sio::configure(bad), sio::configure_result::invalid_config);
     }
     {
         sio::backend::io_uring bad;
         bad.submit_batch_size = 0;
-        EXPECT_EQ(sio::configure(bad), sio::c_result::invalid_config);
+        EXPECT_EQ(sio::configure(bad), sio::configure_result::invalid_config);
     }
     {
         sio::backend::epoll bad;
         bad.fast_fd_table_limit = 8; // < 64
-        EXPECT_EQ(sio::configure(bad), sio::c_result::invalid_config);
+        EXPECT_EQ(sio::configure(bad), sio::configure_result::invalid_config);
     }
     {
         sio::backend::epoll bad;
         bad.polling = sio::polling_mode::dedicated_threads;
         bad.poller_threads = 2; // epoll supports 1 dedicated poller
-        EXPECT_EQ(sio::configure(bad), sio::c_result::invalid_config);
+        EXPECT_EQ(sio::configure(bad), sio::configure_result::invalid_config);
     }
 #else
-    EXPECT_EQ(sio::configure(sio::backend::io_uring{}), sio::c_result::invalid_os);
-    EXPECT_EQ(sio::configure(sio::backend::epoll{}), sio::c_result::invalid_os);
+    EXPECT_EQ(sio::configure(sio::backend::io_uring{}), sio::configure_result::invalid_os);
+    EXPECT_EQ(sio::configure(sio::backend::epoll{}), sio::configure_result::invalid_os);
     {
         sio::backend::iocp bad;
         bad.dequeue_batch_size = 0;
-        EXPECT_EQ(sio::configure(bad), sio::c_result::invalid_config);
+        EXPECT_EQ(sio::configure(bad), sio::configure_result::invalid_config);
     }
     {
         sio::backend::iocp bad;
         bad.polling = sio::polling_mode::dedicated_threads;
         bad.poller_threads = 0;
-        EXPECT_EQ(sio::configure(bad), sio::c_result::invalid_config);
+        EXPECT_EQ(sio::configure(bad), sio::configure_result::invalid_config);
     }
 #endif
 
     // Explicit disabled mode rejects reactor I/O immediately with ENOSYS.
-    ASSERT_EQ(sio::configure(sio::backend::disabled{}), sio::c_result::ok);
+    ASSERT_EQ(sio::configure(sio::backend::disabled{}), sio::configure_result::ok);
     EXPECT_EQ(sio::current_backend(), sio::active_backend::disabled);
     {
         auto f = ff::file_handle::open(tmp_path, ff::open_mode::read_write, ff::on_open_action::always_new);
@@ -942,13 +947,17 @@ TEST_F(FileAsyncTest, IoConfigValidationFallbackAndDisabledMode) {
     }
 
 #ifndef _WIN32
-    // Re-enable with epoll + dedicated poller + inline_on_worker file I/O.
+    // Configuring a second time after disabled() initialization must return already_in_use.
+    EXPECT_EQ(sio::configure(sio::backend::epoll{}), sio::configure_result::already_in_use);
+
+    // Re-enable (via test reset) with epoll + dedicated poller + inline_on_worker file I/O.
+    fast_task::io::testing::reset_backend();
     {
         sio::backend::epoll cfg;
         cfg.polling = sio::polling_mode::dedicated_threads;
         cfg.poller_threads = 1;
         cfg.file_mode = sio::backend::epoll_file_mode::inline_on_worker;
-        ASSERT_EQ(sio::configure(cfg), sio::c_result::ok);
+        ASSERT_EQ(sio::configure(cfg), sio::configure_result::ok);
         EXPECT_EQ(sio::current_backend(), sio::active_backend::epoll);
         run_task([&] {
             auto f = ff::file_handle::open(tmp_path, ff::open_mode::read_write, ff::on_open_action::always_new);
@@ -968,12 +977,13 @@ TEST_F(FileAsyncTest, IoConfigValidationFallbackAndDisabledMode) {
     }
 
     // Switch to epoll + workers + dedicated file pool.
+    fast_task::io::testing::reset_backend();
     {
         sio::backend::epoll cfg;
         cfg.polling = sio::polling_mode::workers;
         cfg.file_mode = sio::backend::epoll_file_mode::dedicated_pool;
         cfg.file_pool_threads = 2;
-        ASSERT_EQ(sio::configure(cfg), sio::c_result::ok);
+        ASSERT_EQ(sio::configure(cfg), sio::configure_result::ok);
         run_task([&] {
             auto f = ff::file_handle::open(tmp_path, ff::open_mode::read_write, ff::on_open_action::always_new);
             ASSERT_TRUE(f.is_open());
@@ -992,12 +1002,13 @@ TEST_F(FileAsyncTest, IoConfigValidationFallbackAndDisabledMode) {
     }
 
     // Try io_uring shared_only + dedicated_threads; if unsupported (e.g. sandbox), lazy fallback must still work.
+    fast_task::io::testing::reset_backend();
     {
         sio::backend::io_uring cfg;
         cfg.mode = sio::backend::uring_mode::shared_only;
         cfg.polling = sio::polling_mode::dedicated_threads;
         const auto rc = sio::configure(cfg);
-        EXPECT_TRUE(rc == sio::c_result::ok || rc == sio::c_result::unsupported_backend);
+        EXPECT_TRUE(rc == sio::configure_result::ok || rc == sio::configure_result::unsupported_backend);
         run_task([&] {
             auto f = ff::file_handle::open(tmp_path, ff::open_mode::read_write, ff::on_open_action::always_new);
             ASSERT_TRUE(f.is_open());
@@ -1020,8 +1031,9 @@ TEST_F(FileAsyncTest, IoConfigValidationFallbackAndDisabledMode) {
 TEST_F(FileAsyncTest, ConfigureRacingLazyInitNoDeadlock) {
     namespace sio = fast_task::scheduler::io;
     namespace ff = fast_task::file;
+    fast_task::io::testing::reset_backend();
     struct restore_guard {
-        ~restore_guard() { (void)sio::configure(sio::backend::automatic{}); }
+        ~restore_guard() { fast_task::io::testing::reset_backend(); }
     } restore;
 
     {
@@ -1114,14 +1126,15 @@ TEST_F(FileAsyncTest, ShardedFileHandleConcurrentReadsAndClose) {
 TEST_F(FileAsyncTest, ConfigurePendingTlsBatchReturnsAlreadyInUse) {
     namespace sio = fast_task::scheduler::io;
     namespace ff = fast_task::file;
+    fast_task::io::testing::reset_backend();
     struct restore_guard {
-        ~restore_guard() { (void)sio::configure(sio::backend::automatic{}); }
+        ~restore_guard() { fast_task::io::testing::reset_backend(); }
     } restore;
 
     sio::backend::epoll ecfg;
     ecfg.file_mode = sio::backend::epoll_file_mode::dedicated_pool;
     ecfg.file_pool_threads = 2;
-    ASSERT_EQ(sio::configure(ecfg), sio::c_result::ok);
+    ASSERT_EQ(sio::configure(ecfg), sio::configure_result::ok);
 
     run_task([&] {
         auto f = ff::file_handle::open(tmp_path, ff::open_mode::read_write, ff::on_open_action::always_new);
@@ -1130,13 +1143,57 @@ TEST_F(FileAsyncTest, ConfigurePendingTlsBatchReturnsAlreadyInUse) {
         // Queue 1 op without flushing tl_io_batch (below batch cap of 32).
         auto wop = f.make_write_at(0, payload, 4);
         // Calling configure() from another thread while a TLS batch is buffered must report already_in_use.
-        std::atomic<sio::c_result> cfg_rc{sio::c_result::ok};
+        std::atomic<sio::configure_result> cfg_rc{sio::configure_result::ok};
         std::thread t([&] { cfg_rc.store(sio::configure(sio::backend::disabled{}), std::memory_order_release); });
         t.join();
-        EXPECT_EQ(cfg_rc.load(std::memory_order_acquire), sio::c_result::already_in_use);
+        EXPECT_EQ(cfg_rc.load(std::memory_order_acquire), sio::configure_result::already_in_use);
         while (!wop.is_done())
             fast_task::this_task::yield();
         wop.get();
     });
 }
 #endif
+
+TEST_F(FileAsyncTest, CoAwaitIoOperationAndModifiers) {
+    using namespace std::chrono_literals;
+    run_task([&] {
+        auto f = ff::file_handle::open(tmp_path, ff::open_mode::read_write, ff::on_open_action::always_new);
+        ASSERT_TRUE(f.is_open());
+
+        bool ok = false;
+        auto coro = [&]() -> fast_task::task_coro<void> {
+            const std::string msg = "DIRECT_IO_OP_AWAIT";
+            auto wop = f.make_write_at(0, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(msg.data()), msg.size()));
+            co_await wop;
+
+            std::array<uint8_t, 32> buf{};
+            auto rop = f.make_read_at(0, buf.data(), static_cast<uint32_t>(msg.size()));
+            auto got = co_await rop.with_timeout(500ms);
+            if (!got.has_value() || *got != msg.size())
+                co_return;
+            if (std::string(reinterpret_cast<const char*>(buf.data()), *got) != msg)
+                co_return;
+
+            auto vec_op = f.make_read_at(0, static_cast<uint32_t>(msg.size()));
+            auto vgot = co_await vec_op.as_expected();
+            if (!vgot.has_value() || std::string(vgot->begin(), vgot->end()) != msg)
+                co_return;
+
+            // Lazy async + .with_timeout(...).as_expected() past EOF yields expected<optional, io_errors> with error(eof)
+            auto eof_res = co_await f.async_read_fixed_at(0, buf).with_timeout(500ms).as_expected();
+            if (eof_res.has_value() || eof_res.error() != ff::io_errors::eof)
+                co_return;
+
+            // Already-expired deadline triggers early timeout without throwing (nullopt)
+            auto expired = co_await f.async_read_at(0, 4).with_deadline(fast_task::clock::now() - 1ms);
+            if (expired.has_value())
+                co_return;
+
+            ok = true;
+        };
+        auto c = coro();
+        fast_task::scheduler::start(c.get_task());
+        c->await_task();
+        EXPECT_TRUE(ok);
+    });
+}

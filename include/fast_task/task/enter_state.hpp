@@ -20,7 +20,7 @@ namespace fast_task {
                 fn(data);
             }
             T* ptr = new (data) T{};
-            destruct = [](void* self) { reinterpret_cast<T*>(self)->~T(); };
+            destruct = [](void* self) { std::launder(reinterpret_cast<T*>(self))->~T(); };
             return ptr;
         }
 

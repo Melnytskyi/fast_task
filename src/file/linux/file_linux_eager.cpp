@@ -10,6 +10,7 @@
 
 namespace fast_task::file {
     void File_::iocp_callback(io::io_request* overlapped, int32_t res, uint32_t) noexcept {
+        interrupt_unsafe_region ir;
         auto* file = static_cast<File_*>(overlapped);
         if (res <= 0)
             file->handle_error(-res);
@@ -17,7 +18,7 @@ namespace fast_task::file {
             file->handle_progress(static_cast<uint32_t>(res));
     }
 
-    File_::File_(file_pending_state* ps, int fd, const char* buf, uint32_t size, uint64_t off, bool read_op, bool req_full, bool own_buf)
+    File_::File_(file_pending_state* ps, int fd, const char* buf, uint32_t size, uint64_t off, bool read_op, bool req_full, bool own_buf, bool adv_cursor)
         : io::io_request(&iocp_callback),
           pending_state(ps),
           buffer(const_cast<char*>(buf)),
@@ -26,18 +27,25 @@ namespace fast_task::file {
           handle(fd),
           is_read(read_op),
           required_full(req_full),
-          owning_buf(own_buf) {
-        if (pending_state)
-            ref_shard_idx = pending_state->add_ref();
+          owning_buf(own_buf),
+          advance_cursor(adv_cursor) {
+        // Resize owned buffer BEFORE taking pending_state ref so OOM cannot leak ref (C-21).
         if (owning_buf && is_read && buffer_size > 0) {
             owned_buf.resize(buffer_size);
             buffer = reinterpret_cast<char*>(owned_buf.data());
         }
+        if (pending_state)
+            ref_shard_idx = pending_state->add_ref();
     }
 
     File_::~File_() noexcept {
+        if (has_pending_op && pending_state) {
+            has_pending_op = false;
+            pending_state->end_op();
+        }
         if (pending_state) {
-            pending_state->release_ref(ref_shard_idx);
+            if (ref_shard_idx != -2)
+                pending_state->release_ref(ref_shard_idx);
             pending_state = nullptr;
         }
     }
@@ -45,13 +53,21 @@ namespace fast_task::file {
     void File_::finish(io_errors err, bool had_in_flight_ref) noexcept {
         error = err;
         file_pending_state* ps = pending_state;
+        const bool dec_op = has_pending_op;
+        has_pending_op = false;
+        if (advance_cursor && ps && fullifed_bytes > 0) {
+            if (is_read)
+                ps->advance_read(fullifed_bytes);
+            else
+                ps->advance_write(fullifed_bytes);
+        }
         on_done_fn done_cb = on_done;
         void* done_ctx = on_done_ctx;
         on_done = nullptr;
         on_done_ctx = nullptr;
         fullifed.store(true, std::memory_order_release);
         mark_completed();
-        if (had_in_flight_ref && ps)
+        if (dec_op && ps)
             ps->end_op();
         awaiters.bump();
         if (done_cb)
@@ -67,10 +83,14 @@ namespace fast_task::file {
         }
         const uint64_t new_offset = (offset == UINT64_MAX) ? UINT64_MAX : (offset + fullifed_bytes);
         try {
-            if (is_read)
-                io::post_read_resubmit(this, handle, buffer + fullifed_bytes, buffer_size - fullifed_bytes, new_offset);
-            else
-                io::post_write_resubmit(this, handle, buffer + fullifed_bytes, buffer_size - fullifed_bytes, new_offset);
+            io::post_op(this, {
+                .op = is_read ? io::io_op::read : io::io_op::write,
+                .mode = io::post_mode::resubmit,
+                .fd = handle,
+                .buf = buffer + fullifed_bytes,
+                .len = buffer_size - fullifed_bytes,
+                .offset = new_offset,
+            });
         } catch (...) {
             finish(io_errors::unknown_error, true);
         }
@@ -99,16 +119,16 @@ namespace fast_task::file {
         finish(errno_to_io_error(err), true);
     }
 
-    File_* File_::command_read_owned(file_pending_state* ps, int fd, uint32_t size, uint64_t off, bool req_full) {
-        return make_pooled(ps, fd, nullptr, size, off, true, req_full, true);
+    File_* File_::command_read_owned(file_pending_state* ps, int fd, uint32_t size, uint64_t off, bool req_full, bool adv_cursor) {
+        return make_pooled(ps, fd, nullptr, size, off, true, req_full, true, adv_cursor);
     }
 
-    File_* File_::command_read_borrowed(file_pending_state* ps, int fd, uint8_t* buf, uint32_t size, uint64_t off, bool req_full) {
-        return make_pooled(ps, fd, reinterpret_cast<const char*>(buf), size, off, true, req_full, false);
+    File_* File_::command_read_borrowed(file_pending_state* ps, int fd, uint8_t* buf, uint32_t size, uint64_t off, bool req_full, bool adv_cursor) {
+        return make_pooled(ps, fd, reinterpret_cast<const char*>(buf), size, off, true, req_full, false, adv_cursor);
     }
 
-    File_* File_::command_write_borrowed(file_pending_state* ps, int fd, const uint8_t* buf, uint32_t size, uint64_t off) {
-        return make_pooled(ps, fd, reinterpret_cast<const char*>(buf), size, off, false, true, false);
+    File_* File_::command_write_borrowed(file_pending_state* ps, int fd, const uint8_t* buf, uint32_t size, uint64_t off, bool adv_cursor) {
+        return make_pooled(ps, fd, reinterpret_cast<const char*>(buf), size, off, false, true, false, adv_cursor);
     }
 
     void File_::add_ref() noexcept {
@@ -154,24 +174,31 @@ namespace fast_task::file {
     }
 
     void File_::start(bool allow_batch, bool already_begun) {
-        if (buffer_size == 0 || fullifed_bytes >= buffer_size) {
-            if (already_begun && pending_state)
-                pending_state->end_op();
-            finish(io_errors::no_error, false);
-            return;
-        }
-        if (!already_begun && pending_state && !pending_state->begin_op()) {
+        if (already_begun)
+            has_pending_op = true;
+        if (ref_shard_idx == -2) {
             finish(io_errors::operation_canceled, false);
             return;
         }
+        if (buffer_size == 0 || fullifed_bytes >= buffer_size) {
+            finish(io_errors::no_error, false);
+            return;
+        }
+        if (!has_pending_op && pending_state) {
+            if (!pending_state->begin_op()) {
+                finish(io_errors::operation_canceled, false);
+                return;
+            }
+            has_pending_op = true;
+        }
         if (pending_state &&
+            buffer_size <= MEMFS_DIRECT_MAX_BYTES &&
             pending_state->fast_io_mode.load(std::memory_order_relaxed) == file_pending_state::mode_memfs_direct) {
             io_errors err = io_errors::no_error;
             if (is_read)
                 pending_state->finish_direct_read(handle, offset, buffer, buffer_size, required_full, fullifed_bytes, err);
             else
                 pending_state->finish_direct_write(handle, offset, buffer, buffer_size, fullifed_bytes, err);
-            pending_state->end_op();
             finish(err, false);
             return;
         }
@@ -183,30 +210,83 @@ namespace fast_task::file {
             const uint32_t rem = buffer_size - fullifed_bytes;
             auto* loc = get_loc();
             const bool on_worker = loc && loc->is_task_thread;
-            if (allow_batch && on_worker) {
-                if (is_read)
-                    io::post_read_batched(this, handle, next_buf, rem, next_off);
-                else
-                    io::post_write_batched(this, handle, next_buf, rem, next_off);
-            } else {
-                if (is_read)
-                    io::post_read(this, handle, next_buf, rem, next_off);
-                else
-                    io::post_write(this, handle, next_buf, rem, next_off);
-            }
+            io::post_op(this, {
+                .op = is_read ? io::io_op::read : io::io_op::write,
+                .mode = (allow_batch && on_worker) ? io::post_mode::batched : io::post_mode::normal,
+                .fd = handle,
+                .buf = next_buf,
+                .len = rem,
+                .offset = next_off,
+            });
         } catch (...) {
-            if (pending_state)
+            if (has_pending_op && pending_state) {
+                has_pending_op = false;
                 pending_state->end_op();
+            }
             release_ref();
             throw;
         }
     }
 
+    namespace {
+        struct FT_API_LOCAL file_async_cancel_req final : io::io_request {
+            static void cb(io::io_request* ov, int32_t, uint32_t) noexcept {
+                auto* self = static_cast<file_async_cancel_req*>(ov);
+                self->mark_completed();
+                pool_delete_small(self);
+            }
+
+            file_async_cancel_req() noexcept : io::io_request(&cb) {}
+        };
+    }
+
     void File_::cancel() noexcept {
-        if (!fullifed.load(std::memory_order_acquire)) {
-            request_cancel();
-            flush_and_poll_if_pending();
+        if (fullifed.load(std::memory_order_acquire))
+            return;
+        request_cancel();
+        flush_and_poll_if_pending();
+        if (fullifed.load(std::memory_order_acquire) || !is_in_flight())
+            return;
+        // Post a real kernel async cancel so blocked ops abort promptly (C-10).
+        file_async_cancel_req* creq = nullptr;
+        try {
+            creq = pool_new_small<file_async_cancel_req>();
+            bool posted = false;
+#if FT_ENABLE_IO_URING
+            if (auto* owner = owner_engine(); io::detail::linux_io_access::is_worker_engine_ptr(owner)) {
+                bool submitted_local = false;
+                if (io::detail::worker_uring_try_submit_cancel(owner, this, creq, submitted_local))
+                    posted = true;
+            }
+#endif
+            if (!posted) {
+                if (fullifed.load(std::memory_order_acquire) || !is_in_flight()) {
+                    pool_delete_small(creq);
+                    return;
+                }
+                auto* loc = get_loc();
+                io::post_cancel_handle(creq, this, loc && loc->is_task_thread);
+            }
+        } catch (...) {
+            if (creq)
+                pool_delete_small(creq);
         }
+    }
+
+    void File_::cancel_and_drain() noexcept {
+        if (fullifed.load(std::memory_order_acquire))
+            return;
+        request_cancel();
+        flush_and_poll_if_pending();
+        if (fullifed.load(std::memory_order_acquire))
+            return;
+        // Keep `this` alive across cancel_and_drain_linux even if finish() drops the in-flight ref.
+        add_ref();
+        if (is_in_flight())
+            io::detail::cancel_and_drain_linux(this);
+        while (!fullifed.load(std::memory_order_acquire))
+            std::this_thread::yield();
+        release_ref();
     }
 
     bool File_::is_done() const noexcept {
@@ -272,6 +352,14 @@ namespace fast_task::file {
 
         void file_op_cancel(File_* f) noexcept {
             f->cancel();
+        }
+
+        void file_op_cancel_and_drain(File_* f) noexcept {
+            f->cancel_and_drain();
+        }
+
+        bool file_op_owns_buffer(const File_* f) noexcept {
+            return f->owns_buffer();
         }
 
         bool file_op_is_done(const File_* f) noexcept {

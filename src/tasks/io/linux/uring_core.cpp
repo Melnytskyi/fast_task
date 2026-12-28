@@ -370,10 +370,10 @@ namespace fast_task::io::detail {
         --in_ring_count;
     }
 
-    void uring_core::arm_wakeup() noexcept {
+    bool uring_core::arm_wakeup() noexcept {
         if (!ring_initialized || wakeup_eventfd < 0) {
             wake_armed = false;
-            return;
+            return false;
         }
         io_uring_sqe* sqe = io_uring_get_sqe(&ring);
         if (!sqe) {
@@ -382,7 +382,7 @@ namespace fast_task::io::detail {
         }
         if (!sqe) {
             wake_armed = false;
-            return;
+            return false;
         }
 #ifdef IORING_POLL_ADD_MULTI
         if (multishot_poll_supported)
@@ -392,20 +392,22 @@ namespace fast_task::io::detail {
             io_uring_prep_poll_add(sqe, wakeup_eventfd, POLLIN);
         io_uring_sqe_set_data(sqe, reinterpret_cast<void*>(WAKEUP_USER_DATA));
         wake_armed = true;
+        return true;
     }
 
-    void uring_core::arm_poll_fd_oneshot(int fd, uintptr_t user_data) noexcept {
+    bool uring_core::arm_poll_fd_oneshot(int fd, uintptr_t user_data) noexcept {
         if (!ring_initialized || fd < 0)
-            return;
+            return false;
         io_uring_sqe* sqe = io_uring_get_sqe(&ring);
         if (!sqe) {
             io_uring_submit(&ring);
             sqe = io_uring_get_sqe(&ring);
         }
         if (!sqe)
-            return;
+            return false;
         io_uring_prep_poll_add(sqe, fd, POLLIN);
         io_uring_sqe_set_data(sqe, reinterpret_cast<void*>(user_data));
+        return true;
     }
 
     uring_core::prep_status uring_core::prep_sqe(io_request* h) noexcept {
@@ -441,17 +443,6 @@ namespace fast_task::io::detail {
         const bool need_prereq_cancel = (req.opcode == operations::fast_connect && needed == 2u);
         in_ring_insert(h, static_cast<uint8_t>(needed), is_close, need_prereq_cancel);
 
-        // Fixed files are strictly restricted to regular-file opcodes (read/write/fsync)
-        // so an extra kernel struct file* ref never delays TCP FIN / pipe EOF on cross-thread close.
-        auto use_fixed_file_fd = [&](io_uring_sqe* sqe, int fd) noexcept -> int {
-            const int slot = fixed_files.get_or_register(&ring, fd);
-            if (slot >= 0) {
-                sqe->flags |= IOSQE_FIXED_FILE;
-                return slot;
-            }
-            return fd;
-        };
-
         switch (req.opcode) {
         case operations::nop:
             io_uring_prep_nop(sqes[0]);
@@ -466,7 +457,7 @@ namespace fast_task::io::detail {
             if (needed == 2u) {
                 io_uring_sqe_set_data(sqes[0], linked_prereq_data(h));
                 sqes[0]->flags |= IOSQE_IO_LINK;
-                io_uring_prep_send(sqes[1], req.fd, req.b.buf, req.b.len, 0);
+                io_uring_prep_send(sqes[1], req.fd, req.b.buf, req.b.len, req.flags | MSG_NOSIGNAL);
                 io_uring_sqe_set_data(sqes[1], h);
             } else {
                 io_uring_sqe_set_data(sqes[0], h);
@@ -500,6 +491,7 @@ namespace fast_task::io::detail {
         case operations::sendfile:
         case operations::sendv_file:
         case operations::sendv_file_postfix:
+            pending_splice_sqe = true;
             prep_uring_splice_sqe(sqes[0], h, req);
             break;
         case operations::async_cancel:
@@ -514,14 +506,22 @@ namespace fast_task::io::detail {
             }
             break;
         case operations::read: {
-            const int sfd = use_fixed_file_fd(sqes[0], req.fd);
+            // Set IOSQE_FIXED_FILE AFTER io_uring_prep_* because liburing <= 2.5/2.13
+            // io_uring_prep_rw() zeroes sqe->flags = 0 (A-12).
+            const int slot = fixed_files.get_or_register(&ring, req.fd);
+            const int sfd = (slot >= 0) ? slot : req.fd;
             io_uring_prep_read(sqes[0], sfd, const_cast<void*>(req.b.buf), req.b.len, req.offset);
+            if (slot >= 0)
+                sqes[0]->flags |= IOSQE_FIXED_FILE;
             io_uring_sqe_set_data(sqes[0], h);
             break;
         }
         case operations::write: {
-            const int sfd = use_fixed_file_fd(sqes[0], req.fd);
+            const int slot = fixed_files.get_or_register(&ring, req.fd);
+            const int sfd = (slot >= 0) ? slot : req.fd;
             io_uring_prep_write(sqes[0], sfd, req.b.buf, req.b.len, req.offset);
+            if (slot >= 0)
+                sqes[0]->flags |= IOSQE_FIXED_FILE;
             if (req.offset == UINT64_MAX)
                 sqes[0]->rw_flags |= RWF_APPEND;
             io_uring_sqe_set_data(sqes[0], h);
@@ -531,17 +531,16 @@ namespace fast_task::io::detail {
             io_uring_prep_readv2(sqes[0], req.fd, req.vector.iovs, req.vector.iovcnt, req.offset, req.flags);
             io_uring_sqe_set_data(sqes[0], h);
             break;
-        case operations::writev:
-            io_uring_prep_writev2(sqes[0], req.fd, req.vector.iovs, req.vector.iovcnt, req.offset, req.flags);
-            io_uring_sqe_set_data(sqes[0], h);
-            break;
         case operations::poll_add:
             io_uring_prep_poll_add(sqes[0], req.fd, static_cast<uint32_t>(static_cast<unsigned short>(req.mask)));
             io_uring_sqe_set_data(sqes[0], h);
             break;
         case operations::fsync: {
-            const int sfd = use_fixed_file_fd(sqes[0], req.fd);
+            const int slot = fixed_files.get_or_register(&ring, req.fd);
+            const int sfd = (slot >= 0) ? slot : req.fd;
             io_uring_prep_fsync(sqes[0], sfd, req.flags ? IORING_FSYNC_DATASYNC : 0u);
+            if (slot >= 0)
+                sqes[0]->flags |= IOSQE_FIXED_FILE;
             io_uring_sqe_set_data(sqes[0], h);
             break;
         }
@@ -600,6 +599,112 @@ namespace fast_task::io::detail {
             in_ring_remove(handle);
         }
         return true;
+    }
+
+    int uring_core::submit_ring() noexcept {
+        uring_sigpipe_guard sp(pending_splice_sqe);
+        pending_splice_sqe = false;
+        return io_uring_submit(&ring);
+    }
+
+    int uring_core::submit_and_wait_one(io_uring_cqe*& cqe, __kernel_timespec* ts_ptr) noexcept {
+        uring_sigpipe_guard sp(pending_splice_sqe);
+        pending_splice_sqe = false;
+        return io_uring_submit_and_wait_timeout(&ring, &cqe, 1, ts_ptr, nullptr);
+    }
+
+    unsigned uring_core::peek_raw_cqes(raw_cqe* out, unsigned max_n) noexcept {
+        io_uring_cqe* cqes[64];
+        const unsigned limit = max_n <= 64u ? max_n : 64u;
+        const unsigned n = io_uring_peek_batch_cqe(&ring, cqes, limit);
+        if (n == 0)
+            return 0;
+        for (unsigned i = 0; i < n; ++i) {
+            out[i].user_data = reinterpret_cast<uintptr_t>(io_uring_cqe_get_data(cqes[i]));
+            out[i].res = cqes[i]->res;
+            out[i].flags = cqes[i]->flags;
+        }
+        io_uring_cq_advance(&ring, n);
+        return n;
+    }
+
+    size_t uring_core::collect_cancel_batch(
+        void** cancel_batch,
+        io_request** cancel_reqs,
+        size_t max_batch,
+        bool& wake_cancel_pending,
+        bool& tier2_cancel_pending
+    ) noexcept {
+        size_t cancel_count = 0;
+        if (wake_cancel_pending && cancel_count < max_batch) {
+            cancel_batch[cancel_count] = reinterpret_cast<void*>(WAKEUP_USER_DATA);
+            cancel_reqs[cancel_count] = nullptr;
+            ++cancel_count;
+            wake_cancel_pending = false;
+        }
+        if (tier2_cancel_pending && cancel_count < max_batch) {
+            cancel_batch[cancel_count] = reinterpret_cast<void*>(TIER2_POLL_USER_DATA);
+            cancel_reqs[cancel_count] = nullptr;
+            ++cancel_count;
+            tier2_cancel_pending = false;
+        }
+        for (io_request* req = in_ring_head; req; req = linux_io_access::ring_next(req)) {
+            uint8_t& uflags = linux_io_access::uring_flags(req);
+            if ((uflags & URING_CANCEL_SENT) != 0)
+                continue;
+            const bool need_prereq_cancel = (uflags & URING_NEED_PREREQ_CANCEL) != 0;
+            const bool is_close = (uflags & URING_IS_CLOSE) != 0;
+            const size_t needed_keys = (need_prereq_cancel ? 1u : 0u) + (is_close ? 0u : 1u);
+            if (needed_keys == 0) {
+                uflags |= URING_CANCEL_SENT;
+                continue;
+            }
+            if (cancel_count + needed_keys > max_batch)
+                break;
+            if (need_prereq_cancel) {
+                cancel_batch[cancel_count] = linked_prereq_data(req);
+                cancel_reqs[cancel_count] = req;
+                ++cancel_count;
+            }
+            if (!is_close) {
+                cancel_batch[cancel_count] = req;
+                cancel_reqs[cancel_count] = req;
+                ++cancel_count;
+            }
+        }
+        return cancel_count;
+    }
+
+    size_t uring_core::submit_cancel_batch_sqes(void* const* cancel_batch, size_t cancel_count, bool& out_stalled) noexcept {
+        out_stalled = false;
+        size_t sent = 0;
+        for (size_t i = 0; i < cancel_count; ++i) {
+            io_uring_sqe* sqe = io_uring_get_sqe(&ring);
+            if (!sqe) {
+                io_uring_submit(&ring);
+                sqe = io_uring_get_sqe(&ring);
+            }
+            if (!sqe) {
+                out_stalled = true;
+                break;
+            }
+            io_uring_prep_cancel(sqe, cancel_batch[i], 0);
+            io_uring_sqe_set_data(sqe, nullptr);
+            ++sent;
+        }
+        return sent;
+    }
+
+    void uring_core::mark_cancel_batch_sent(io_request* const* cancel_reqs, size_t cancel_count, size_t sent) noexcept {
+        for (size_t i = 0; i < sent; ++i) {
+            if (!cancel_reqs[i])
+                continue;
+            const bool all_keys_sent = (i + 1 == sent)
+                ? !(i + 1 < cancel_count && cancel_reqs[i + 1] == cancel_reqs[i])
+                : true;
+            if (all_keys_sent)
+                linux_io_access::uring_flags(cancel_reqs[i]) |= URING_CANCEL_SENT;
+        }
     }
 
     void uring_core::prep_cancel_sqe(void* target_user_data) noexcept {

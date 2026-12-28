@@ -80,7 +80,6 @@ namespace fast_task::io {
         }
 
         void mark_completed() noexcept;
-        void wait_completed() noexcept;
         bool wait_completed_until(fast_task::time_point deadline) noexcept;
     };
 
@@ -90,29 +89,56 @@ namespace fast_task::io {
     static_assert(alignof(io_request) >= 4, "io_request alignment too small for user_data tagging");
     static_assert(sizeof(io_request) == 120, "io_request size must remain 120 bytes");
 
-    void post_connect(io_request* handle, int hSocket, const sockaddr* pAddr, socklen_t addrLen);
-    void post_fast_connect(io_request* handle, int hSocket, const sockaddr* pAddr, socklen_t addrLen, void* buffer, uint32_t buffer_len);
-    void post_recv(io_request* handle, int hSocket, void* pBuffer, uint32_t nBuffer, int32_t flags);
-    void post_send(io_request* handle, int hSocket, const void* pBuffer, uint32_t nBuffer, int32_t flags);
-    void post_close(io_request* handle, int hFile);
-    void post_close_no_spawn(io_request* handle, int hFile);
-    void post_accept(io_request* handle, int hSocket, sockaddr* pAddr, socklen_t* pAddrLen, int32_t flags);
-    void post_recvmsg(io_request* handle, int hSocket, msghdr* pMsg, int32_t flags);
-    void post_sendmsg(io_request* handle, int hSocket, const msghdr* pMsg, int32_t flags);
-    void post_sendfile(io_request* handle, int hSocket, int file_fd, int pipe_rfd, int pipe_wfd, uint32_t data_len, uint64_t offset);
-    void post_sendv_file(io_request* handle, int hSocket, int file_fd, int pipe_rfd, int pipe_wfd, uint32_t data_len, uint64_t offset, const void* prefix, uint32_t prefix_len, const void* postfix, uint32_t postfix_len);
-    void post_read(io_request* handle, int hFile, void* pBuffer, uint32_t nBuffer, uint64_t offset);
-    void post_read_batched(io_request* handle, int hFile, void* pBuffer, uint32_t nBuffer, uint64_t offset);
-    void post_read_resubmit(io_request* handle, int hFile, void* pBuffer, uint32_t nBuffer, uint64_t offset);
-    void post_write(io_request* handle, int hFile, const void* pBuffer, uint32_t nBuffer, uint64_t offset);
-    void post_write_batched(io_request* handle, int hFile, const void* pBuffer, uint32_t nBuffer, uint64_t offset);
-    void post_write_resubmit(io_request* handle, int hFile, const void* pBuffer, uint32_t nBuffer, uint64_t offset);
-    void post_fsync(io_request* handle, int hFile, bool datasync = false);
-    void post_readv(io_request* handle, int hSocket, struct iovec* iovs, uint32_t iovcnt, int32_t flags);
-    void post_writev(io_request* handle, int hSocket, struct iovec* iovs, uint32_t iovcnt, int32_t flags);
-    void post_poll_add(io_request* handle, int fd, short events);
-    void post_cancel_handle(io_request* cancel_req, io_request* target);
-    void post_cancel_handle_no_spawn(io_request* cancel_req, io_request* target);
+    enum class io_op : uint8_t {
+        connect,
+        fast_connect,
+        accept,
+        recv,
+        send,
+        readv,
+        recvmsg,
+        sendmsg,
+        read,
+        write,
+        fsync,
+        close,
+        poll_add,
+        sendfile,
+        sendv_file,
+    };
+
+    enum class post_mode : uint8_t {
+        normal,
+        no_spawn,
+        batched,
+        resubmit,
+    };
+
+    struct FT_API_LOCAL io_op_desc {
+        io_op op = io_op::read;
+        post_mode mode = post_mode::normal;
+        int fd = -1;
+        void* buf = nullptr;
+        const void* cbuf = nullptr;
+        uint32_t len = 0;
+        uint64_t offset = 0;
+        int32_t flags = 0;
+        const sockaddr* target_addr = nullptr;
+        socklen_t target_len = 0;
+        sockaddr* peer_addr = nullptr;
+        socklen_t* peer_len = nullptr;
+        msghdr* msg = nullptr;
+        struct iovec* iovs = nullptr;
+        int file_fd = -1;
+        int pipe_rfd = -1;
+        int pipe_wfd = -1;
+        const void* postfix = nullptr;
+        uint32_t postfix_len = 0;
+        short events = 0;
+    };
+
+    void post_op(io_request* handle, const io_op_desc& desc);
+    void post_cancel_handle(io_request* cancel_req, io_request* target, bool allow_spawn = true);
     void cleanup_fd(int fd);
     void unregister_fixed_fd(int fd) noexcept;
 }

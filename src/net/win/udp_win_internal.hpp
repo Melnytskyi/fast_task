@@ -12,28 +12,14 @@
 #include "net_win_common.hpp"
 
 namespace fast_task::net {
-    class FT_API_LOCAL udp_handle {
+    class FT_API_LOCAL udp_handle : public detail::small_64_pooled {
         SOCKET sock = INVALID_SOCKET;
+        uint64_t iocp_epoch = 0;
 
     public:
-        static void* operator new(size_t size) {
-            if (size <= small_64_allocator::block_size - sizeof(uint16_t))
-                return alloc_pool_64();
-            return ::operator new(size);
-        }
-
-        static void operator delete(void* p, size_t size) noexcept {
-            if (!p)
-                return;
-            if (size <= small_64_allocator::block_size - sizeof(uint16_t))
-                free_pool_64(p);
-            else
-                ::operator delete(p);
-        }
-
         explicit udp_handle(SOCKET s) : sock(s) {
             if (sock != INVALID_SOCKET)
-                io::register_handle(reinterpret_cast<HANDLE>(sock), nullptr);
+                (void)io::ensure_handle_registered(reinterpret_cast<HANDLE>(sock), nullptr, iocp_epoch);
         }
 
         ~udp_handle() {
@@ -42,6 +28,12 @@ namespace fast_task::net {
 
         udp_handle(const udp_handle&) = delete;
         udp_handle& operator=(const udp_handle&) = delete;
+
+        bool ensure_registered() noexcept {
+            if (sock == INVALID_SOCKET)
+                return false;
+            return io::ensure_handle_registered(reinterpret_cast<HANDLE>(sock), nullptr, iocp_epoch);
+        }
 
         SOCKET get_socket() const noexcept {
             return sock;
@@ -52,9 +44,19 @@ namespace fast_task::net {
             if (setsockopt(sock, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<char*>(&cfg), sizeof(cfg)) == SOCKET_ERROR)
                 return false;
 
-            cfg = config.reuse_address ? 1 : 0;
-            if (setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<char*>(&cfg), sizeof(cfg)) == SOCKET_ERROR)
-                return false;
+            if (config.reuse_address || config.reuse_port) {
+                cfg = 1;
+                if (setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<char*>(&cfg), sizeof(cfg)) == SOCKET_ERROR)
+                    return false;
+            } else {
+                cfg = 0;
+                if (setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<char*>(&cfg), sizeof(cfg)) == SOCKET_ERROR)
+                    return false;
+#ifdef SO_EXCLUSIVEADDRUSE
+                cfg = 1;
+                (void)setsockopt(sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<char*>(&cfg), sizeof(cfg));
+#endif
+            }
 
             cfg = config.enable_broadcast ? 1 : 0;
             if (setsockopt(sock, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<char*>(&cfg), sizeof(cfg)) == SOCKET_ERROR)
@@ -93,10 +95,16 @@ namespace fast_task::net {
             cfg = config.multicast_loopback ? 1 : 0;
             if (setsockopt(sock, IPPROTO_IPV6, IPV6_MULTICAST_LOOP, reinterpret_cast<char*>(&cfg), sizeof(cfg)) == SOCKET_ERROR)
                 return false;
+            if (config.allow_ip4) {
+                (void)setsockopt(sock, IPPROTO_IP, IP_MULTICAST_LOOP, reinterpret_cast<char*>(&cfg), sizeof(cfg));
+            }
 
             cfg = config.multicast_ttl;
             if (setsockopt(sock, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, reinterpret_cast<char*>(&cfg), sizeof(cfg)) == SOCKET_ERROR)
                 return false;
+            if (config.allow_ip4) {
+                (void)setsockopt(sock, IPPROTO_IP, IP_MULTICAST_TTL, reinterpret_cast<char*>(&cfg), sizeof(cfg));
+            }
 
             DWORD argp = 1;
             if (ioctlsocket(sock, FIONBIO, &argp) == SOCKET_ERROR)
@@ -112,6 +120,7 @@ namespace fast_task::net {
                 io::unregister_handle(hSock);
                 closesocket(sock);
                 sock = INVALID_SOCKET;
+                iocp_epoch = 0;
             }
         }
 
@@ -174,8 +183,8 @@ namespace fast_task::net {
             out_processed_bytes = &bytes_io;
             buf.buf = const_cast<char*>(reinterpret_cast<const char*>(data));
             buf.len = size;
-            if (to)
-                memcpy(&dest_addr, to->get_data(), sizeof(dest_addr));
+            if (to && to->get_data() && to->data_size() > 0)
+                std::memcpy(&dest_addr, to->get_data(), std::min(sizeof(dest_addr), to->data_size()));
             on_complete = [](void* base) {
                 auto* s = static_cast<udp_send_state*>(base);
                 if (s->out_bytes)
@@ -231,8 +240,8 @@ namespace fast_task::net {
             : native_state(&net_iocp_callback), out_bytes(bytes) {
             io_sock = h ? h->get_socket() : INVALID_SOCKET;
             out_processed_bytes = &bytes_io;
-            if (to)
-                memcpy(&dest_addr, to->get_data(), sizeof(dest_addr));
+            if (to && to->get_data() && to->data_size() > 0)
+                std::memcpy(&dest_addr, to->get_data(), std::min(sizeof(dest_addr), to->data_size()));
             on_complete = [](void* base) {
                 auto* s = static_cast<udp_sendv_state*>(base);
                 if (s->out_bytes)

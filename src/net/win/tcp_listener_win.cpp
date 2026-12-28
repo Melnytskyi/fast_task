@@ -9,32 +9,17 @@
 #include "net_win_common.hpp"
 
 namespace fast_task::net {
-    class FT_API_LOCAL tcp_listener::manager {
+    class FT_API_LOCAL tcp_listener::manager : public detail::small_64_pooled {
         SOCKET sock = INVALID_SOCKET;
+        uint64_t iocp_epoch = 0;
         bool skip_iocp_on_success = false;
 
     public:
-        static void* operator new(size_t size) {
-            if (size <= small_64_allocator::block_size - sizeof(uint16_t))
-                return alloc_pool_64();
-            return ::operator new(size);
-        }
-
-        static void operator delete(void* p, size_t size) noexcept {
-            if (!p)
-                return;
-            if (size <= small_64_allocator::block_size - sizeof(uint16_t))
-                free_pool_64(p);
-            else
-                ::operator delete(p);
-        }
-
         explicit manager(SOCKET s) : sock(s) {
             if (sock != INVALID_SOCKET) {
                 init_win_fns(sock);
                 HANDLE hSock = reinterpret_cast<HANDLE>(sock);
-                io::register_handle(hSock, nullptr);
-                if (io::iocp_skip_completion_on_sync_success())
+                if (io::ensure_handle_registered(hSock, nullptr, iocp_epoch) && io::iocp_skip_completion_on_sync_success())
                     skip_iocp_on_success = (::SetFileCompletionNotificationModes(hSock, FILE_SKIP_COMPLETION_PORT_ON_SUCCESS | FILE_SKIP_SET_EVENT_ON_HANDLE) != FALSE);
             }
         }
@@ -52,6 +37,12 @@ namespace fast_task::net {
             return skip_iocp_on_success;
         }
 
+        bool ensure_registered() noexcept {
+            if (sock == INVALID_SOCKET)
+                return false;
+            return io::ensure_handle_registered(reinterpret_cast<HANDLE>(sock), nullptr, iocp_epoch);
+        }
+
         SOCKET get_socket() const noexcept {
             return sock;
         }
@@ -63,49 +54,12 @@ namespace fast_task::net {
                 io::unregister_handle(hSock);
                 closesocket(sock);
                 sock = INVALID_SOCKET;
+                iocp_epoch = 0;
             }
         }
 
         bool set_configuration(const tcp_configuration& config) {
-            int cfg = !config.allow_ip4;
-            if (setsockopt(sock, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<char*>(&cfg), sizeof(cfg)) == SOCKET_ERROR)
-                return false;
-            cfg = !config.enable_delay;
-            if (setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<char*>(&cfg), sizeof(cfg)) == SOCKET_ERROR)
-                return false;
-            cfg = config.recv_timeout_ms;
-            if (setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<char*>(&cfg), sizeof(cfg)) == SOCKET_ERROR)
-                return false;
-            cfg = config.send_timeout_ms;
-            if (setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<char*>(&cfg), sizeof(cfg)) == SOCKET_ERROR)
-                return false;
-            cfg = config.enable_keep_alive;
-            if (setsockopt(sock, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<char*>(&cfg), sizeof(cfg)) == SOCKET_ERROR)
-                return false;
-            if (config.enable_keep_alive) {
-                cfg = static_cast<int>(std::max<uint32_t>(1, config.keep_alive_settings.idle_ms / 1000));
-                if (setsockopt(sock, IPPROTO_TCP, TCP_KEEPIDLE, reinterpret_cast<char*>(&cfg), sizeof(cfg)) == SOCKET_ERROR)
-                    return false;
-                cfg = static_cast<int>(std::max<uint32_t>(1, config.keep_alive_settings.interval_ms / 1000));
-                if (setsockopt(sock, IPPROTO_TCP, TCP_KEEPINTVL, reinterpret_cast<char*>(&cfg), sizeof(cfg)) == SOCKET_ERROR)
-                    return false;
-                cfg = config.keep_alive_settings.retry_count == 0 ? 3 : config.keep_alive_settings.retry_count;
-                if (setsockopt(sock, IPPROTO_TCP, TCP_KEEPCNT, reinterpret_cast<char*>(&cfg), sizeof(cfg)) == SOCKET_ERROR)
-                    return false;
-    #ifdef TCP_MAXRTMS
-                cfg = static_cast<int>(config.keep_alive_settings.user_timeout_ms);
-                if (setsockopt(sock, IPPROTO_TCP, TCP_MAXRTMS, reinterpret_cast<char*>(&cfg), sizeof(cfg)) == SOCKET_ERROR)
-                    return false;
-    #else
-                cfg = static_cast<int>(std::max<uint32_t>(1, config.keep_alive_settings.user_timeout_ms / 1000));
-                if (setsockopt(sock, IPPROTO_TCP, TCP_MAXRT, reinterpret_cast<char*>(&cfg), sizeof(cfg)) == SOCKET_ERROR)
-                    return false;
-    #endif
-            }
-            DWORD argp = 1;
-            if (ioctlsocket(sock, FIONBIO, &argp) == SOCKET_ERROR)
-                return false;
-            return true;
+            return configure_win_tcp_socket_options(sock, config);
         }
     };
 
@@ -135,37 +89,41 @@ namespace fast_task::net {
     tcp_listener& tcp_listener::operator=(tcp_listener&&) = default;
     tcp_listener::~tcp_listener() = default;
 
-    std::optional<tcp_listener> tcp_listener::bind(const address& ip_port, const tcp_configuration& config) {
-        SOCKET listenSocket = ::WSASocketW(AF_INET6, SOCK_STREAM, IPPROTO_TCP, NULL, 0, WSA_FLAG_OVERLAPPED);
-        if (listenSocket == INVALID_SOCKET)
-            return std::nullopt;
-        auto mgr = std::make_unique<manager>(listenSocket);
+    tcp_listener tcp_listener::bind(const address& ip_port, const tcp_configuration& config) {
+        auto res = bind(as_expected, ip_port, config);
+        if (!res)
+            throw std::system_error(res.error());
+        return std::move(*res);
+    }
+
+#if __cplusplus >= 202002
+    polyfill::expected<tcp_listener, std::error_code> tcp_listener::bind(as_expected_t, const address& ip_port, const tcp_configuration& config) {
+        sockaddr_storage bind_addr{};
+        int bind_len = 0;
+        if (!copy_sockaddr(ip_port, bind_addr, bind_len))
+            return polyfill::unexpected(std::error_code(WSAEINVAL, std::system_category()));
+        unique_socket listenSocket(::WSASocketW(AF_INET6, SOCK_STREAM, IPPROTO_TCP, NULL, 0, WSA_FLAG_OVERLAPPED));
+        if (!listenSocket)
+            return polyfill::unexpected(std::error_code(::WSAGetLastError(), std::system_category()));
+        auto mgr = std::make_unique<manager>(listenSocket.release());
         if (!mgr->set_configuration(config))
-            return std::nullopt;
-        if (::bind(listenSocket, reinterpret_cast<sockaddr*>(ip_port.get_data()), static_cast<int>(ip_port.data_size())) == SOCKET_ERROR)
-            return std::nullopt;
-        if (::listen(listenSocket, SOMAXCONN) == SOCKET_ERROR)
-            return std::nullopt;
+            return polyfill::unexpected(std::error_code(::WSAGetLastError(), std::system_category()));
+        const SOCKET sock = mgr->get_socket();
+        if (::bind(sock, reinterpret_cast<const sockaddr*>(&bind_addr), bind_len) == SOCKET_ERROR)
+            return polyfill::unexpected(std::error_code(::WSAGetLastError(), std::system_category()));
+#ifdef TCP_FASTOPEN
+        if (config.use_fast_open) {
+            DWORD enable_tfo = 1;
+            (void)::setsockopt(sock, IPPROTO_TCP, TCP_FASTOPEN, reinterpret_cast<const char*>(&enable_tfo), sizeof(enable_tfo));
+        }
+#endif
+        if (::listen(sock, SOMAXCONN) == SOCKET_ERROR)
+            return polyfill::unexpected(std::error_code(::WSAGetLastError(), std::system_category()));
         tcp_listener new_listener;
         new_listener.handle = std::move(mgr);
         return new_listener;
     }
-
-    std::optional<tcp_socket> tcp_listener::accept() {
-        std::optional<tcp_socket> res;
-        opaque_network_state state;
-        wait_sync_net_op([&](const task& t) {
-            return enter_accept(t, state, res);
-        });
-        return res;
-    }
-
-    void tcp_listener::close() {
-        opaque_network_state state;
-        wait_sync_net_op([&](const task& t) {
-            return enter_close(t, state);
-        });
-    }
+#endif
 
     bool tcp_listener::is_open() const noexcept {
         return handle && handle->get_socket() != INVALID_SOCKET;
@@ -181,10 +139,6 @@ namespace fast_task::net {
         return to_address(&addr);
     }
 
-    address tcp_listener::remote_address() const noexcept {
-        return address();
-    }
-
     bool tcp_listener::enter_close([[maybe_unused]] const task& t, [[maybe_unused]] opaque_network_state& state) {
         if (!handle || handle->get_socket() == INVALID_SOCKET)
             return true;
@@ -195,26 +149,35 @@ namespace fast_task::net {
     bool tcp_listener::enter_accept(const task& t, opaque_network_state& state, std::optional<tcp_socket>& res) {
         if (!handle || handle->get_socket() == INVALID_SOCKET) {
             res = std::nullopt;
+            state.use<native_state>(nullptr)->error = WSAENOTSOCK;
             return true;
         }
-        SOCKET accept_sock = ::WSASocketW(AF_INET6, SOCK_STREAM, IPPROTO_TCP, NULL, 0, WSA_FLAG_OVERLAPPED);
-        if (accept_sock == INVALID_SOCKET) {
+        if (!handle->ensure_registered()) {
             res = std::nullopt;
+            state.use<native_state>(nullptr)->error = WSAEOPNOTSUPP;
+            return true;
+        }
+        unique_socket accept_guard(::WSASocketW(AF_INET6, SOCK_STREAM, IPPROTO_TCP, NULL, 0, WSA_FLAG_OVERLAPPED));
+        if (!accept_guard) {
+            res = std::nullopt;
+            state.use<native_state>(nullptr)->error = ::WSAGetLastError();
             return true;
         }
         auto& ns = *state.use<accept_state>(&net_iocp_callback, handle->get_socket());
         ns.awaiting_task = t;
-        ns.accept_socket = accept_sock;
+        ns.accept_socket = accept_guard.release();
+        const SOCKET accept_sock = ns.accept_socket;
         ns.out_socket = &res;
         ns.on_complete = [](void* base) {
             auto* s = static_cast<accept_state*>(base);
             if (s->error == 0 && s->out_socket) {
                 try {
                     ::setsockopt(s->accept_socket, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT, reinterpret_cast<char*>(&s->listen_socket), sizeof(s->listen_socket));
-                    tcp_socket new_sock;
-                    new_sock.handle = std::make_unique<tcp_socket::manager>(s->accept_socket, tcp_socket::manager::connection_method::accept);
-                    *s->out_socket = std::move(new_sock);
+                    const SOCKET accepted = s->accept_socket;
                     s->accept_socket = INVALID_SOCKET;
+                    tcp_socket new_sock;
+                    new_sock.handle = std::make_unique<tcp_socket::manager>(accepted, tcp_socket::manager::connection_method::accept);
+                    *s->out_socket = std::move(new_sock);
                 } catch (...) {
                     if (s->accept_socket != INVALID_SOCKET) {
                         closesocket(s->accept_socket);
@@ -234,6 +197,12 @@ namespace fast_task::net {
             }
         };
 
+        if (!arm_win_net_deadline(ns, 0)) {
+            closesocket(accept_sock);
+            ns.accept_socket = INVALID_SOCKET;
+            res = std::nullopt;
+            return true;
+        }
         ns.error = WSA_IO_PENDING;
         ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
         io::on_win_op_started();
@@ -243,6 +212,7 @@ namespace fast_task::net {
             int err = ::WSAGetLastError();
             if (err != ERROR_IO_PENDING && err != WSA_IO_PENDING) {
                 ns.disarm_cancel();
+                fast_task::io_deadline_node::disarm(ns.deadline);
                 io::on_win_op_finished();
                 closesocket(accept_sock);
                 ns.accept_socket = INVALID_SOCKET;
@@ -255,6 +225,7 @@ namespace fast_task::net {
         if (!handle->skips_iocp_on_success())
             return false;
         ns.disarm_cancel();
+        fast_task::io_deadline_node::disarm(ns.deadline);
         io::on_win_op_finished();
         ns.error = 0;
         ns.on_complete(static_cast<void*>(&ns));

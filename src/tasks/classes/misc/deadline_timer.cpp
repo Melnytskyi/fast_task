@@ -337,7 +337,7 @@ namespace fast_task {
         }
         if (hh->time_point <= fast_task::clock::now()) {
             lock.unlock();
-            callback(status::timeouted);
+            callback(status::timed_out);
             return;
         }
         auto timeout_time = hh->time_point;
@@ -366,7 +366,7 @@ namespace fast_task {
                 if (hh->shutdown)
                     result = status::shutdown;
                 else if (!was_canceled && hh->time_point == timeout_time)
-                    result = status::timeouted;
+                    result = status::timed_out;
                 else
                     result = status::canceled;
             }
@@ -450,7 +450,7 @@ namespace fast_task {
             return status::shutdown;
         auto timeout_time = h->time_point;
         if (timeout_time <= fast_task::clock::now())
-            return status::timeouted;
+            return status::timed_out;
 
         const uint64_t epoch = h->wait_epoch;
         if (h->waiting_count.load(std::memory_order_relaxed) == 0)
@@ -476,7 +476,7 @@ namespace fast_task {
                 return status::canceled;
             }
             if (fast_task::clock::now() >= timeout_time)
-                return status::timeouted;
+                return status::timed_out;
             uint64_t expected_seq = h->wait_seq.load(std::memory_order_acquire) >> 1;
             lock.unlock();
             futex::wait_on_address_until(&h->wait_seq, &dt_check_seq, timeout_time, &expected_seq);
@@ -523,7 +523,7 @@ namespace fast_task {
         if (hh->shutdown)
             return status::shutdown;
         if (!was_canceled && hh->time_point == timeout_time)
-            return status::timeouted;
+            return status::timed_out;
         return status::canceled;
     }
 }

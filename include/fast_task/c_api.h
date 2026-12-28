@@ -35,6 +35,17 @@ extern "C" {
 
 /* -------------------------------------------------------------------------- */
 /*  ABI / Status / Error Handling                                             */
+/*  Ownership & Error Contract:                                               */
+/*   - Every ft_*_create / ft_*_open / ft_*_bind / ft_*_connect /             */
+/*     ft_*_accept / ft_net_address_* / ft_this_task_current_pool call        */
+/*     returns a handle that must be released with its matching destroy /     */
+/*     release function (ft_worker_pool_destroy is a safe no-op on the        */
+/*     global pool and frees the wrapper on ft_this_task_current_pool         */
+/*     without destroying the underlying user pool).                          */
+/*   - Functions returning NULL or a non-OK ft_status_t populate the          */
+/*     thread-local message queried by ft_last_error_message().               */
+/*   - Unscoped enums include an INT32_MAX sentinel so C/FFI out-of-range     */
+/*     enum values remain well-defined under C++ UBSan (-fsanitize=enum).     */
 /* -------------------------------------------------------------------------- */
 
 typedef enum ft_status {
@@ -55,7 +66,8 @@ typedef enum ft_status {
     FT_STATUS_IO_ERROR = 14,
     FT_STATUS_RUNTIME_ERROR = 15,
     FT_STATUS_OUT_OF_MEMORY = 16,
-    FT_STATUS_UNKNOWN_ERROR = 255
+    FT_STATUS_UNKNOWN_ERROR = 255,
+    FT_STATUS_MAX_ENUM = 0x7FFFFFFF
 } ft_status_t;
 
 FT_API uint32_t ft_abi_version(void);
@@ -80,7 +92,8 @@ FT_API ft_time_point_ns ft_deadline_after_ns(int64_t duration_ns);
 
 typedef enum ft_log_level {
     FT_LOG_WARNING = 0,
-    FT_LOG_ERROR = 1
+    FT_LOG_ERROR = 1,
+    FT_LOG_LEVEL_MAX_ENUM = 0x7FFFFFFF
 } ft_log_level_t;
 
 typedef void (*ft_log_callback_t)(ft_log_level_t level, const char* component, const char* message, void* user_data);
@@ -176,7 +189,8 @@ typedef enum ft_task_priority {
     FT_PRIORITY_NORMAL = 3,
     FT_PRIORITY_HIGHER = 4,
     FT_PRIORITY_HIGH = 5,
-    FT_PRIORITY_SEMI_REALTIME = 6
+    FT_PRIORITY_SEMI_REALTIME = 6,
+    FT_PRIORITY_MAX_ENUM = 0x7FFFFFFF
 } ft_task_priority_t;
 
 enum { FT_TASK_SBO_SIZE = 64 };
@@ -212,6 +226,8 @@ FT_API ft_task_t* ft_task_run(
     ft_task_priority_t priority,
     bool is_on_scheduler
 );
+FT_API ft_task_t* ft_task_create_simple(void (*fn)(void* user_data), void* user_data);
+FT_API ft_task_t* ft_task_run_simple(void (*fn)(void* user_data), void* user_data);
 FT_API ft_task_t* ft_task_create_empty(bool is_on_scheduler);
 FT_API ft_task_t* ft_task_create_with_vtable(const ft_task_vtable_t* vtable, void* state, bool is_restartable, bool is_on_scheduler);
 FT_API ft_task_t* ft_task_create_inplace(
@@ -277,27 +293,32 @@ FT_API ft_status_t ft_this_task_enter_yield(ft_enter_state_t* state, bool* out_r
 
 typedef enum ft_preemption_policy {
     FT_PREEMPT_ALLOW = 0,
-    FT_PREEMPT_COOPERATIVE_ONLY = 1
+    FT_PREEMPT_COOPERATIVE_ONLY = 1,
+    FT_PREEMPT_MAX_ENUM = 0x7FFFFFFF
 } ft_preemption_policy_t;
 
 typedef enum ft_worker_balancer {
     FT_BALANCER_NONE = 0,
-    FT_BALANCER_HILL_CLIMB = 1
+    FT_BALANCER_HILL_CLIMB = 1,
+    FT_BALANCER_MAX_ENUM = 0x7FFFFFFF
 } ft_worker_balancer_t;
 
 typedef enum ft_queue_policy {
     FT_QUEUE_WORK_STEALING_LIFO = 0,
-    FT_QUEUE_PRIORITY_FIFO = 1
+    FT_QUEUE_PRIORITY_FIFO = 1,
+    FT_QUEUE_MAX_ENUM = 0x7FFFFFFF
 } ft_queue_policy_t;
 
 typedef enum ft_idle_policy {
     FT_IDLE_WAIT = 0,
-    FT_IDLE_BUSY_SPIN = 1
+    FT_IDLE_BUSY_SPIN = 1,
+    FT_IDLE_MAX_ENUM = 0x7FFFFFFF
 } ft_idle_policy_t;
 
 typedef enum ft_pool_affinity_mode {
     FT_AFFINITY_MASK = 0,
-    FT_AFFINITY_ROUND_ROBIN = 1
+    FT_AFFINITY_ROUND_ROBIN = 1,
+    FT_AFFINITY_MAX_ENUM = 0x7FFFFFFF
 } ft_pool_affinity_mode_t;
 
 typedef struct ft_worker_hooks {
@@ -434,6 +455,85 @@ FT_API void ft_scheduler_local_clean_up(void);
 FT_API bool ft_scheduler_preemption_enabled(void);
 FT_API ft_status_t ft_scheduler_get_runtime_stats(ft_runtime_stats_t* out_stats);
 FT_API void ft_runtime_stats_free(ft_runtime_stats_t* stats);
+
+typedef enum ft_io_polling_mode {
+    FT_IO_POLLING_WORKERS = 0,
+    FT_IO_POLLING_DEDICATED_THREADS = 1,
+    FT_IO_POLLING_MAX_ENUM = 0x7FFFFFFF
+} ft_io_polling_mode_t;
+
+typedef enum ft_io_uring_mode {
+    FT_IO_URING_PER_WORKER_WITH_SHARED_FALLBACK = 0,
+    FT_IO_URING_SHARED_ONLY = 1,
+    FT_IO_URING_MODE_MAX_ENUM = 0x7FFFFFFF
+} ft_io_uring_mode_t;
+
+typedef enum ft_io_epoll_file_mode {
+    FT_IO_EPOLL_FILE_DEDICATED_POOL = 0,
+    FT_IO_EPOLL_FILE_INLINE_ON_WORKER = 1,
+    FT_IO_EPOLL_FILE_MODE_MAX_ENUM = 0x7FFFFFFF
+} ft_io_epoll_file_mode_t;
+
+typedef enum ft_io_active_backend {
+    FT_IO_BACKEND_AUTOMATIC = 0,
+    FT_IO_BACKEND_IO_URING = 1,
+    FT_IO_BACKEND_EPOLL = 2,
+    FT_IO_BACKEND_IOCP = 3,
+    FT_IO_BACKEND_DISABLED = 4,
+    FT_IO_BACKEND_MAX_ENUM = 0x7FFFFFFF
+} ft_io_active_backend_t;
+
+typedef enum ft_io_configure_result {
+    FT_IO_CONFIG_OK = 0,
+    FT_IO_CONFIG_INVALID_CONFIG = 1,
+    FT_IO_CONFIG_INVALID_OS = 2,
+    FT_IO_CONFIG_UNSUPPORTED_BACKEND = 3,
+    FT_IO_CONFIG_ALREADY_IN_USE = 4,
+    FT_IO_CONFIG_ALREADY_STOPPED = 5,
+    FT_IO_CONFIG_REENTRANT = 6,
+    FT_IO_CONFIG_MAX_ENUM = 0x7FFFFFFF
+} ft_io_configure_result_t;
+
+typedef struct ft_io_uring_config {
+    ft_io_uring_mode_t mode;
+    ft_io_polling_mode_t polling;
+    uint32_t worker_entries;
+    uint32_t shared_entries;
+    uint32_t fixed_file_slots;
+    uint8_t submit_batch_size;
+    bool adaptive_ring_sizing;
+    bool enable_sqpoll;
+    uint32_t sqpoll_idle_ms;
+} ft_io_uring_config_t;
+
+typedef struct ft_io_epoll_config {
+    ft_io_polling_mode_t polling;
+    uint16_t poller_threads;
+    ft_io_epoll_file_mode_t file_mode;
+    uint16_t file_pool_threads;
+    uint32_t fast_fd_table_limit;
+    uint8_t submit_batch_size;
+    uint16_t max_events_per_wait;
+} ft_io_epoll_config_t;
+
+typedef struct ft_io_iocp_config {
+    ft_io_polling_mode_t polling;
+    uint16_t poller_threads;
+    uint32_t concurrency_hint;
+    uint16_t dequeue_batch_size;
+    bool skip_completion_port_on_sync_success;
+    uint32_t shutdown_drain_timeout_ms;
+} ft_io_iocp_config_t;
+
+FT_API void ft_io_uring_config_init(ft_io_uring_config_t* cfg);
+FT_API void ft_io_epoll_config_init(ft_io_epoll_config_t* cfg);
+FT_API void ft_io_iocp_config_init(ft_io_iocp_config_t* cfg);
+FT_API ft_io_configure_result_t ft_scheduler_io_configure_uring(const ft_io_uring_config_t* cfg);
+FT_API ft_io_configure_result_t ft_scheduler_io_configure_epoll(const ft_io_epoll_config_t* cfg);
+FT_API ft_io_configure_result_t ft_scheduler_io_configure_iocp(const ft_io_iocp_config_t* cfg);
+FT_API ft_io_configure_result_t ft_scheduler_io_configure_automatic(void);
+FT_API ft_io_configure_result_t ft_scheduler_io_configure_disabled(void);
+FT_API ft_io_active_backend_t ft_scheduler_io_current_backend(void);
 
 /* -------------------------------------------------------------------------- */
 /*  Synchronization Primitives                                                */
@@ -582,7 +682,8 @@ FT_API ft_status_t ft_queue_enter_wait_until(ft_queue_t* q, const ft_task_t* tas
 typedef enum ft_deadline_timer_status {
     FT_TIMER_TIMEOUTED = 0,
     FT_TIMER_CANCELED = 1,
-    FT_TIMER_SHUTDOWN = 2
+    FT_TIMER_SHUTDOWN = 2,
+    FT_TIMER_STATUS_MAX_ENUM = 0x7FFFFFFF
 } ft_deadline_timer_status_t;
 
 FT_API ft_deadline_timer_t* ft_deadline_timer_create(void);
@@ -631,7 +732,9 @@ FT_API ft_status_t ft_call_once(ft_once_flag_t* flag, void (*fn)(void* user_data
 
 typedef enum ft_missed_tick_policy {
     FT_MISSED_TICK_SKIP = 0,
-    FT_MISSED_TICK_BURST = 1
+    FT_MISSED_TICK_BURST = 1,
+    FT_MISSED_TICK_DELAY = 2,
+    FT_MISSED_TICK_MAX_ENUM = 0x7FFFFFFF
 } ft_missed_tick_policy_t;
 
 FT_API ft_ticker_t* ft_ticker_create(int64_t period_ns, ft_missed_tick_policy_t policy, ft_status_t* out_status);
@@ -735,7 +838,8 @@ typedef enum ft_file_open_mode {
     FT_FILE_READ = 0,
     FT_FILE_WRITE = 1,
     FT_FILE_READ_WRITE = 2,
-    FT_FILE_APPEND = 3
+    FT_FILE_APPEND = 3,
+    FT_FILE_OPEN_MODE_MAX_ENUM = 0x7FFFFFFF
 } ft_file_open_mode_t;
 
 typedef struct ft_file_share_mode {
@@ -746,18 +850,21 @@ typedef struct ft_file_share_mode {
 
 typedef enum ft_file_pointer {
     FT_FILE_PTR_READ = 0,
-    FT_FILE_PTR_WRITE = 1
+    FT_FILE_PTR_WRITE = 1,
+    FT_FILE_PTR_MAX_ENUM = 0x7FFFFFFF
 } ft_file_pointer_t;
 
 typedef enum ft_file_pointer_offset {
     FT_FILE_OFFSET_BEGIN = 0,
     FT_FILE_OFFSET_CURRENT = 1,
-    FT_FILE_OFFSET_END = 2
+    FT_FILE_OFFSET_END = 2,
+    FT_FILE_OFFSET_MAX_ENUM = 0x7FFFFFFF
 } ft_file_pointer_offset_t;
 
 typedef enum ft_file_pointer_mode {
     FT_FILE_PTR_MODE_SEPARATED = 0,
-    FT_FILE_PTR_MODE_COMBINED = 1
+    FT_FILE_PTR_MODE_COMBINED = 1,
+    FT_FILE_PTR_MODE_MAX_ENUM = 0x7FFFFFFF
 } ft_file_pointer_mode_t;
 
 typedef enum ft_file_open_action {
@@ -765,7 +872,8 @@ typedef enum ft_file_open_action {
     FT_FILE_ACTION_ALWAYS_NEW = 1,
     FT_FILE_ACTION_CREATE_NEW = 2,
     FT_FILE_ACTION_OPEN_EXISTS = 3,
-    FT_FILE_ACTION_TRUNCATE_EXISTS = 4
+    FT_FILE_ACTION_TRUNCATE_EXISTS = 4,
+    FT_FILE_ACTION_MAX_ENUM = 0x7FFFFFFF
 } ft_file_open_action_t;
 
 typedef struct ft_file_flags {
@@ -786,7 +894,8 @@ typedef enum ft_file_io_error {
     FT_FILE_ERR_INVALID_USER_BUFFER = 3,
     FT_FILE_ERR_NO_QUOTA = 4,
     FT_FILE_ERR_UNKNOWN = 5,
-    FT_FILE_ERR_OPERATION_CANCELED = 6
+    FT_FILE_ERR_OPERATION_CANCELED = 6,
+    FT_FILE_ERR_MAX_ENUM = 0x7FFFFFFF
 } ft_file_io_error_t;
 
 FT_API void ft_file_share_mode_init(ft_file_share_mode_t* share);
@@ -801,6 +910,8 @@ FT_API ft_file_t* ft_file_open(
     ft_file_pointer_mode_t ptr_mode,
     ft_status_t* out_status
 );
+FT_API ft_file_t* ft_file_open_read(const char* path, ft_status_t* out_status);
+FT_API ft_file_t* ft_file_open_write(const char* path, ft_file_open_action_t action, ft_status_t* out_status);
 FT_API void ft_file_close(ft_file_t* file);
 FT_API void ft_file_destroy(ft_file_t* file);
 FT_API bool ft_file_is_open(const ft_file_t* file);
@@ -817,6 +928,8 @@ FT_API bool ft_file_flush(ft_file_t* file);
 FT_API int64_t ft_file_size(ft_file_t* file);
 FT_API size_t ft_file_get_path(const ft_file_t* file, char* buf, size_t buf_size);
 
+/* Note: ft_file_make_write borrows caller-owned `data` until the returned
+ * ft_file_io_op_t completes or is destroyed via ft_file_io_op_destroy. */
 FT_API ft_file_io_op_t* ft_file_make_read(ft_file_t* file, uint32_t size, bool is_fixed, bool has_offset, uint64_t offset, ft_status_t* out_status);
 FT_API ft_file_io_op_t* ft_file_make_write(ft_file_t* file, const uint8_t* data, uint32_t size, bool is_append, bool has_offset, uint64_t offset, ft_status_t* out_status);
 FT_API void ft_file_io_op_destroy(ft_file_io_op_t* op);
@@ -836,7 +949,8 @@ typedef enum ft_address_family {
     FT_AF_NONE = 0,
     FT_AF_IPV4 = 1,
     FT_AF_IPV6 = 2,
-    FT_AF_OTHER = 3
+    FT_AF_OTHER = 3,
+    FT_AF_MAX_ENUM = 0x7FFFFFFF
 } ft_address_family_t;
 
 typedef enum ft_tcp_error {
@@ -846,23 +960,25 @@ typedef enum ft_tcp_error {
     FT_TCP_ERR_LOCAL_RESET = 3,
     FT_TCP_ERR_READ_QUEUE_OVERFLOW = 4,
     FT_TCP_ERR_INVALID_STATE = 5,
-    FT_TCP_ERR_UNDEFINED = 255
+    FT_TCP_ERR_UNDEFINED = 255,
+    FT_TCP_ERR_MAX_ENUM = 0x7FFFFFFF
 } ft_tcp_error_t;
 
 typedef enum ft_net_shutdown_mode {
     FT_SHUTDOWN_READ = 0,
     FT_SHUTDOWN_WRITE = 1,
-    FT_SHUTDOWN_READ_WRITE = 2
+    FT_SHUTDOWN_READ_WRITE = 2,
+    FT_SHUTDOWN_MAX_ENUM = 0x7FFFFFFF
 } ft_net_shutdown_mode_t;
 
 typedef struct ft_tcp_configuration {
     uint32_t recv_timeout_ms;
     uint32_t send_timeout_ms;
     uint32_t buffer_size;
-    uint32_t fast_open_queue;
     uint32_t connection_timeout_ms;
+    bool use_fast_open;
     bool allow_ip4;
-    bool enable_delay;
+    bool disable_delay;
     bool enable_timestamps;
     bool enable_keep_alive;
     uint32_t keep_alive_idle_ms;

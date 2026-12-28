@@ -21,16 +21,35 @@ namespace fast_task::net {
         });
     }
 
-    void sync_net_noop_destruct(void*) noexcept {}
+    namespace {
+        class ares_error_category_impl final : public std::error_category {
+        public:
+            const char* name() const noexcept override {
+                return "c-ares";
+            }
+
+            std::string message(int ev) const override {
+                const char* msg = ares_strerror(ev);
+                return msg ? std::string(msg) : std::string("unknown c-ares error");
+            }
+        };
+
+        const std::error_category& ares_error_category() noexcept {
+            static const ares_error_category_impl cat;
+            return cat;
+        }
+    } // namespace
 
     tcp_error opaque_network_state::get_error() const noexcept {
-        if (!destruct)
+        if (state_kind == 0)
             return tcp_error::none;
-        const int err = (destruct == &sync_net_noop_destruct)
-                            ? reinterpret_cast<const sync_net_header*>(data)->error
-                            : reinterpret_cast<const native_state*>(this)->error;
+        const int err = (state_kind == 2)
+                            ? std::launder(reinterpret_cast<const sync_net_header*>(data))->error
+                            : std::launder(reinterpret_cast<const native_state*>(data))->error;
         if (err == 0)
             return tcp_error::none;
+        if ((err & ARES_ERR_BIT) != 0)
+            return tcp_error::undefined_error;
         switch (err) {
         case ECONNRESET:
             return tcp_error::remote_close;
@@ -46,11 +65,15 @@ namespace fast_task::net {
     }
 
     std::error_code opaque_network_state::get_error_code() const noexcept {
-        if (!destruct)
+        if (state_kind == 0)
             return {};
-        const int err = (destruct == &sync_net_noop_destruct)
-                            ? reinterpret_cast<const sync_net_header*>(data)->error
-                            : reinterpret_cast<const native_state*>(this)->error;
+        const int err = (state_kind == 2)
+                            ? std::launder(reinterpret_cast<const sync_net_header*>(data))->error
+                            : std::launder(reinterpret_cast<const native_state*>(data))->error;
+        if (err == 0)
+            return {};
+        if ((err & ARES_ERR_BIT) != 0)
+            return std::error_code(err & ~ARES_ERR_BIT, ares_error_category());
         return std::error_code(err, std::system_category());
     }
 
@@ -70,6 +93,7 @@ namespace fast_task::net {
                 return;
             }
             state->error = res < 0 ? -res : 0;
+            disarm_linux_net_deadline(*state);
             if constexpr (!RequireTaskForOutBytes) {
                 if (state->out_processed_bytes)
                     *state->out_processed_bytes = res > -1 ? res : -1;
@@ -110,6 +134,22 @@ namespace fast_task::net {
 
     io::io_callback common_net_completion_mgr() noexcept {
         return &net_iocp_callback<false>;
+    }
+
+    namespace detail {
+        void set_next_net_deadline(fast_task::time_point tp) noexcept {
+            fast_task::set_next_io_deadline(tp);
+        }
+
+        void clear_next_net_deadline() noexcept {
+            fast_task::clear_next_io_deadline();
+        }
+
+        bool net_state_timed_out(const opaque_network_state& state) noexcept {
+            if (state.state_kind != 1)
+                return false;
+            return std::launder(reinterpret_cast<const native_state*>(state.data))->awaiter_timed_out;
+        }
     }
 
     uint8_t init_networking() {

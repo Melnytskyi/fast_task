@@ -63,7 +63,7 @@ namespace fast_task {
         auto& wheel = glob.timing.wheel;
         wheel.active_teardown_users_.fetch_add(1, std::memory_order_acq_rel);
         if (wheel.alive_.load(std::memory_order_acquire))
-            (void)wheel.cancel(n);
+            (void)cancel_timer_node(n);
         wheel.active_teardown_users_.fetch_sub(1, std::memory_order_release);
     }
 
@@ -92,6 +92,11 @@ namespace fast_task {
         return -1;
     }
 
+    namespace {
+        constexpr uint64_t FT_TICK_US = FT_TIMER_PRECISION;
+        constexpr uint64_t FT_TICK_NS = FT_TICK_US * 1000ULL;
+    }
+
     uint64_t hashed_timing_wheel::to_ticks(fast_task::time_point tp) const noexcept {
         if (tp <= epoch_)
             return 0;
@@ -101,42 +106,21 @@ namespace fast_task {
         const auto us = std::chrono::duration_cast<std::chrono::microseconds>(dur).count();
         if (us <= 0)
             return 0;
-#if FT_TIMER_PRECISION == 1
-        return static_cast<uint64_t>(us);
-#elif FT_TIMER_PRECISION == 1000
         const uint64_t u = static_cast<uint64_t>(us);
-        return (u / 1000u) + ((u % 1000u) ? 1u : 0u);
-#else
-        const uint64_t u = static_cast<uint64_t>(us);
-        return (u / 10000u) + ((u % 10000u) ? 1u : 0u);
-#endif
+        if constexpr (FT_TICK_US == 1)
+            return u;
+        return (u / FT_TICK_US) + ((u % FT_TICK_US) ? 1u : 0u);
     }
 
     fast_task::time_point hashed_timing_wheel::to_timepoint(uint64_t ticks) const noexcept {
         using rep = fast_task::time_point::rep;
         constexpr uint64_t max_rep = static_cast<uint64_t>(std::numeric_limits<rep>::max());
-        constexpr uint64_t epoch_rep = 0; // relative increment checked against max() - epoch_
-        (void)epoch_rep;
-        const uint64_t max_dur_ticks = [&]() noexcept -> uint64_t {
-            const auto rem_ns = (fast_task::time_point::max() - epoch_).count();
-            const uint64_t rem = rem_ns > 0 ? static_cast<uint64_t>(rem_ns) : 0ULL;
-#if FT_TIMER_PRECISION == 1
-            return std::min<uint64_t>(rem / 1000u, max_rep);
-#elif FT_TIMER_PRECISION == 1000
-            return std::min<uint64_t>(rem / 1000000u, max_rep);
-#else
-            return std::min<uint64_t>(rem / 10000000u, max_rep);
-#endif
-        }();
+        const auto rem_ns = (fast_task::time_point::max() - epoch_).count();
+        const uint64_t rem = rem_ns > 0 ? static_cast<uint64_t>(rem_ns) : 0ULL;
+        const uint64_t max_dur_ticks = std::min<uint64_t>(rem / FT_TICK_NS, max_rep);
         if (ticks >= max_dur_ticks)
             return fast_task::time_point::max();
-#if FT_TIMER_PRECISION == 1
-        return epoch_ + std::chrono::microseconds(static_cast<rep>(ticks));
-#elif FT_TIMER_PRECISION == 1000
-        return epoch_ + std::chrono::milliseconds(static_cast<rep>(ticks));
-#else
-        return epoch_ + std::chrono::milliseconds(static_cast<rep>(ticks * 10ULL));
-#endif
+        return epoch_ + std::chrono::microseconds(static_cast<rep>(ticks * FT_TICK_US));
     }
 
     void hashed_timing_wheel::set_occupancy_locked(size_t level, size_t slot, bool occupied) noexcept {
@@ -177,7 +161,12 @@ namespace fast_task {
         ev.flags = n.payload.flags;
         ev.fired_tick = tick;
         ev.generation = (n.state_flags.load(std::memory_order_relaxed) >> timer_node::gen_shift) & timer_node::gen_mask;
-        if (n.payload.task_target) {
+        if (n.payload.get_is_callback()) {
+            ev.cb_fn = n.payload.callback_fn();
+            ev.cb_ctx = n.payload.cb_ctx;
+            n.payload.task_target = nullptr;
+            n.payload.cb_ctx = nullptr;
+        } else if (n.payload.task_target) {
             ev.awake_task = task::adopt(n.payload.task_target);
             n.payload.task_target = nullptr;
         }
@@ -221,6 +210,7 @@ namespace fast_task {
         n.payload = payload;
         link_head_locked(level, slot, n);
         set_occupancy_locked(level, slot, true);
+        n.owner_wheel.store(nullptr, std::memory_order_release);
         const uint32_t st = n.state_flags.load(std::memory_order_relaxed);
         const uint32_t gen = ((st >> timer_node::gen_shift) + 1u) & timer_node::gen_mask;
         n.state_flags.store((gen << timer_node::gen_shift) | timer_node::armed_bit, std::memory_order_release);
@@ -240,8 +230,10 @@ namespace fast_task {
             return (st & timer_node::fired_bit) != 0 ? remove_result::fired : remove_result::not_armed;
         const uint64_t cancelled_tick = n.deadline_tick;
         unlink_locked(n);
-        out_release = n.payload.task_target;
+        if (!n.payload.get_is_callback())
+            out_release = n.payload.task_target;
         n.payload.task_target = nullptr;
+        n.payload.cb_ctx = nullptr;
         n.state_flags.store(st & ~timer_node::armed_bit, std::memory_order_release);
         const size_t remaining = live_count_.load(std::memory_order_relaxed) - 1;
         live_count_.store(remaining, std::memory_order_release);
@@ -256,7 +248,7 @@ namespace fast_task {
 
     bool hashed_timing_wheel::arm(timer_node& node, uint64_t deadline_tick, timer_payload payload) noexcept {
         task_object* retained = nullptr;
-        if (payload.task_target) {
+        if (!payload.get_is_callback() && payload.task_target) {
             retained = task_object::use(payload.task_target);
             if (!retained)
                 return false;
@@ -278,7 +270,7 @@ namespace fast_task {
     remove_result hashed_timing_wheel::arm_replacing(timer_node& node, uint64_t deadline_tick, timer_payload payload) noexcept {
         task_object* retained = nullptr;
         bool has_retained = true;
-        if (payload.task_target) {
+        if (!payload.get_is_callback() && payload.task_target) {
             retained = task_object::use(payload.task_target);
             has_retained = (retained != nullptr);
             payload.task_target = retained;
@@ -311,6 +303,32 @@ namespace fast_task {
         if (old_target)
             task_object::free(old_target);
         return res;
+    }
+
+    void hashed_timing_wheel::adopt_migrated_batch(timer_node* head) noexcept {
+        if (!head)
+            return;
+        std::lock_guard guard(wheel_lock_);
+        const bool can_accept = accepting_.load(std::memory_order_acquire);
+        timer_node* n = head;
+        while (n) {
+            timer_node* nxt = n->next;
+            n->next = nullptr;
+            n->prev = nullptr;
+            if (can_accept) {
+                arm_locked(*n, n->deadline_tick, n->payload);
+            } else {
+                task_object* old_target = n->payload.get_is_callback() ? nullptr : n->payload.task_target;
+                n->payload.task_target = nullptr;
+                n->payload.cb_ctx = nullptr;
+                const uint32_t st = n->state_flags.load(std::memory_order_relaxed);
+                n->state_flags.store(st & ~timer_node::armed_bit, std::memory_order_release);
+                n->owner_wheel.store(nullptr, std::memory_order_release);
+                if (old_target)
+                    task_object::free(old_target);
+            }
+            n = nxt;
+        }
     }
 
     size_t hashed_timing_wheel::cascade_boundary_locked(

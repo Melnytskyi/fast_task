@@ -153,7 +153,7 @@ TEST(TaskObjectLockAndWake, LayoutAOffsetsAndControlPacking) {
     static_assert(offsetof(task_object, exdata) == 0);
     static_assert(offsetof(task_object, control) == 8);
     static_assert(offsetof(task_object, tls_data) == 16);
-    static_assert(offsetof(task_object, unused) == 24);
+    static_assert(offsetof(task_object, active_timer_node) == 24);
     static_assert(offsetof(task_object, vtable) == 32);
     static_assert(offsetof(task_object, on_start_override) == 40);
     static_assert(offsetof(task_object, link_counter) == 48);

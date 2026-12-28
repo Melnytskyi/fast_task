@@ -22,6 +22,7 @@
 #include <tasks/core/runtime/stw.hpp>
 #include <tasks/core/runtime/wait_word.hpp>
 #include <tasks/io/io_reactor.hpp>
+#include <tasks/util/local_timing_wheel.hpp>
 #include <tasks/util/macro.hpp>
 
 namespace fast_task {
@@ -38,6 +39,7 @@ namespace fast_task {
 
         struct timing_state {
             hashed_timing_wheel wheel;
+            local_timing_registry locals;
             std::atomic<bool> enabled{false};
         };
 

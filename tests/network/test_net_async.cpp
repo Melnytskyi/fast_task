@@ -30,14 +30,14 @@ class NetAsyncTest : public SchedulerFixture {};
 
 TEST_F(NetAsyncTest, TcpAsyncConnectSendRecv) {
     run_task([&] {
-        auto listener = tcp_listener::bind(address("127.0.0.1", 0));
+        auto listener = tcp_listener::bind(fast_task::as_expected, address("127.0.0.1", 0));
         ASSERT_TRUE(listener.has_value());
         uint16_t port = listener->local_address().port();
 
         const std::string msg = "hello async tcp";
 
         auto server = [&]() -> ft::task_coro<std::string> {
-            auto conn = co_await listener->async_accept();
+            auto conn = co_await listener->async_accept().as_expected();
             if (!conn.has_value())
                 co_return std::string{};
 
@@ -52,7 +52,7 @@ TEST_F(NetAsyncTest, TcpAsyncConnectSendRecv) {
         };
 
         auto client = [&]() -> ft::task_coro<bool> {
-            auto sock = co_await tcp_socket::async_connect(address("127.0.0.1", port));
+            auto sock = co_await tcp_socket::async_connect(address("127.0.0.1", port)).as_expected();
             if (!sock.has_value())
                 co_return false;
 
@@ -82,12 +82,12 @@ TEST_F(NetAsyncTest, TcpAsyncConnectSendRecv) {
 
 TEST_F(NetAsyncTest, TcpAsyncVectored) {
     run_task([&] {
-        auto listener = tcp_listener::bind(address("127.0.0.1", 0));
+        auto listener = tcp_listener::bind(fast_task::as_expected, address("127.0.0.1", 0));
         ASSERT_TRUE(listener.has_value());
         uint16_t port = listener->local_address().port();
 
         auto server = [&]() -> ft::task_coro<std::vector<uint8_t>> {
-            auto conn = co_await listener->async_accept();
+            auto conn = co_await listener->async_accept().as_expected();
             if (!conn.has_value())
                 co_return std::vector<uint8_t>{};
 
@@ -111,7 +111,7 @@ TEST_F(NetAsyncTest, TcpAsyncVectored) {
         };
 
         auto client = [&]() -> ft::task_coro<void> {
-            auto sock = co_await tcp_socket::async_connect(address("127.0.0.1", port));
+            auto sock = co_await tcp_socket::async_connect(address("127.0.0.1", port)).as_expected();
             if (sock.has_value()) {
                 const uint8_t a[] = {1, 2, 3};
                 const uint8_t b[] = {4, 5};
@@ -149,19 +149,19 @@ TEST_F(NetAsyncTest, TcpAsyncVectored) {
 
 TEST_F(NetAsyncTest, TcpSafeSendRecv) {
     run_task([&] {
-        auto listener = tcp_listener::bind(address("127.0.0.1", 0));
+        auto listener = tcp_listener::bind(fast_task::as_expected, address("127.0.0.1", 0));
         ASSERT_TRUE(listener.has_value());
         uint16_t port = listener->local_address().port();
 
         const std::string msg = "safe payload";
 
         auto server = [&]() -> ft::task_coro<std::string> {
-            auto conn = co_await listener->async_accept();
+            auto conn = co_await listener->async_accept().as_expected();
             if (!conn.has_value())
                 co_return std::string{};
 
             std::vector<uint8_t> buf(64, 0);
-            auto res = co_await conn->safe_async_recv(std::span(buf));
+            auto res = co_await conn->async_recv(std::span(buf)).as_expected();
             std::string out;
             if (res.has_value() && *res > 0)
                 out.assign(buf.begin(), buf.begin() + *res);
@@ -171,11 +171,11 @@ TEST_F(NetAsyncTest, TcpSafeSendRecv) {
         };
 
         auto client = [&]() -> ft::task_coro<bool> {
-            auto sock = co_await tcp_socket::async_connect(address("127.0.0.1", port));
+            auto sock = co_await tcp_socket::async_connect(address("127.0.0.1", port)).as_expected();
             if (!sock.has_value())
                 co_return false;
 
-            auto res = co_await sock->safe_async_send(as_bytes(msg));
+            auto res = co_await sock->async_send(as_bytes(msg)).as_expected();
             co_await sock->async_close();
             co_return res.has_value() && *res == static_cast<int32_t>(msg.size());
         };
@@ -201,11 +201,11 @@ TEST_F(NetAsyncTest, TcpSafeSendRecv) {
 
 TEST_F(NetAsyncTest, UdpAsyncSendRecv) {
     run_task([&] {
-        auto server = udp_socket::bind(address("127.0.0.1", 0));
+        auto server = udp_socket::bind(fast_task::as_expected, address("127.0.0.1", 0));
         ASSERT_TRUE(server.has_value());
         uint16_t server_port = server->local_address().port();
 
-        auto client = udp_socket::bind(address("127.0.0.1", 0));
+        auto client = udp_socket::bind(fast_task::as_expected, address("127.0.0.1", 0));
         ASSERT_TRUE(client.has_value());
         uint16_t client_port = client->local_address().port();
 
@@ -246,11 +246,11 @@ TEST_F(NetAsyncTest, UdpAsyncSendRecv) {
 
 TEST_F(NetAsyncTest, UdpPeerAsyncSendRecv) {
     run_task([&] {
-        auto server = udp_socket::bind(address("127.0.0.1", 0));
+        auto server = udp_socket::bind(fast_task::as_expected, address("127.0.0.1", 0));
         ASSERT_TRUE(server.has_value());
         uint16_t server_port = server->local_address().port();
 
-        auto peer = udp_peer::connect(address("127.0.0.1", server_port));
+        auto peer = udp_peer::connect(fast_task::as_expected, address("127.0.0.1", server_port));
         ASSERT_TRUE(peer.has_value());
 
         const std::string msg = "peer ping";
@@ -301,7 +301,7 @@ TEST_F(NetAsyncTest, AsyncResolveLoopback) {
 
 TEST_F(NetAsyncTest, SafeAsyncResolveLoopback) {
     auto resolver = [&]() -> ft::task_coro<bool> {
-        auto res = co_await address::safe_async_resolve("127.0.0.1", "0");
+        auto res = co_await address::async_resolve("127.0.0.1", "0").as_expected();
         co_return res.has_value() && res->is_loopback();
     };
 
@@ -314,7 +314,7 @@ TEST_F(NetAsyncTest, SafeAsyncResolveLoopback) {
 
 TEST_F(NetAsyncTest, TcpConcurrentEchoBurst) {
     run_task([&] {
-        auto listener = tcp_listener::bind(address("127.0.0.1", 0));
+        auto listener = tcp_listener::bind(fast_task::as_expected, address("127.0.0.1", 0));
         ASSERT_TRUE(listener.has_value());
         uint16_t port = listener->local_address().port();
 
@@ -344,7 +344,7 @@ TEST_F(NetAsyncTest, TcpConcurrentEchoBurst) {
             std::vector<ft::task_coro<void>> handlers;
             handlers.reserve(CLIENTS);
             for (int c = 0; c < CLIENTS; ++c) {
-                auto conn = co_await listener->async_accept();
+                auto conn = co_await listener->async_accept().as_expected();
                 if (!conn.has_value())
                     co_return false;
                 auto h = handle_client(std::move(*conn));
@@ -360,7 +360,7 @@ TEST_F(NetAsyncTest, TcpConcurrentEchoBurst) {
         ft::scheduler::start(srv_coro.get_task());
 
         auto run_client = [&](int c) -> ft::task_coro<bool> {
-            auto sock = co_await tcp_socket::async_connect(address("127.0.0.1", port));
+            auto sock = co_await tcp_socket::async_connect(address("127.0.0.1", port)).as_expected();
             if (!sock.has_value())
                 co_return false;
             for (int m = 0; m < MSGS_PER_CLIENT; ++m) {
@@ -427,7 +427,7 @@ TEST_F(NetAsyncTest, TcpConcurrentRecvAndSendSameSocket) {
     }
 
     run_task([&] {
-        auto listener = tcp_listener::bind(address("127.0.0.1", 0));
+        auto listener = tcp_listener::bind(fast_task::as_expected, address("127.0.0.1", 0));
         ASSERT_TRUE(listener.has_value());
         uint16_t port = listener->local_address().port();
 
@@ -438,7 +438,7 @@ TEST_F(NetAsyncTest, TcpConcurrentRecvAndSendSameSocket) {
         auto acceptor = accept_fn();
         ft::scheduler::start(acceptor.get_task());
 
-        auto client_sock = tcp_socket::connect(address("127.0.0.1", port));
+        auto client_sock = tcp_socket::connect(fast_task::as_expected, address("127.0.0.1", port));
         ASSERT_TRUE(client_sock.has_value());
         acceptor->await_task();
         ASSERT_TRUE(server_sock.has_value());
@@ -509,15 +509,15 @@ TEST_F(NetAsyncTest, EnterResolveCancelStateDoesNotHangOrUaf) {
 
 TEST_F(NetAsyncTest, CancelledAsyncRecvAndAcceptDrainCleanlyAcrossMultipleIterations) {
     run_task([&] {
-        auto listener = tcp_listener::bind(address("127.0.0.1", 0));
+        auto listener = tcp_listener::bind(fast_task::as_expected, address("127.0.0.1", 0));
         ASSERT_TRUE(listener.has_value());
         uint16_t port = listener->local_address().port();
 
         for (int iter = 0; iter < 8; ++iter) {
-            auto c_res = tcp_socket::connect(address("127.0.0.1", port));
+            auto c_res = tcp_socket::connect(fast_task::as_expected, address("127.0.0.1", port));
             ASSERT_TRUE(c_res.has_value());
             auto client = std::move(*c_res);
-            auto s_res = listener->accept();
+            auto s_res = listener->accept(fast_task::as_expected);
             ASSERT_TRUE(s_res.has_value());
             auto server = std::move(*s_res);
 
@@ -535,7 +535,7 @@ TEST_F(NetAsyncTest, CancelledAsyncRecvAndAcceptDrainCleanlyAcrossMultipleIterat
 }
 
 TEST_F(NetAsyncTest, OsThreadTcpPingPongIsResponsive) {
-    auto listener = tcp_listener::bind(address("127.0.0.1", 0));
+    auto listener = tcp_listener::bind(fast_task::as_expected, address("127.0.0.1", 0));
     ASSERT_TRUE(listener.has_value());
     const uint16_t port = listener->local_address().port();
 
@@ -544,7 +544,7 @@ TEST_F(NetAsyncTest, OsThreadTcpPingPongIsResponsive) {
     std::atomic<bool> ok{true};
 
     std::thread server_thread([&] {
-        auto srv = listener->accept();
+        auto srv = listener->accept(fast_task::as_expected);
         if (!srv.has_value()) {
             std::cerr << "server accept failed\n";
             ok.store(false, std::memory_order_relaxed);
@@ -576,7 +576,7 @@ TEST_F(NetAsyncTest, OsThreadTcpPingPongIsResponsive) {
         srv->close();
     });
 
-    auto cli = tcp_socket::connect(address("127.0.0.1", port));
+    auto cli = tcp_socket::connect(fast_task::as_expected, address("127.0.0.1", port));
     ASSERT_TRUE(cli.has_value());
     std::vector<uint8_t> tx(kSize, 0xAB);
     std::vector<uint8_t> rx(kSize, 0);
@@ -628,7 +628,7 @@ TEST_F(NetAsyncTest, CrossWorkerTaskCancellationOnWorkerUring) {
     ft::scheduler::worker_pool pool_a(opts);
     ft::scheduler::worker_pool pool_b(opts);
 
-    auto listener = tcp_listener::bind(address("127.0.0.1", 0));
+    auto listener = tcp_listener::bind(fast_task::as_expected, address("127.0.0.1", 0));
     ASSERT_TRUE(listener.has_value());
     const uint16_t port = listener->local_address().port();
 
@@ -671,11 +671,11 @@ TEST_F(NetAsyncTest, CrossWorkerTaskCancellationOnWorkerUring) {
 }
 
 TEST_F(NetAsyncTest, DestroyWorkerPoolWithInFlightAcceptAndRecvMigratesToGlobal) {
-    auto listener = tcp_listener::bind(address("127.0.0.1", 0));
+    auto listener = tcp_listener::bind(fast_task::as_expected, address("127.0.0.1", 0));
     ASSERT_TRUE(listener.has_value());
     const uint16_t port = listener->local_address().port();
 
-    auto peer_listener = tcp_listener::bind(address("127.0.0.1", 0));
+    auto peer_listener = tcp_listener::bind(fast_task::as_expected, address("127.0.0.1", 0));
     ASSERT_TRUE(peer_listener.has_value());
     const uint16_t peer_port = peer_listener->local_address().port();
 
@@ -698,7 +698,7 @@ TEST_F(NetAsyncTest, DestroyWorkerPoolWithInFlightAcceptAndRecvMigratesToGlobal)
 
     auto accept_task = ft::task::create([&] {
         accept_started.store(true, std::memory_order_release);
-        auto conn = listener->accept();
+        auto conn = listener->accept(fast_task::as_expected);
         if (conn.has_value()) {
             accept_ok.store(true, std::memory_order_release);
             conn->close();
@@ -732,7 +732,7 @@ TEST_F(NetAsyncTest, DestroyWorkerPoolWithInFlightAcceptAndRecvMigratesToGlobal)
     }
 
     run_task([&] {
-        auto c = tcp_socket::connect(address("127.0.0.1", port));
+        auto c = tcp_socket::connect(fast_task::as_expected, address("127.0.0.1", port));
         ASSERT_TRUE(c.has_value());
         c->close();
         const std::string msg = "migrated_ok";
@@ -758,7 +758,7 @@ TEST_F(NetAsyncTest, ManualWorkerContextPollAndOsThreadFallbackToTier2) {
     opts.start_with_worker_per_core = false;
     ft::scheduler::worker_pool host_pool(opts);
 
-    auto listener = tcp_listener::bind(address("127.0.0.1", 0));
+    auto listener = tcp_listener::bind(fast_task::as_expected, address("127.0.0.1", 0));
     ASSERT_TRUE(listener.has_value());
     const uint16_t port = listener->local_address().port();
 
@@ -766,7 +766,7 @@ TEST_F(NetAsyncTest, ManualWorkerContextPollAndOsThreadFallbackToTier2) {
     std::string received;
 
     auto echo_task = ft::task::create([&] {
-        auto conn = listener->accept();
+        auto conn = listener->accept(fast_task::as_expected);
         if (conn.has_value()) {
             std::array<uint8_t, 64> buf{};
             const int32_t n = conn->recv(std::span(buf));
@@ -780,7 +780,7 @@ TEST_F(NetAsyncTest, ManualWorkerContextPollAndOsThreadFallbackToTier2) {
 
     std::thread client_thread([port] {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        auto cli = tcp_socket::connect(address("127.0.0.1", port));
+        auto cli = tcp_socket::connect(fast_task::as_expected, address("127.0.0.1", port));
         ASSERT_TRUE(cli.has_value());
         const std::string msg = "tier2_poll_ok";
         EXPECT_EQ(cli->send(as_bytes(msg)), static_cast<int32_t>(msg.size()));
@@ -804,15 +804,20 @@ TEST_F(NetAsyncTest, ManualWorkerContextPollAndOsThreadFallbackToTier2) {
     EXPECT_EQ(received, "tier2_poll_ok");
 }
 
+namespace fast_task::io::testing {
+    FT_API void reset_backend() noexcept;
+}
+
 TEST_F(NetAsyncTest, IoConfigAlreadyInUseAndDedicatedPollingModes) {
     namespace sio = ft::scheduler::io;
+    fast_task::io::testing::reset_backend();
     struct restore_guard {
         ~restore_guard() noexcept {
-            (void)sio::configure(sio::backend::automatic{});
+            fast_task::io::testing::reset_backend();
         }
     } guard;
 
-    auto listener = tcp_listener::bind(address("127.0.0.1", 0));
+    auto listener = tcp_listener::bind(fast_task::as_expected, address("127.0.0.1", 0));
     ASSERT_TRUE(listener.has_value());
     const uint16_t port = listener->local_address().port();
 
@@ -834,11 +839,11 @@ TEST_F(NetAsyncTest, IoConfigAlreadyInUseAndDedicatedPollingModes) {
         std::array<uint8_t, 64> buf{};
         auto dummy = ft::task::create([] {});
         ASSERT_FALSE(srv->enter_recv(dummy, st, bytes_read, std::span(buf)));
-        EXPECT_EQ(sio::configure(sio::backend::disabled{}), sio::c_result::already_in_use);
+        EXPECT_EQ(sio::configure(sio::backend::disabled{}), sio::configure_result::already_in_use);
 #ifndef _WIN32
-        EXPECT_EQ(sio::configure(sio::backend::epoll{}), sio::c_result::already_in_use);
+        EXPECT_EQ(sio::configure(sio::backend::epoll{}), sio::configure_result::already_in_use);
 #else
-        EXPECT_EQ(sio::configure(sio::backend::iocp{}), sio::c_result::already_in_use);
+        EXPECT_EQ(sio::configure(sio::backend::iocp{}), sio::configure_result::already_in_use);
 #endif
         st.release();
     }
@@ -847,15 +852,18 @@ TEST_F(NetAsyncTest, IoConfigAlreadyInUseAndDedicatedPollingModes) {
     srv->close();
     listener->close();
 
+    // Configure-before-first-I/O also rejects reconfiguration after I/O has initialized the reactor.
+    EXPECT_EQ(sio::configure(sio::backend::disabled{}), sio::configure_result::already_in_use);
+
     auto run_echo_check = [] {
-        auto l = tcp_listener::bind(address("127.0.0.1", 0));
+        auto l = tcp_listener::bind(fast_task::as_expected, address("127.0.0.1", 0));
         ASSERT_TRUE(l.has_value());
         const uint16_t p = l->local_address().port();
         const std::string msg = "dedicated_echo";
         std::string got;
         run_task([&] {
             auto server = ft::task::create([&] {
-                auto conn = l->accept();
+                auto conn = l->accept(fast_task::as_expected);
                 ASSERT_TRUE(conn.has_value());
                 std::array<uint8_t, 64> buf{};
                 const int32_t n = conn->recv(std::span(buf));
@@ -864,7 +872,7 @@ TEST_F(NetAsyncTest, IoConfigAlreadyInUseAndDedicatedPollingModes) {
                 conn->close();
             });
             ft::scheduler::start(server);
-            auto c = tcp_socket::connect(address("127.0.0.1", p));
+            auto c = tcp_socket::connect(fast_task::as_expected, address("127.0.0.1", p));
             ASSERT_TRUE(c.has_value());
             EXPECT_EQ(c->send(as_bytes(msg)), static_cast<int32_t>(msg.size()));
             c->close();
@@ -875,37 +883,158 @@ TEST_F(NetAsyncTest, IoConfigAlreadyInUseAndDedicatedPollingModes) {
     };
 
 #ifndef _WIN32
-    auto wait_configure_ok = [](const auto& cfg) {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-        auto rc = sio::configure(cfg);
-        while (rc == sio::c_result::already_in_use && std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::yield();
-            rc = sio::configure(cfg);
-        }
-        return rc;
-    };
     {
+        fast_task::io::testing::reset_backend();
         sio::backend::epoll cfg;
         cfg.polling = sio::polling_mode::dedicated_threads;
         cfg.poller_threads = 1;
-        ASSERT_EQ(wait_configure_ok(cfg), sio::c_result::ok);
+        ASSERT_EQ(sio::configure(cfg), sio::configure_result::ok);
         run_echo_check();
     }
     {
+        fast_task::io::testing::reset_backend();
         sio::backend::io_uring cfg;
         cfg.mode = sio::backend::uring_mode::shared_only;
         cfg.polling = sio::polling_mode::dedicated_threads;
-        const auto rc = wait_configure_ok(cfg);
-        EXPECT_TRUE(rc == sio::c_result::ok || rc == sio::c_result::unsupported_backend);
+        const auto rc = sio::configure(cfg);
+        EXPECT_TRUE(rc == sio::configure_result::ok || rc == sio::configure_result::unsupported_backend);
         run_echo_check();
     }
 #else
     {
+        fast_task::io::testing::reset_backend();
         sio::backend::iocp cfg;
         cfg.polling = sio::polling_mode::dedicated_threads;
         cfg.poller_threads = 1;
-        ASSERT_EQ(sio::configure(cfg), sio::c_result::ok);
+        ASSERT_EQ(sio::configure(cfg), sio::configure_result::ok);
         run_echo_check();
     }
 #endif
+}
+
+TEST_F(NetAsyncTest, TcpConfigDefaultsAndRecvTimeout) {
+    tcp_configuration def{};
+    EXPECT_EQ(def.recv_timeout_ms, 0u);
+    EXPECT_EQ(def.send_timeout_ms, 0u);
+    EXPECT_EQ(def.buffer_size, 0u);
+    EXPECT_EQ(def.connection_timeout_ms, 2000u);
+    EXPECT_TRUE(def.use_fast_open);
+
+    run_task([] {
+        auto listener = tcp_listener::bind(fast_task::as_expected, address("127.0.0.1", 0));
+        ASSERT_TRUE(listener.has_value());
+        const uint16_t port = listener->local_address().port();
+
+        auto server = [&]() -> ft::task_coro<bool> {
+            auto accepted = co_await listener->async_accept().as_expected();
+            if (!accepted.has_value())
+                co_return false;
+            // Hold open without sending so client recv hits timing-wheel deadline.
+            co_await ft::this_task::async_sleep_for(std::chrono::milliseconds(300));
+            auto closed = co_await accepted->async_close().as_expected();
+            co_return closed.has_value();
+        };
+
+        auto client = [&]() -> ft::task_coro<bool> {
+            tcp_configuration cfg{};
+            cfg.recv_timeout_ms = 60;
+            auto sock = co_await tcp_socket::async_connect(address("127.0.0.1", port), cfg).as_expected();
+            if (!sock.has_value())
+                co_return false;
+            std::array<uint8_t, 32> buf{};
+            auto res = co_await sock->async_recv(std::span(buf)).as_expected();
+            (void)co_await sock->async_close().as_expected();
+            if (res.has_value())
+                co_return false;
+#ifdef _WIN32
+            co_return res.error().value() == WSAETIMEDOUT;
+#else
+            co_return res.error().value() == ETIMEDOUT;
+#endif
+        };
+
+        auto srv = server();
+        auto cli = client();
+        ft::scheduler::start(srv.get_task());
+        ft::scheduler::start(cli.get_task());
+        srv->await_task();
+        cli->await_task();
+
+        EXPECT_TRUE(get_coro_result(srv));
+        EXPECT_TRUE(get_coro_result(cli));
+        listener->close();
+    });
+}
+
+TEST_F(NetAsyncTest, ResolveTempStringLifetimeAndErrorReporting) {
+    auto coro = []() -> ft::task_coro<bool> {
+        // Temporary std::string destroyed before suspension (G-03)
+        auto aw = address::async_resolve(std::string("127.0.0.1"), std::string("8080")).as_expected();
+        auto ok = co_await aw;
+        if (!ok.has_value() || !ok->is_loopback() || ok->port() != 8080u)
+            co_return false;
+
+        // Invalid family filter for IPv4 literal must fail with error code, not silent empty address (C-07)
+        auto mismatch = co_await address::async_resolve(
+            "127.0.0.1", "8080", address::family::ipv6
+        ).as_expected();
+        if (mismatch.has_value() || !mismatch.error())
+            co_return false;
+
+        bool threw = false;
+        try {
+            (void)co_await address::async_resolve("127.0.0.1", "8080", address::family::ipv6);
+        } catch (const std::system_error& ex) {
+            threw = static_cast<bool>(ex.code());
+        }
+        co_return threw;
+    };
+
+    auto c = coro();
+    ft::scheduler::start(c.get_task());
+    c->await_task();
+    EXPECT_TRUE(get_coro_result(c));
+}
+
+TEST_F(NetAsyncTest, AwaiterWithTimeoutAndAsExpectedModifiers) {
+    using namespace std::chrono_literals;
+    run_task([] {
+        tcp_configuration cfg{};
+        cfg.disable_delay = true;
+
+        auto listener = tcp_listener::bind(address("127.0.0.1", 0), cfg);
+        const uint16_t port = listener.local_address().port();
+
+        auto server = [](tcp_listener& l) -> ft::task_coro<bool> {
+            auto conn = co_await l.async_accept();
+            // Sleep longer than client recv .with_timeout(40ms), then close cleanly.
+            co_await ft::this_task::async_sleep_for(120ms);
+            co_await conn.async_close();
+            co_return true;
+        }(listener);
+
+        auto client = [](uint16_t p, tcp_configuration c) -> ft::task_coro<bool> {
+            auto sock = co_await tcp_socket::async_connect(address("127.0.0.1", p), c);
+            std::array<uint8_t, 16> buf{};
+
+            // Awaiter-level .with_timeout() must return std::nullopt on expiry without throwing.
+            auto timed = co_await sock.async_recv(std::span(buf)).with_timeout(40ms);
+            if (timed.has_value())
+                co_return false;
+
+            // Combining .with_timeout().as_expected() also preserves expected<optional<T>, error_code>.
+            auto timed_exp = co_await sock.async_recv(std::span(buf)).with_deadline(fast_task::clock::now() - 1ms).as_expected();
+            if (!timed_exp.has_value() || timed_exp->has_value())
+                co_return false;
+
+            co_await sock.async_close();
+            co_return true;
+        }(port, cfg);
+
+        ft::scheduler::start(server.get_task());
+        ft::scheduler::start(client.get_task());
+        EXPECT_TRUE(server.sync_get());
+        EXPECT_TRUE(client.sync_get());
+        listener.close();
+    });
 }

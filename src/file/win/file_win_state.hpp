@@ -31,6 +31,7 @@
 #include <tasks/core/execution/task_access.hpp>
 #include <tasks/core/execution/worker.hpp>
 #include <tasks/core/notify/driver.hpp>
+#include <tasks/core/notify/io_deadline.hpp>
 #include <tasks/core/pool/router.hpp>
 #include <tasks/core/runtime/allocators.hpp>
 #include <tasks/core/runtime/runtime.hpp>
@@ -87,8 +88,34 @@ namespace fast_task::file {
         std::atomic<void*> handle{nullptr};
         std::atomic<uint64_t> state{0}; // (pending_ops << 1) | close_bit
         std::atomic<uint32_t> refs{1};
+        std::atomic<uint64_t> write_pointer{0};
+        std::atomic<uint64_t> read_pointer{0};
+        uint64_t iocp_epoch = 0;
+        pointer_mode pmode = pointer_mode::combined;
         wait_word pending_wait;
         bool skip_iocp_on_success = false;
+
+        void advance_read(uint64_t delta) noexcept {
+            if (delta == 0)
+                return;
+            if (pmode == pointer_mode::separated) {
+                read_pointer.fetch_add(delta, std::memory_order_acq_rel);
+            } else {
+                const uint64_t next = read_pointer.fetch_add(delta, std::memory_order_acq_rel) + delta;
+                write_pointer.store(next, std::memory_order_release);
+            }
+        }
+
+        void advance_write(uint64_t delta) noexcept {
+            if (delta == 0)
+                return;
+            if (pmode == pointer_mode::separated) {
+                write_pointer.fetch_add(delta, std::memory_order_acq_rel);
+            } else {
+                const uint64_t next = write_pointer.fetch_add(delta, std::memory_order_acq_rel) + delta;
+                read_pointer.store(next, std::memory_order_release);
+            }
+        }
 
         void add_ref() noexcept {
             refs.fetch_add(1, std::memory_order_relaxed);
@@ -164,10 +191,11 @@ namespace fast_task::file {
         bool is_read = false;
         bool required_full = false;
         bool owning_buf = false;
+        bool advance_cursor = false;
         io_errors error = io_errors::no_error;
 
         static void iocp_callback([[maybe_unused]] void*, io::io_request* overlapped, unsigned long dwBytesTransferred) noexcept;
-        File_(file_pending_state* ps, void* h, const char* buf, uint32_t size, uint64_t off, bool read_op, bool req_full, bool own_buf);
+        File_(file_pending_state* ps, void* h, const char* buf, uint32_t size, uint64_t off, bool read_op, bool req_full, bool own_buf, bool adv_cursor);
 
         template <typename... Args>
         static File_* make_pooled(Args&&... args) {
@@ -192,16 +220,18 @@ namespace fast_task::file {
     public:
         ~File_() noexcept;
 
-        static File_* command_read_owned(file_pending_state* ps, void* h, uint32_t size, uint64_t off, bool req_full);
-        static File_* command_read_borrowed(file_pending_state* ps, void* h, uint8_t* buf, uint32_t size, uint64_t off, bool req_full);
-        static File_* command_write_borrowed(file_pending_state* ps, void* h, const uint8_t* buf, uint32_t size, uint64_t off);
+        static File_* command_read_owned(file_pending_state* ps, void* h, uint32_t size, uint64_t off, bool req_full, bool adv_cursor = false);
+        static File_* command_read_borrowed(file_pending_state* ps, void* h, uint8_t* buf, uint32_t size, uint64_t off, bool req_full, bool adv_cursor = false);
+        static File_* command_write_borrowed(file_pending_state* ps, void* h, const uint8_t* buf, uint32_t size, uint64_t off, bool adv_cursor = false);
 
         void add_ref() noexcept;
         void release_ref() noexcept;
+        bool owns_buffer() const noexcept { return owning_buf; }
         void set_on_done(on_done_fn cb, void* ctx) noexcept;
         void* take_on_done_ctx() noexcept;
         void start(bool already_begun = false);
         void cancel() noexcept;
+        void cancel_and_drain() noexcept;
         bool is_done() const noexcept;
         io_errors get_error_raw() const noexcept;
         uint32_t bytes_transferred() const noexcept;
@@ -213,38 +243,10 @@ namespace fast_task::file {
         bool enter_cancel(const task& t, enter_state& state) noexcept;
     };
 
-    // Stack-allocated synchronous file operation (zero heap, zero pool, zero task_object).
-    struct FT_API_LOCAL sync_file_op final : io::io_request {
-        task awaiting_task;
-        io::detail::win_native_waiter* waiter = nullptr;
-        file_pending_state* pending_state = nullptr;
-        void* handle = nullptr;
-        char* buffer = nullptr;
-        uint64_t offset = 0;
-        uint32_t buffer_size = 0;
-        uint32_t fullifed_bytes = 0;
-        bool is_read = false;
-        bool required_full = false;
-        bool has_pending_op = false;
-        io_errors error = io_errors::no_error;
-        std::atomic<bool> in_flight{false};
-        std::atomic<bool> cancelled_by_dtor{false};
-
-        static void cb([[maybe_unused]] void*, io::io_request* overlapped, unsigned long dwBytesTransferred) noexcept;
-        sync_file_op(file_pending_state* ps, void* h, char* buf, uint32_t size, uint64_t off, bool read_op, bool req_full) noexcept;
-        ~sync_file_op() noexcept;
-
-        void finish(io_errors err) noexcept;
-        void resubmit() noexcept;
-        void handle_progress(uint32_t len) noexcept;
-        void handle_win_error(DWORD err, uint32_t len) noexcept;
-        void handle_status(NTSTATUS st, uint32_t len) noexcept;
-        uint32_t run();
-    };
-
     // Strict zero-alloc async state embedded directly inside opaque_file_state.
     struct FT_API_LOCAL file_enter_state final : io::io_request {
         task awaiting_task;
+        io::detail::win_native_waiter* waiter = nullptr;
         file_pending_state* pending_state = nullptr;
         void* handle = nullptr;
         uint32_t* out_bytes = nullptr;
@@ -255,12 +257,15 @@ namespace fast_task::file {
         bool is_read = false;
         bool required_full = false;
         bool has_pending_op = false;
+        bool advance_cursor = false;
         io_errors error = io_errors::no_error;
+        io_deadline_node* awaiter_deadline = nullptr;
+        bool awaiter_timed_out = false;
         std::atomic<bool> in_flight{false};
         std::atomic<bool> cancelled_by_dtor{false};
 
         static void cb([[maybe_unused]] void*, io::io_request* overlapped, unsigned long dwBytesTransferred) noexcept;
-        file_enter_state(file_pending_state* ps, void* h, char* buf, uint32_t size, uint64_t off, bool read_op, bool req_full, uint32_t* out_b) noexcept;
+        file_enter_state(file_pending_state* ps, void* h, char* buf, uint32_t size, uint64_t off, bool read_op, bool req_full, uint32_t* out_b, bool adv_cursor = false, io::detail::win_native_waiter* w = nullptr) noexcept;
         ~file_enter_state() noexcept;
 
         void finish(io_errors err) noexcept;

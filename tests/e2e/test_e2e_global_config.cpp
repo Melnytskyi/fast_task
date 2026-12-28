@@ -140,7 +140,7 @@ TEST(GlobalConfigE2E, ConfigureGlobalForcesAllowDriverPollingTrue) {
     });
     auto t_dt = fast_task::task::create([&] {
         fast_task::deadline_timer dt(20ms);
-        if (dt.wait() == fast_task::deadline_timer::status::timeouted)
+        if (dt.wait() == fast_task::deadline_timer::status::timed_out)
             timer_ok.fetch_add(1, std::memory_order_relaxed);
     });
     auto t_sched = fast_task::task::create([&] {

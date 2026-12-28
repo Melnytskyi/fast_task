@@ -165,7 +165,7 @@ namespace {
     }
 
     fast_task::task_coro<bool> tcp_echo_client_coro(uint16_t port, int client_id, int msgs) {
-        auto sk = co_await fn::tcp_socket::async_connect(fn::address("127.0.0.1", port));
+        auto sk = co_await fn::tcp_socket::async_connect(fn::address("127.0.0.1", port)).as_expected();
         if (!sk.has_value())
             co_return false;
         for (int m = 0; m < msgs; ++m) {
@@ -219,7 +219,7 @@ namespace {
     }
 
     fast_task::task_coro<bool> stw_tcp_pair_client_coro(uint16_t port, int idx) {
-        auto sk = co_await fn::tcp_socket::async_connect(fn::address("127.0.0.1", port));
+        auto sk = co_await fn::tcp_socket::async_connect(fn::address("127.0.0.1", port)).as_expected();
         if (!sk.has_value())
             co_return false;
         const std::string msg = "PAIR_" + std::to_string(idx);
@@ -252,7 +252,7 @@ namespace {
         }
 
         fast_task::deadline_timer dt(1ms);
-        if (co_await dt.async_wait() != fast_task::deadline_timer::status::timeouted)
+        if (co_await dt.async_wait() != fast_task::deadline_timer::status::timed_out)
             co_return false;
 
         co_await fast_task::this_task::async_switch_to(compute_pool);
@@ -288,7 +288,7 @@ namespace {
         }
         co_await conn.async_close();
 
-        auto hb_tx = fn::udp_socket::bind(fn::address("127.0.0.1", 0));
+        auto hb_tx = fn::udp_socket::bind(fast_task::as_expected, fn::address("127.0.0.1", 0));
         if (!hb_tx.has_value())
             co_return false;
         const std::string hb = "HB:" + std::to_string(idx) + ":" + std::to_string(checksum);
@@ -298,7 +298,7 @@ namespace {
     }
 
     fast_task::task_coro<bool> s7_client_coro(uint16_t tcp_port, std::vector<uint8_t> raw) {
-        auto sk = co_await fn::tcp_socket::async_connect(fn::address("127.0.0.1", tcp_port));
+        auto sk = co_await fn::tcp_socket::async_connect(fn::address("127.0.0.1", tcp_port)).as_expected();
         if (!sk.has_value())
             co_return false;
 
@@ -376,7 +376,7 @@ TEST(IOFallbackT1, FileSyncAndAsyncRoundTrip) {
         if (std::string(rd_at.begin(), rd_at.end()) != rep)
             co_return false;
 
-        auto safe = co_await fh.safe_async_read_at(0, static_cast<uint32_t>(base.size()));
+        auto safe = co_await fh.async_read_at(0, static_cast<uint32_t>(base.size())).as_expected();
         if (!safe.has_value())
             co_return false;
         const std::string full(safe->begin(), safe->end());
@@ -459,13 +459,13 @@ TEST(IOFallbackT1, TcpLoopbackAsyncConnectAcceptVectoredAndShutdown) {
     auto pool = worker_pool::create(make_io_pool_opts(2, true, false, true));
     ASSERT_TRUE(wait_workers(pool, 2));
 
-    auto listener = fn::tcp_listener::bind(fn::address("127.0.0.1", 0));
+    auto listener = fn::tcp_listener::bind(fast_task::as_expected, fn::address("127.0.0.1", 0));
     ASSERT_TRUE(listener.has_value());
     const uint16_t port = listener->local_address().port();
     ASSERT_GT(port, 0u);
 
     auto make_server = [&]() -> fast_task::task_coro<bool> {
-        auto conn = co_await listener->async_accept();
+        auto conn = co_await listener->async_accept().as_expected();
         if (!conn.has_value() || !conn->remote_address().is_loopback())
             co_return false;
 
@@ -485,18 +485,18 @@ TEST(IOFallbackT1, TcpLoopbackAsyncConnectAcceptVectoredAndShutdown) {
             co_return false;
 
         const std::string reply = "REPLY!";
-        auto sres = co_await conn->safe_async_send(as_bytes(reply));
+        auto sres = co_await conn->async_send(as_bytes(reply)).as_expected();
         if (!sres.has_value() || *sres != static_cast<int32_t>(reply.size()))
             co_return false;
 
         std::array<uint8_t, 16> eof_buf{};
-        auto eof_res = co_await conn->safe_async_recv(std::span<uint8_t>(eof_buf));
+        auto eof_res = co_await conn->async_recv(std::span<uint8_t>(eof_buf)).as_expected();
         co_await conn->async_close();
         co_return eof_res.has_value() && *eof_res == 0;
     };
 
     auto make_client = [&]() -> fast_task::task_coro<bool> {
-        auto sock = co_await fn::tcp_socket::async_connect(fn::address("127.0.0.1", port));
+        auto sock = co_await fn::tcp_socket::async_connect(fn::address("127.0.0.1", port)).as_expected();
         if (!sock.has_value())
             co_return false;
 
@@ -514,9 +514,9 @@ TEST(IOFallbackT1, TcpLoopbackAsyncConnectAcceptVectoredAndShutdown) {
         std::array<uint8_t, 6> reply{};
         size_t off = 0;
         while (off < reply.size()) {
-            auto rres = co_await sock->safe_async_recv(
+            auto rres = co_await sock->async_recv(
                 std::span<uint8_t>{reply.data() + off, reply.size() - off}
-            );
+            ).as_expected();
             if (!rres.has_value() || *rres <= 0)
                 co_return false;
             off += static_cast<size_t>(*rres);
@@ -559,14 +559,14 @@ TEST(IOFallbackT1, TcpSendFileSmallPayload) {
         fh.close();
     });
 
-    auto listener = fn::tcp_listener::bind(fn::address("127.0.0.1", 0));
+    auto listener = fn::tcp_listener::bind(fast_task::as_expected, fn::address("127.0.0.1", 0));
     ASSERT_TRUE(listener.has_value());
     const uint16_t port = listener->local_address().port();
 
     // Part A: send_file(file_handle&, 8192, 0, 0)
     {
         auto make_server = [&]() -> fast_task::task_coro<std::vector<uint8_t>> {
-            auto conn = co_await listener->async_accept();
+            auto conn = co_await listener->async_accept().as_expected();
             std::vector<uint8_t> out;
             if (!conn.has_value())
                 co_return out;
@@ -584,7 +584,7 @@ TEST(IOFallbackT1, TcpSendFileSmallPayload) {
 
         auto make_client = [&]() -> fast_task::task_coro<int32_t> {
             auto fh = ff::file_handle::open(guard.path, ff::open_mode::read, ff::on_open_action::open_exists);
-            auto sock = co_await fn::tcp_socket::async_connect(fn::address("127.0.0.1", port));
+            auto sock = co_await fn::tcp_socket::async_connect(fn::address("127.0.0.1", port)).as_expected();
             if (!fh.is_open() || !sock.has_value())
                 co_return -1;
             int32_t sent = co_await sock->async_send_file(fh, static_cast<uint32_t>(kFileSize), 0, 0);
@@ -610,7 +610,7 @@ TEST(IOFallbackT1, TcpSendFileSmallPayload) {
         const std::string path_str = guard.path.string();
 
         auto make_server = [&]() -> fast_task::task_coro<std::vector<uint8_t>> {
-            auto conn = co_await listener->async_accept();
+            auto conn = co_await listener->async_accept().as_expected();
             std::vector<uint8_t> out;
             if (!conn.has_value())
                 co_return out;
@@ -627,7 +627,7 @@ TEST(IOFallbackT1, TcpSendFileSmallPayload) {
         };
 
         auto make_client = [&]() -> fast_task::task_coro<int32_t> {
-            auto sock = co_await fn::tcp_socket::async_connect(fn::address("127.0.0.1", port));
+            auto sock = co_await fn::tcp_socket::async_connect(fn::address("127.0.0.1", port)).as_expected();
             if (!sock.has_value())
                 co_return -1;
             int32_t sent = co_await sock->async_send_file(path_str.c_str(), path_str.size(), kSliceLen, kOffset, 0);
@@ -657,8 +657,8 @@ TEST(IOFallbackT1, UdpSocketAndUdpPeerDatagramLoopback) {
     ASSERT_TRUE(wait_workers(pool, 2));
 
     auto make_coro = []() -> fast_task::task_coro<bool> {
-        auto server = fn::udp_socket::bind(fn::address("127.0.0.1", 0));
-        auto client = fn::udp_socket::bind(fn::address("127.0.0.1", 0));
+        auto server = fn::udp_socket::bind(fast_task::as_expected, fn::address("127.0.0.1", 0));
+        auto client = fn::udp_socket::bind(fast_task::as_expected, fn::address("127.0.0.1", 0));
         if (!server.has_value() || !client.has_value())
             co_return false;
 
@@ -692,7 +692,7 @@ TEST(IOFallbackT1, UdpSocketAndUdpPeerDatagramLoopback) {
         if (rv1[0] != 'V' || rv1[1] != 'E' || rv2[0] != 'C' || rv2[1] != 'T')
             co_return false;
 
-        auto peer = fn::udp_peer::connect(fn::address("127.0.0.1", srv_port));
+        auto peer = fn::udp_peer::connect(fast_task::as_expected, fn::address("127.0.0.1", srv_port));
         if (!peer.has_value())
             co_return false;
 
@@ -710,7 +710,7 @@ TEST(IOFallbackT1, UdpSocketAndUdpPeerDatagramLoopback) {
             co_return false;
 
         std::array<uint8_t, 32> pbuf{};
-        auto safe_ack = co_await peer->safe_async_recv(std::span<uint8_t>(pbuf));
+        auto safe_ack = co_await peer->async_recv(std::span<uint8_t>(pbuf)).as_expected();
         if (!safe_ack.has_value() || *safe_ack != pack.size())
             co_return false;
         if (std::string(reinterpret_cast<char*>(pbuf.data()), *safe_ack) != pack)
@@ -745,7 +745,7 @@ TEST(IOFallbackT1, AsyncDnsResolveAndAtomicFileStreams) {
         if (!addr.is_loopback() || addr.port() != 8080u)
             co_return false;
 
-        auto safe_addr = co_await fn::address::safe_async_resolve("localhost", "0", 9090);
+        auto safe_addr = co_await fn::address::async_resolve("localhost", "0", 9090).as_expected();
         if (!safe_addr.has_value() || !safe_addr->is_loopback() || safe_addr->port() != 9090u)
             co_return false;
 
@@ -792,11 +792,11 @@ TEST(IOFallbackT2, FileOpenErrorsClosedHandleAndDeleteOnClose) {
     ASSERT_TRUE(wait_workers(pool, 2));
 
     run_on_pool(pool, [&] {
-        auto missing = ff::file_handle::open(missing_guard.path, ff::open_mode::read, ff::on_open_action::open_exists);
-        EXPECT_FALSE(missing.is_open());
+        auto missing = ff::file_handle::open(fast_task::as_expected, missing_guard.path, ff::open_mode::read, ff::on_open_action::open_exists);
+        EXPECT_FALSE(missing.has_value());
 
         EXPECT_THROW(
-            (void)ff::file_handle::open_throws(missing_guard.path, ff::open_mode::read, ff::on_open_action::open_exists),
+            (void)ff::file_handle::open(missing_guard.path, ff::open_mode::read, ff::on_open_action::open_exists),
             std::runtime_error
         );
 
@@ -805,8 +805,8 @@ TEST(IOFallbackT2, FileOpenErrorsClosedHandleAndDeleteOnClose) {
             ASSERT_TRUE(created.is_open());
             created.close();
         }
-        auto dup = ff::file_handle::open(create_guard.path, ff::open_mode::write, ff::on_open_action::create_new);
-        EXPECT_FALSE(dup.is_open());
+        auto dup = ff::file_handle::open(fast_task::as_expected, create_guard.path, ff::open_mode::write, ff::on_open_action::create_new);
+        EXPECT_FALSE(dup.has_value());
 
         ff::file_handle closed_fh;
         uint8_t byte = 0;
@@ -856,13 +856,13 @@ TEST(IOFallbackT2, FileSafeAsyncReadFixedEofAndZeroByteOps) {
         if (!fh.seek_pos(0, ff::pointer_offset::begin))
             co_return false;
 
-        auto fixed_res = co_await fh.safe_async_read_fixed(64);
+        auto fixed_res = co_await fh.async_read_fixed(64).as_expected();
         if (fixed_res.has_value() || fixed_res.error() != ff::io_errors::eof)
             co_return false;
 
         if (!fh.seek_pos(0, ff::pointer_offset::begin))
             co_return false;
-        auto var_res = co_await fh.safe_async_read(64);
+        auto var_res = co_await fh.async_read(64).as_expected();
         if (!var_res.has_value())
             co_return false;
 
@@ -902,20 +902,19 @@ TEST(IOFallbackT2, FileIoOperationCancelAndTimedWait) {
         }
 
         const std::string msg = "TIMED_READ_DATA";
-        auto wtimed = co_await fh.async_write_at_for(
+        auto wtimed = co_await fh.async_write_at(
             0,
             reinterpret_cast<const uint8_t*>(msg.data()),
-            static_cast<uint32_t>(msg.size()),
-            500ms
-        );
+            static_cast<uint32_t>(msg.size())
+        ).with_timeout(500ms);
         if (!wtimed)
             co_return false;
 
-        auto rtimed = co_await fh.async_read_at_for(0, static_cast<uint32_t>(msg.size()), 500ms);
+        auto rtimed = co_await fh.async_read_at(0, static_cast<uint32_t>(msg.size())).with_timeout(500ms);
         if (!rtimed.has_value() || std::string(rtimed->begin(), rtimed->end()) != msg)
             co_return false;
 
-        auto stime = co_await fh.safe_async_read_at_for(0, static_cast<uint32_t>(msg.size()), 500ms);
+        auto stime = co_await fh.async_read_at(0, static_cast<uint32_t>(msg.size())).with_timeout(500ms).as_expected();
         if (!stime.has_value() || !stime->has_value())
             co_return false;
 
@@ -935,21 +934,21 @@ TEST(IOFallbackT2, TcpConnectRefusedPeerCloseAndReset) {
     auto pool = worker_pool::create(make_io_pool_opts(2, true, false, true));
     ASSERT_TRUE(wait_workers(pool, 2));
 
-    // 1) Connect to a closed port -> std::nullopt
+    // 1) Connect to a closed port -> !has_value()
     {
         uint16_t closed_port = 0;
         {
             auto tmp_listener = fn::tcp_listener::bind(fn::address("127.0.0.1", 0));
-            ASSERT_TRUE(tmp_listener.has_value());
-            closed_port = tmp_listener->local_address().port();
-            tmp_listener->close();
-            EXPECT_FALSE(tmp_listener->is_open());
+            ASSERT_TRUE(tmp_listener.is_open());
+            closed_port = tmp_listener.local_address().port();
+            tmp_listener.close();
+            EXPECT_FALSE(tmp_listener.is_open());
         }
 
         auto make_refused = [&]() -> fast_task::task_coro<bool> {
             fn::tcp_configuration cfg{};
             cfg.connection_timeout_ms = 500;
-            auto sock = co_await fn::tcp_socket::async_connect(fn::address("127.0.0.1", closed_port), cfg);
+            auto sock = co_await fn::tcp_socket::async_connect(fn::address("127.0.0.1", closed_port), cfg).as_expected();
             co_return !sock.has_value();
         };
         auto refused_coro = make_refused();
@@ -958,34 +957,34 @@ TEST(IOFallbackT2, TcpConnectRefusedPeerCloseAndReset) {
 
     // 2) Peer close -> clean EOF/error without SIGPIPE; async_reset() -> !is_open()
     {
-        auto listener = fn::tcp_listener::bind(fn::address("127.0.0.1", 0));
+        auto listener = fn::tcp_listener::bind(fast_task::as_expected, fn::address("127.0.0.1", 0));
         ASSERT_TRUE(listener.has_value());
         const uint16_t port = listener->local_address().port();
 
         auto make_srv = [&]() -> fast_task::task_coro<void> {
-            auto c1 = co_await listener->async_accept();
+            auto c1 = co_await listener->async_accept().as_expected();
             if (c1.has_value())
                 co_await c1->async_close();
 
-            auto c2 = co_await listener->async_accept();
+            auto c2 = co_await listener->async_accept().as_expected();
             if (c2.has_value()) {
                 std::array<uint8_t, 16> tmp{};
-                (void)co_await c2->safe_async_recv(std::span<uint8_t>(tmp));
+                (void)co_await c2->async_recv(std::span<uint8_t>(tmp)).as_expected();
                 co_await c2->async_close();
             }
         };
 
         auto make_cli = [&]() -> fast_task::task_coro<bool> {
-            auto s1 = co_await fn::tcp_socket::async_connect(fn::address("127.0.0.1", port));
+            auto s1 = co_await fn::tcp_socket::async_connect(fn::address("127.0.0.1", port)).as_expected();
             if (!s1.has_value())
                 co_return false;
 
             std::array<uint8_t, 16> buf{};
-            auto r1 = co_await s1->safe_async_recv(std::span<uint8_t>(buf));
+            auto r1 = co_await s1->async_recv(std::span<uint8_t>(buf)).as_expected();
             const bool peer_eof_ok = (!r1.has_value() || *r1 == 0);
             co_await s1->async_close();
 
-            auto s2 = co_await fn::tcp_socket::async_connect(fn::address("127.0.0.1", port));
+            auto s2 = co_await fn::tcp_socket::async_connect(fn::address("127.0.0.1", port)).as_expected();
             if (!s2.has_value())
                 co_return false;
             co_await s2->async_reset();
@@ -1014,13 +1013,13 @@ TEST(IOFallbackT2, SocketDestructorFdReuseAndListenerClose) {
     ASSERT_TRUE(wait_workers(pool, 2));
 
     run_on_pool(pool, [&] {
-        auto listener = fn::tcp_listener::bind(fn::address("127.0.0.1", 0));
+        auto listener = fn::tcp_listener::bind(fast_task::as_expected, fn::address("127.0.0.1", 0));
         ASSERT_TRUE(listener.has_value());
         const uint16_t port = listener->local_address().port();
 
         std::atomic<bool> stop_c1{false};
         auto c1_task = fast_task::task::create([&] {
-            auto s = fn::tcp_socket::connect(fn::address("127.0.0.1", port));
+            auto s = fn::tcp_socket::connect(fast_task::as_expected, fn::address("127.0.0.1", port));
             if (s.has_value()) {
                 while (!stop_c1.load(std::memory_order_acquire))
                     fast_task::this_task::sleep_for(2ms);
@@ -1029,7 +1028,7 @@ TEST(IOFallbackT2, SocketDestructorFdReuseAndListenerClose) {
         });
         pool.post(c1_task);
 
-        auto s1 = listener->accept();
+        std::optional<fn::tcp_socket> s1 = listener->accept();
         ASSERT_TRUE(s1.has_value());
 
         fn::opaque_network_state st_old;
@@ -1042,7 +1041,7 @@ TEST(IOFallbackT2, SocketDestructorFdReuseAndListenerClose) {
 
         std::atomic<bool> send_now{false};
         auto c2_task = fast_task::task::create([&] {
-            auto s2_cli = fn::tcp_socket::connect(fn::address("127.0.0.1", port));
+            auto s2_cli = fn::tcp_socket::connect(fast_task::as_expected, fn::address("127.0.0.1", port));
             ASSERT_TRUE(s2_cli.has_value());
             while (!send_now.load(std::memory_order_acquire))
                 fast_task::this_task::sleep_for(1ms);
@@ -1056,7 +1055,7 @@ TEST(IOFallbackT2, SocketDestructorFdReuseAndListenerClose) {
 
         // Destroy s1 without explicit close() while st_old still outlives it.
         s1.reset();
-        auto s2 = listener->accept();
+        auto s2 = listener->accept(fast_task::as_expected);
         ASSERT_TRUE(s2.has_value());
         send_now.store(true, std::memory_order_release);
 
@@ -1096,7 +1095,7 @@ TEST(IOFallbackT2, FullDuplexTcpAndConcurrentUdpSameSocket) {
             s2c[i] = static_cast<uint8_t>((i * 5 + 3) & 0xFF);
         }
 
-        auto listener = fn::tcp_listener::bind(fn::address("127.0.0.1", 0));
+        auto listener = fn::tcp_listener::bind(fast_task::as_expected, fn::address("127.0.0.1", 0));
         ASSERT_TRUE(listener.has_value());
         const uint16_t port = listener->local_address().port();
 
@@ -1165,8 +1164,8 @@ TEST(IOFallbackT2, FullDuplexTcpAndConcurrentUdpSameSocket) {
 
     // Part B: Simultaneous UDP recv + send on the same udp_socket
     {
-        auto sock_a = fn::udp_socket::bind(fn::address("127.0.0.1", 0));
-        auto sock_b = fn::udp_socket::bind(fn::address("127.0.0.1", 0));
+        auto sock_a = fn::udp_socket::bind(fast_task::as_expected, fn::address("127.0.0.1", 0));
+        auto sock_b = fn::udp_socket::bind(fast_task::as_expected, fn::address("127.0.0.1", 0));
         ASSERT_TRUE(sock_a.has_value());
         ASSERT_TRUE(sock_b.has_value());
         const uint16_t port_a = sock_a->local_address().port();
@@ -1255,7 +1254,7 @@ TEST(IOFallbackT3, IoAcrossPoolStrategiesFixedAndCountersMatrix) {
                 }
 
                 // Concurrent TCP echo burst (4 clients x 8 messages)
-                auto listener = fn::tcp_listener::bind(fn::address("127.0.0.1", 0));
+                auto listener = fn::tcp_listener::bind(fast_task::as_expected, fn::address("127.0.0.1", 0));
                 ASSERT_TRUE(listener.has_value());
                 const uint16_t port = listener->local_address().port();
                 constexpr int kClients = 4;
@@ -1265,7 +1264,7 @@ TEST(IOFallbackT3, IoAcrossPoolStrategiesFixedAndCountersMatrix) {
                     std::vector<fast_task::task_coro<void>> handlers;
                     handlers.reserve(kClients);
                     for (int c = 0; c < kClients; ++c) {
-                        auto conn = co_await listener->async_accept();
+                        auto conn = co_await listener->async_accept().as_expected();
                         if (!conn.has_value())
                             co_return false;
                         handlers.push_back(tcp_echo_handler_coro(std::move(*conn)));
@@ -1320,13 +1319,13 @@ TEST(IOFallbackT3, DriverDisabledComputePoolCoexistsWithDriverEnabledIoPool) {
     ASSERT_TRUE(wait_workers(compute_pool, 2));
     ASSERT_TRUE(wait_workers(io_pool, 2));
 
-    auto listener = fn::tcp_listener::bind(fn::address("127.0.0.1", 0));
+    auto listener = fn::tcp_listener::bind(fast_task::as_expected, fn::address("127.0.0.1", 0));
     ASSERT_TRUE(listener.has_value());
     const uint16_t port = listener->local_address().port();
 
     auto make_echo_srv = [&]() -> fast_task::task_coro<bool> {
         for (int i = 0; i < 2; ++i) {
-            auto conn = co_await listener->async_accept();
+            auto conn = co_await listener->async_accept().as_expected();
             if (!conn.has_value())
                 co_return false;
             std::array<uint8_t, 16> buf{};
@@ -1350,7 +1349,7 @@ TEST(IOFallbackT3, DriverDisabledComputePoolCoexistsWithDriverEnabledIoPool) {
         co_await fh.async_write(reinterpret_cast<const uint8_t*>(data.data()), static_cast<uint32_t>(data.size()));
         fh.close();
 
-        auto sk = co_await fn::tcp_socket::async_connect(fn::address("127.0.0.1", port));
+        auto sk = co_await fn::tcp_socket::async_connect(fn::address("127.0.0.1", port)).as_expected();
         if (!sk.has_value())
             co_return false;
         co_await sk->async_send(as_bytes(data));
@@ -1366,7 +1365,7 @@ TEST(IOFallbackT3, DriverDisabledComputePoolCoexistsWithDriverEnabledIoPool) {
 
     auto make_direct_task = [&]() -> fast_task::task_coro<bool> {
         const std::string data = "DIRECT";
-        auto sk = co_await fn::tcp_socket::async_connect(fn::address("127.0.0.1", port));
+        auto sk = co_await fn::tcp_socket::async_connect(fn::address("127.0.0.1", port)).as_expected();
         if (!sk.has_value())
             co_return false;
         co_await sk->async_send(as_bytes(data));
@@ -1423,7 +1422,7 @@ TEST(IOFallbackT3, HostWorkerContextWithAllowDriverPollingDrivesTcpAndFileIo) {
     auto pool = worker_pool::create(make_io_pool_opts(0, true, false, true));
     EXPECT_EQ(pool.stats().active_workers, 0u);
 
-    auto listener = fn::tcp_listener::bind(fn::address("127.0.0.1", 0));
+    auto listener = fn::tcp_listener::bind(fast_task::as_expected, fn::address("127.0.0.1", 0));
     ASSERT_TRUE(listener.has_value());
     const uint16_t port = listener->local_address().port();
 
@@ -1437,7 +1436,7 @@ TEST(IOFallbackT3, HostWorkerContextWithAllowDriverPollingDrivesTcpAndFileIo) {
         pool.join_pool(ctx);
 
         auto make_srv = [&]() -> fast_task::task_coro<bool> {
-            auto conn = co_await listener->async_accept();
+            auto conn = co_await listener->async_accept().as_expected();
             if (!conn.has_value())
                 co_return false;
             std::array<uint8_t, 16> buf{};
@@ -1460,7 +1459,7 @@ TEST(IOFallbackT3, HostWorkerContextWithAllowDriverPollingDrivesTcpAndFileIo) {
             if (std::string(fback.begin(), fback.end()) != payload)
                 co_return false;
 
-            auto sk = co_await fn::tcp_socket::async_connect(fn::address("127.0.0.1", port));
+            auto sk = co_await fn::tcp_socket::async_connect(fn::address("127.0.0.1", port)).as_expected();
             if (!sk.has_value())
                 co_return false;
             co_await sk->async_send(as_bytes(payload));
@@ -1513,14 +1512,14 @@ TEST(IOFallbackT3, ConcurrentIoWithPauseResumeAndRequestStw) {
         pool.post(file_coros.back());
     }
 
-    auto listener = fn::tcp_listener::bind(fn::address("127.0.0.1", 0));
+    auto listener = fn::tcp_listener::bind(fast_task::as_expected, fn::address("127.0.0.1", 0));
     ASSERT_TRUE(listener.has_value());
     const uint16_t port = listener->local_address().port();
     constexpr int kPairs = 4;
 
     auto make_srv = [&]() -> fast_task::task_coro<bool> {
         for (int i = 0; i < kPairs; ++i) {
-            auto conn = co_await listener->async_accept();
+            auto conn = co_await listener->async_accept().as_expected();
             if (!conn.has_value())
                 co_return false;
             std::array<uint8_t, 16> buf{};
@@ -1594,8 +1593,8 @@ TEST(IOFallbackT4, Scenario7_MultiPoolAsyncTcpFileIngestionPipelineWithUdpTeleme
     for (int i = 0; i < kClients; ++i)
         output_files.emplace_back("s7_out_" + std::to_string(i));
 
-    auto listener = fn::tcp_listener::bind(fn::address("127.0.0.1", 0));
-    auto telemetry_rx = fn::udp_socket::bind(fn::address("127.0.0.1", 0));
+    auto listener = fn::tcp_listener::bind(fast_task::as_expected, fn::address("127.0.0.1", 0));
+    auto telemetry_rx = fn::udp_socket::bind(fast_task::as_expected, fn::address("127.0.0.1", 0));
     ASSERT_TRUE(listener.has_value());
     ASSERT_TRUE(telemetry_rx.has_value());
 
@@ -1634,7 +1633,7 @@ TEST(IOFallbackT4, Scenario7_MultiPoolAsyncTcpFileIngestionPipelineWithUdpTeleme
         std::vector<fast_task::task_coro<bool>> workers;
         workers.reserve(kClients);
         for (int i = 0; i < kClients; ++i) {
-            auto conn = co_await listener->async_accept();
+            auto conn = co_await listener->async_accept().as_expected();
             if (!conn.has_value())
                 co_return false;
             workers.push_back(s7_handle_conn_coro(
@@ -1751,9 +1750,9 @@ TEST(IOFallbackT3, FileCancelFollowedByCustomPoolDoesNotLeakGlobalDriverWorker) 
             if (!wop.is_done())
                 co_return false;
             const std::string msg = "D18_OK";
-            if (!co_await fh.async_write_at_for(0, reinterpret_cast<const uint8_t*>(msg.data()), static_cast<uint32_t>(msg.size()), 500ms))
+            if (!co_await fh.async_write_at(0, reinterpret_cast<const uint8_t*>(msg.data()), static_cast<uint32_t>(msg.size())).with_timeout(500ms))
                 co_return false;
-            auto rd = co_await fh.async_read_at_for(0, static_cast<uint32_t>(msg.size()), 500ms);
+            auto rd = co_await fh.async_read_at(0, static_cast<uint32_t>(msg.size())).with_timeout(500ms);
             fh.close();
             co_return rd.has_value() && std::string(rd->begin(), rd->end()) == msg;
         };
@@ -1766,12 +1765,12 @@ TEST(IOFallbackT3, FileCancelFollowedByCustomPoolDoesNotLeakGlobalDriverWorker) 
     {
         auto pool = worker_pool::create(make_io_pool_opts(2, false, true, true));
         ASSERT_TRUE(wait_workers(pool, 2));
-        auto listener = fn::tcp_listener::bind(fn::address("127.0.0.1", 0));
+        auto listener = fn::tcp_listener::bind(fast_task::as_expected, fn::address("127.0.0.1", 0));
         ASSERT_TRUE(listener.has_value());
         const uint16_t port = listener->local_address().port();
 
         auto make_srv = [&]() -> fast_task::task_coro<bool> {
-            auto c = co_await listener->async_accept();
+            auto c = co_await listener->async_accept().as_expected();
             if (!c.has_value())
                 co_return false;
             std::array<uint8_t, 8> buf{};
@@ -1782,7 +1781,7 @@ TEST(IOFallbackT3, FileCancelFollowedByCustomPoolDoesNotLeakGlobalDriverWorker) 
             co_return true;
         };
         auto make_cli = [&]() -> fast_task::task_coro<bool> {
-            auto c = co_await fn::tcp_socket::async_connect(fn::address("127.0.0.1", port));
+            auto c = co_await fn::tcp_socket::async_connect(fn::address("127.0.0.1", port)).as_expected();
             if (!c.has_value())
                 co_return false;
             const std::array<uint8_t, 4> ping{'p', 'i', 'n', 'g'};

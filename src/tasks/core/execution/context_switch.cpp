@@ -4,6 +4,7 @@
 // (See accompanying file LICENSE or copy at
 // http://www.boost.org/LICENSE_1_0.txt)
 
+#include <fast_task/internal/contract.hpp>
 #include <fast_task/native.hpp>
 #include <fast_task/task.hpp>
 #include <tasks/core/execution/executors_local.hpp>
@@ -15,8 +16,7 @@
 #include <tasks/util/light_stack.hpp>
 
 namespace fast_task {
-    static void swapCtxImpl(bool from_preempt) {
-        auto pre_switch_loc = get_loc();
+    static void swapCtxImpl(bool from_preempt, executors_local* pre_switch_loc = get_loc()) {
         if (pre_switch_loc) {
             stop_timer();
             auto& task_data = get_data(pre_switch_loc->curr_task);
@@ -27,16 +27,17 @@ namespace fast_task {
             }
             pre_switch_loc->context_in_swap = true;
             preserve_interrupt_data();
+            auto& ex_data = get_execution_data(&task_data);
 #ifdef FT_ENABLE_PREEMPTIVE_SCHEDULER
             if (pre_switch_loc->pending_unlock_spin != nullptr) {
-                auto& interrupt_data = get_execution_data(&task_data).interrupt_data;
+                auto& interrupt_data = ex_data.interrupt_data;
                 if (interrupt_data > 0)
                     --interrupt_data;
             }
 #endif
 
-            auto& stack_current_context = get_execution_data(&task_data).context;
-            ++get_execution_data(&task_data).context_switch_count;
+            auto& stack_current_context = ex_data.context;
+            ++ex_data.context_switch_count;
 
 #ifdef FT_EXCEPTION_POLICY_CHECK
             if (std::uncaught_exceptions()) {
@@ -45,56 +46,55 @@ namespace fast_task {
             }
 #elif defined(FT_EXCEPTION_POLICY_PRESERVE)
             if (std::uncaught_exceptions())
-                get_execution_data(&task_data).switch_preserve = std::current_exception();
+                ex_data.switch_preserve = std::current_exception();
 #endif
-#ifdef FT_ASAN_ENABLED
+#ifdef FT_ASAN_FIBER_SWITCH
             void* asan_fiber_fake = nullptr;
 #endif
             try {
                 if (io::has_tl_io_batch())
                     io::flush_tl_io_batch();
-#ifdef FT_ASAN_ENABLED
-                auto& asan_ex = get_execution_data(&task_data);
-                __sanitizer_start_switch_fiber(&asan_fiber_fake, asan_ex.asan_caller_stack_bottom, asan_ex.asan_caller_stack_size);
+#ifdef FT_ASAN_FIBER_SWITCH
+                __sanitizer_start_switch_fiber(&asan_fiber_fake, ex_data.asan_caller_stack_bottom, ex_data.asan_caller_stack_size);
 #endif
                 stack_current_context = std::move(stack_current_context).resume();
-#ifdef FT_ASAN_ENABLED
-                auto& asan_ex_after = get_execution_data(&task_data);
+#ifdef FT_ASAN_FIBER_SWITCH
                 const void* prev_bottom = nullptr;
                 size_t prev_size = 0;
                 __sanitizer_finish_switch_fiber(asan_fiber_fake, &prev_bottom, &prev_size);
-                asan_ex_after.asan_caller_stack_bottom = prev_bottom;
-                asan_ex_after.asan_caller_stack_size = prev_size;
+                ex_data.asan_caller_stack_bottom = prev_bottom;
+                ex_data.asan_caller_stack_size = prev_size;
 #endif
             } catch (const boost::context::detail::forced_unwind&) {
-#ifdef FT_ASAN_ENABLED
-            if (auto* post_loc = get_loc(); post_loc && post_loc->curr_task) {
-                auto& ex = get_execution_data(&task_data);
-                __sanitizer_finish_switch_fiber(asan_fiber_fake, &ex.asan_caller_stack_bottom, &ex.asan_caller_stack_size);
-            }
+#ifdef FT_ASAN_FIBER_SWITCH
+                if (auto* post_loc = get_loc(); post_loc && post_loc->curr_task) {
+                    __sanitizer_finish_switch_fiber(asan_fiber_fake, &ex_data.asan_caller_stack_bottom, &ex_data.asan_caller_stack_size);
+                }
 #endif
-            flush_interrupt_data();
-            auto post_switch_loc = get_loc();
+                flush_interrupt_data();
+                auto post_switch_loc = get_loc();
 
-            if (post_switch_loc)
-                post_switch_loc->context_in_swap = false;
-            throw;
-        }
+                if (post_switch_loc)
+                    post_switch_loc->context_in_swap = false;
+                throw;
+            }
 #if defined(FT_EXCEPTION_POLICY_PRESERVE)
-            if (!from_preempt && get_execution_data(&task_data).switch_preserve)
-                std::rethrow_exception(std::move(get_execution_data(&task_data).switch_preserve));
+            if (!from_preempt && ex_data.switch_preserve)
+                std::rethrow_exception(std::move(ex_data.switch_preserve));
 #endif
             restore_interrupt_data();
             task_data.increment_awake_check();
             get_loc()->context_in_swap = false;
             if (!from_preempt) {
+#if FT_HARDENING_LEVEL >= FT_HARDENING_EXTENSIVE
                 if (task_data.get_invalid_switch_caught()) {
                     task_data.set_invalid_switch_caught(false);
                     throw invalid_switch();
                 }
+#endif
                 constexpr auto timeout_disabled = fast_task::time_point::min().time_since_epoch().count();
-                if (get_execution_data(&task_data).timeout != timeout_disabled)
-                    if (get_execution_data(&task_data).timeout <= fast_task::clock::now().time_since_epoch().count())
+                if (ex_data.timeout != timeout_disabled)
+                    if (ex_data.timeout <= fast_task::clock::now().time_since_epoch().count())
                         throw task_cancellation();
                 timer_reinit();
             }
@@ -126,7 +126,7 @@ namespace fast_task {
         }
         loc->pending_unlock_spin = &lock;
         try {
-            swapCtx();
+            swapCtxImpl(false, loc);
         } catch (...) {
             if (auto* cur = get_loc()) {
                 if (cur->pending_unlock_spin == &lock)
@@ -139,7 +139,7 @@ namespace fast_task {
     boost::context::continuation context_exec(boost::context::continuation&& sink) {
         auto& task_obj = get_data(get_loc()->curr_task);
         auto& ex = get_execution_data(&task_obj);
-#ifdef FT_ASAN_ENABLED
+#ifdef FT_ASAN_FIBER_SWITCH
         const void* prev_bottom = nullptr;
         size_t prev_size = 0;
         __sanitizer_finish_switch_fiber(nullptr, &prev_bottom, &prev_size);
@@ -171,7 +171,7 @@ namespace fast_task {
         }
         stop_timer();
         flush_interrupt_data();
-#ifdef FT_ASAN_ENABLED
+#ifdef FT_ASAN_FIBER_SWITCH
         __sanitizer_start_switch_fiber(nullptr, ex.asan_caller_stack_bottom, ex.asan_caller_stack_size);
 #endif
         return std::move(stack_current_context);
@@ -180,7 +180,7 @@ namespace fast_task {
     boost::context::continuation context_ex_handle(boost::context::continuation&& sink) {
         auto& task_obj = get_data(get_loc()->curr_task);
         auto& ex = get_execution_data(&task_obj);
-#ifdef FT_ASAN_ENABLED
+#ifdef FT_ASAN_FIBER_SWITCH
         const void* prev_bottom = nullptr;
         size_t prev_size = 0;
         __sanitizer_finish_switch_fiber(nullptr, &prev_bottom, &prev_size);
@@ -195,8 +195,8 @@ namespace fast_task {
                 timer_reinit();
                 auto vtable = task_obj.vtable;
                 if (vtable && vtable->on_exception) {
-                    std::exception_ptr ex = get_loc()->ex_ptr;
-                    vtable->on_exception(task_obj.user_data(), ex);
+                    std::exception_ptr eptr = get_loc()->ex_ptr;
+                    vtable->on_exception(task_obj.user_data(), eptr);
                 }
             } else {
                 task_obj.set_is_restartable(false);
@@ -222,7 +222,7 @@ namespace fast_task {
         flush_interrupt_data();
         get_loc()->ex_ptr = nullptr;
         task_obj.set_is_restartable(false);
-#ifdef FT_ASAN_ENABLED
+#ifdef FT_ASAN_FIBER_SWITCH
         __sanitizer_start_switch_fiber(nullptr, ex.asan_caller_stack_bottom, ex.asan_caller_stack_size);
 #endif
         return std::move(stack_current_context);

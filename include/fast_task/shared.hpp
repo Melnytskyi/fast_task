@@ -13,6 +13,12 @@
 #endif
 
 namespace fast_task {
+    struct as_expected_t {
+        explicit as_expected_t() = default;
+    };
+
+    inline constexpr as_expected_t as_expected{};
+
     FT_API uint32_t abi_version() noexcept;
 }
 #endif

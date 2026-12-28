@@ -19,6 +19,7 @@
 
 namespace fast_task {
     class hashed_timing_wheel;
+    class local_timing_wheel;
     struct task_object;
 
     enum class remove_result : uint8_t {
@@ -30,10 +31,24 @@ namespace fast_task {
     struct FT_API_LOCAL timer_payload {
         static constexpr uint8_t flag_is_cold = 1u << 0;
         static constexpr uint8_t flag_cancel_on_fire = 1u << 1;
+        static constexpr uint8_t flag_is_callback = 1u << 2;
 
         task_object* task_target = nullptr;
         uint16_t check_id = 0;
         uint8_t flags = 0;
+        void* cb_ctx = nullptr;
+
+        static timer_payload make_callback(void (*fn)(void*) noexcept, void* ctx) noexcept {
+            timer_payload p{};
+            p.task_target = reinterpret_cast<task_object*>(reinterpret_cast<uintptr_t>(fn));
+            p.flags = flag_is_callback;
+            p.cb_ctx = ctx;
+            return p;
+        }
+
+        auto callback_fn() const noexcept -> void (*)(void*) noexcept {
+            return reinterpret_cast<void (*)(void*) noexcept>(reinterpret_cast<uintptr_t>(task_target));
+        }
 
         bool get_is_cold() const noexcept {
             return (flags & flag_is_cold) != 0;
@@ -42,10 +57,16 @@ namespace fast_task {
         bool get_cancel_on_fire() const noexcept {
             return (flags & flag_cancel_on_fire) != 0;
         }
+
+        bool get_is_callback() const noexcept {
+            return (flags & flag_is_callback) != 0;
+        }
     };
 
     struct FT_API_LOCAL timer_fire {
         task awake_task;
+        void (*cb_fn)(void*) noexcept = nullptr;
+        void* cb_ctx = nullptr;
         uint16_t check_id = 0;
         uint8_t flags = 0;
         uint64_t fired_tick = 0;
@@ -57,6 +78,10 @@ namespace fast_task {
 
         bool get_cancel_on_fire() const noexcept {
             return (flags & timer_payload::flag_cancel_on_fire) != 0;
+        }
+
+        bool get_is_callback() const noexcept {
+            return (flags & timer_payload::flag_is_callback) != 0;
         }
     };
 
@@ -76,6 +101,7 @@ namespace fast_task {
         uint16_t arena_offset_pages = 0;
         uint8_t slot_level = 0;
         uint8_t slot_index = 0;
+        std::atomic<local_timing_wheel*> owner_wheel{nullptr};
 
         timer_node() noexcept = default;
         timer_node(const timer_node&) = delete;
@@ -88,8 +114,12 @@ namespace fast_task {
 
     private:
         friend class hashed_timing_wheel;
+        friend class local_timing_wheel;
+        friend remove_result cancel_timer_node(timer_node& n) noexcept;
         static void unlink_on_destroy(timer_node& n) noexcept;
     };
+
+    remove_result FT_API_LOCAL cancel_timer_node(timer_node& n) noexcept;
 
     static_assert(sizeof(timer_node) <= 64 && alignof(timer_node) <= alignof(std::max_align_t), "timer_node must fit in 64 bytes and enter_state alignment");
 
@@ -148,6 +178,7 @@ namespace fast_task {
         bool arm(timer_node& node, uint64_t deadline_tick, timer_payload payload = {}) noexcept;
         remove_result arm_replacing(timer_node& node, uint64_t deadline_tick, timer_payload payload = {}) noexcept;
         remove_result cancel(timer_node& node) noexcept;
+        void adopt_migrated_batch(timer_node* head) noexcept;
 
         template <typename F>
         void collect_expired(fast_task::time_point now, F&& handler) {
@@ -244,9 +275,74 @@ namespace fast_task {
                 std::rethrow_exception(first_exc);
         }
 
+        // Drain all task-bound timers immediately (used during scheduler shutdown so
+        // sleeping tasks wake promptly) while leaving unexpired callback timers
+        // (such as active I/O deadline guards) armed until their real deadline or disarm.
+        template <typename F>
+        void clear_tasks_only(F&& handler) {
+            std::vector<timer_fire> fired;
+            for (;;) {
+                const size_t est = live_count_.load(std::memory_order_acquire);
+                if (est != 0 && fired.capacity() < est)
+                    fired.reserve(est);
+
+                std::lock_guard guard(wheel_lock_);
+                const size_t actual_live = live_count_.load(std::memory_order_relaxed);
+                if (fired.capacity() < actual_live)
+                    continue;
+
+                const uint64_t cur = current_tick_.load(std::memory_order_relaxed);
+                const uint64_t now_ticks = to_ticks(fast_task::clock::now());
+                const uint64_t fire_tick = (now_ticks > cur) ? now_ticks : cur;
+                for (size_t L = 0; L < LEVELS; ++L) {
+                    for (size_t w = 0; w < OCCUPANCY_WORDS; ++w) {
+                        uint64_t bits = level_occupancy_[L][w];
+                        while (bits != 0) {
+                            const size_t bit = static_cast<size_t>(std::countr_zero(bits));
+                            bits &= bits - 1;
+                            const size_t slot = w * 64 + bit;
+                            timer_node* n = slots_[L][slot];
+                            while (n) {
+                                timer_node* nxt = n->next;
+                                if (!n->payload.get_is_callback()) {
+                                    unlink_locked(*n);
+                                    detach_and_record_locked(*n, fire_tick, fired);
+                                }
+                                n = nxt;
+                            }
+                        }
+                    }
+                }
+                if (live_count_.load(std::memory_order_relaxed) == 0) {
+                    current_tick_.store(fire_tick, std::memory_order_release);
+                    cached_earliest_tick_.store(UINT64_MAX, std::memory_order_release);
+                } else {
+                    cached_earliest_tick_.store(scan_earliest_tick_locked(), std::memory_order_release);
+                }
+                earliest_dirty_.store(false, std::memory_order_release);
+                break;
+            }
+
+            std::exception_ptr first_exc;
+            for (auto& ev : fired) {
+                try {
+                    handler(std::move(ev));
+                } catch (...) {
+                    if (!first_exc)
+                        first_exc = std::current_exception();
+                }
+            }
+            if (first_exc)
+                std::rethrow_exception(first_exc);
+        }
+
         uint64_t to_ticks(fast_task::time_point tp) const noexcept;
         fast_task::time_point to_timepoint(uint64_t ticks) const noexcept;
         fast_task::time_point next_deadline() const noexcept;
+
+        fast_task::time_point epoch() const noexcept {
+            return epoch_;
+        }
 
         bool empty() const noexcept {
             return live_count_.load(std::memory_order_acquire) == 0;

@@ -20,6 +20,13 @@ namespace fast_task {
         friend struct debug::_debug_collect;
         std::atomic_uint8_t address;
 
+        static bool unlock_mutex_cb(void* mut, bool more_present);
+        static bool recheck_mutex_cb(void* mut, bool mark_request);
+        template <class Lock>
+        void wait_impl(Lock& guard);
+        template <class Lock>
+        bool wait_until_impl(Lock& guard, fast_task::time_point time_point);
+
     public:
         condition_variable();
         ~condition_variable();
@@ -220,9 +227,9 @@ namespace fast_task {
             lock.unlock();
         }
 
-        template <class mut>
-        bool wait_for(mut& mtx, std::chrono::milliseconds ms) {
-            return wait_until(mtx, fast_task::deadline_after(ms));
+        template <class mut, class Rep, class Period>
+        bool wait_for(mut& mtx, const std::chrono::duration<Rep, Period>& dur) {
+            return wait_until(mtx, fast_task::deadline_after(dur));
         }
 
         template <class mut>

@@ -19,7 +19,7 @@ namespace fast_task {
         if (spawn_count == 0)
             return;
 
-        const uint8_t slot = storage.pool_index;
+        const uint32_t slot_token = storage.slot_token();
 
         const auto& affinity = storage.config.affinity;
         const bool pin_round_robin =
@@ -42,7 +42,7 @@ namespace fast_task {
                 }
                 threads_manager::count_thread_launch();
                 launched_counted = true;
-                native::thread worker(native::cpu_affinity{cpus}, pool_worker_main, slot);
+                native::thread worker(native::cpu_affinity{cpus}, pool_worker_main, slot_token);
                 if (!worker.affinity_applied())
                     storage.runtime.affinity_failures.fetch_add(1, std::memory_order_relaxed);
                 worker.detach();
@@ -68,6 +68,7 @@ namespace fast_task {
     }
 
     void ensure_pool_worker(worker_pool_storage& storage) noexcept {
+        fast_task::shared_lock guard(storage.no_race);
         if (storage.closing.load(std::memory_order_acquire) ||
             storage.runtime.stop_requested.load(std::memory_order_acquire))
             return;
@@ -206,19 +207,6 @@ namespace fast_task {
                 return;
             }
         }
-    }
-
-    void ensure_driver_worker_if_needed() noexcept {
-        if (glob.shutdown.executors_down.load(std::memory_order_acquire))
-            return;
-        if (!glob.driver.driver_needed())
-            return;
-        if (has_active_driver_worker()) {
-            if (!glob.driver.driver_lock.is_locked())
-                glob.driver.handoff();
-            return;
-        }
-        wake_or_spawn_driver_worker();
     }
 
     void ensure_driver_worker_on_scale_down(worker_pool_storage& pool, bool from_park) noexcept {

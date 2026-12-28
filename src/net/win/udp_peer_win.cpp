@@ -14,55 +14,31 @@ namespace fast_task::net {
     udp_peer& udp_peer::operator=(udp_peer&&) = default;
     udp_peer::~udp_peer() = default;
 
-    std::optional<udp_peer> udp_peer::connect(const address& ip_port, const udp_configuration& config) {
-        SOCKET sock = WSASocketW(AF_INET6, SOCK_DGRAM, IPPROTO_UDP, NULL, 0, WSA_FLAG_OVERLAPPED);
-        if (sock == INVALID_SOCKET)
-            return std::nullopt;
+    udp_peer udp_peer::connect(const address& ip_port, const udp_configuration& config) {
+        auto res = connect(as_expected, ip_port, config);
+        if (!res)
+            throw std::system_error(res.error());
+        return std::move(*res);
+    }
+
+#if __cplusplus >= 202002
+    polyfill::expected<udp_peer, std::error_code> udp_peer::connect(as_expected_t, const address& ip_port, const udp_configuration& config) {
+        sockaddr_storage peer_addr{};
+        int peer_len = 0;
+        if (!copy_sockaddr(ip_port, peer_addr, peer_len))
+            return polyfill::unexpected(std::error_code(WSAEINVAL, std::system_category()));
+        unique_socket sock(WSASocketW(AF_INET6, SOCK_DGRAM, IPPROTO_UDP, NULL, 0, WSA_FLAG_OVERLAPPED));
+        if (!sock)
+            return polyfill::unexpected(std::error_code(::WSAGetLastError(), std::system_category()));
         udp_peer p;
-        p.handle = std::make_unique<udp_handle>(sock);
+        p.handle = std::make_unique<udp_handle>(sock.release());
         if (!p.handle->set_configuration(config))
-            return std::nullopt;
-        if (::connect(sock, reinterpret_cast<const sockaddr*>(ip_port.get_data()), static_cast<int>(ip_port.data_size())) == SOCKET_ERROR)
-            return std::nullopt;
+            return polyfill::unexpected(std::error_code(::WSAGetLastError(), std::system_category()));
+        if (::connect(p.handle->get_socket(), reinterpret_cast<const sockaddr*>(&peer_addr), peer_len) == SOCKET_ERROR)
+            return polyfill::unexpected(std::error_code(::WSAGetLastError(), std::system_category()));
         return p;
     }
-
-    uint32_t udp_peer::recv(std::span<uint8_t> data) {
-        uint32_t bytes_read = 0;
-        opaque_network_state state;
-        wait_sync_net_op([&](const task& t) {
-            return enter_recv(t, state, bytes_read, data);
-        });
-        return bytes_read;
-    }
-
-    uint32_t udp_peer::send(std::span<const uint8_t> data) {
-        uint32_t bytes_sent = 0;
-        opaque_network_state state;
-        wait_sync_net_op([&](const task& t) {
-            return enter_send(t, state, bytes_sent, data);
-        });
-        return bytes_sent;
-    }
-
-    int32_t udp_peer::recvv(std::span<const std::span<uint8_t>> buffers) {
-        uint32_t bytes_read = 0;
-        opaque_network_state state;
-        std::span<std::span<uint8_t>> mbufs{const_cast<std::span<uint8_t>*>(buffers.data()), buffers.size()};
-        wait_sync_net_op([&](const task& t) {
-            return enter_recvv(t, state, bytes_read, mbufs);
-        });
-        return static_cast<int32_t>(bytes_read);
-    }
-
-    int32_t udp_peer::sendv(std::span<const std::span<const uint8_t>> data) {
-        uint32_t bytes_sent = 0;
-        opaque_network_state state;
-        wait_sync_net_op([&](const task& t) {
-            return enter_sendv(t, state, bytes_sent, data);
-        });
-        return static_cast<int32_t>(bytes_sent);
-    }
+#endif
 
     address udp_peer::local_address() {
         if (!handle)
@@ -89,7 +65,16 @@ namespace fast_task::net {
             state.use<native_state>(nullptr)->error = WSAENOTSOCK;
             return true;
         }
+        if (!handle->ensure_registered()) {
+            bytes_read = 0;
+            state.use<native_state>(nullptr)->error = WSAEOPNOTSUPP;
+            return true;
+        }
         auto& ns = *state.use<udp_recv_state>(handle.get(), nullptr, &bytes_read, data.data(), static_cast<uint32_t>(data.size()));
+        if (!arm_win_net_deadline(ns, 0)) {
+            bytes_read = 0;
+            return true;
+        }
         ns.awaiting_task = t;
         ns.error = WSA_IO_PENDING;
         ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
@@ -98,6 +83,7 @@ namespace fast_task::net {
             int err = ::WSAGetLastError();
             if (err != WSA_IO_PENDING) {
                 ns.disarm_cancel();
+                fast_task::io_deadline_node::disarm(ns.deadline);
                 io::on_win_op_finished();
                 ns.error = err;
                 ns.awaiting_task.reset();
@@ -114,7 +100,16 @@ namespace fast_task::net {
             state.use<native_state>(nullptr)->error = WSAENOTSOCK;
             return true;
         }
+        if (!handle->ensure_registered()) {
+            bytes_sent = 0;
+            state.use<native_state>(nullptr)->error = WSAEOPNOTSUPP;
+            return true;
+        }
         auto& ns = *state.use<udp_send_state>(handle.get(), &bytes_sent, data.data(), static_cast<uint32_t>(data.size()));
+        if (!arm_win_net_deadline(ns, 0)) {
+            bytes_sent = 0;
+            return true;
+        }
         ns.awaiting_task = t;
         ns.error = WSA_IO_PENDING;
         ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
@@ -123,6 +118,7 @@ namespace fast_task::net {
             int err = ::WSAGetLastError();
             if (err != WSA_IO_PENDING) {
                 ns.disarm_cancel();
+                fast_task::io_deadline_node::disarm(ns.deadline);
                 io::on_win_op_finished();
                 ns.error = err;
                 ns.awaiting_task.reset();
@@ -139,6 +135,11 @@ namespace fast_task::net {
             state.use<native_state>(nullptr)->error = WSAENOTSOCK;
             return true;
         }
+        if (!handle->ensure_registered()) {
+            bytes_read = 0;
+            state.use<native_state>(nullptr)->error = WSAEOPNOTSUPP;
+            return true;
+        }
         auto& ns = *state.use<udp_peer_iov_state>(handle.get(), &bytes_read);
         ns.bufs = alloc_wsabufs(buffers.size(), udp_peer_iov_state::inline_cap, ns.inline_bufs, ns.alloc_tier);
         DWORD count = 0;
@@ -149,6 +150,11 @@ namespace fast_task::net {
                 count++;
             }
         }
+        if (!arm_win_net_deadline(ns, 0)) {
+            free_wsabufs(ns.bufs, ns.alloc_tier);
+            bytes_read = 0;
+            return true;
+        }
         ns.awaiting_task = t;
         ns.error = WSA_IO_PENDING;
         ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
@@ -157,6 +163,7 @@ namespace fast_task::net {
             int err = ::WSAGetLastError();
             if (err != WSA_IO_PENDING) {
                 ns.disarm_cancel();
+                fast_task::io_deadline_node::disarm(ns.deadline);
                 io::on_win_op_finished();
                 ns.error = err;
                 free_wsabufs(ns.bufs, ns.alloc_tier);
@@ -174,6 +181,11 @@ namespace fast_task::net {
             state.use<native_state>(nullptr)->error = WSAENOTSOCK;
             return true;
         }
+        if (!handle->ensure_registered()) {
+            bytes_sent = 0;
+            state.use<native_state>(nullptr)->error = WSAEOPNOTSUPP;
+            return true;
+        }
         auto& ns = *state.use<udp_peer_iov_state>(handle.get(), &bytes_sent);
         ns.bufs = alloc_wsabufs(data.size(), udp_peer_iov_state::inline_cap, ns.inline_bufs, ns.alloc_tier);
         DWORD count = 0;
@@ -184,6 +196,11 @@ namespace fast_task::net {
                 count++;
             }
         }
+        if (!arm_win_net_deadline(ns, 0)) {
+            free_wsabufs(ns.bufs, ns.alloc_tier);
+            bytes_sent = 0;
+            return true;
+        }
         ns.awaiting_task = t;
         ns.error = WSA_IO_PENDING;
         ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
@@ -192,6 +209,7 @@ namespace fast_task::net {
             int err = ::WSAGetLastError();
             if (err != WSA_IO_PENDING) {
                 ns.disarm_cancel();
+                fast_task::io_deadline_node::disarm(ns.deadline);
                 io::on_win_op_finished();
                 ns.error = err;
                 free_wsabufs(ns.bufs, ns.alloc_tier);

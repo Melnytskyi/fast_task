@@ -23,7 +23,7 @@ namespace fast_task {
 
     public:
         enum class status {
-            timeouted, //normal timeout
+            timed_out, //normal timeout
             canceled,  //set when used cancel,cancel_one, expires_from_now or expires_at
             shutdown,  //set when deadline_timer is destructed
         };
@@ -38,7 +38,7 @@ namespace fast_task {
         size_t cancel();
         bool cancel_one();
 
-        //awoken when timeouted
+        //awoken when timed out
         void async_wait(const task&);
 
         //true if got timeout
@@ -86,7 +86,7 @@ namespace fast_task {
 
             deadline_timer::status await_resume() noexcept {
                 if (!task_obj)
-                    return deadline_timer::status::timeouted;
+                    return deadline_timer::status::timed_out;
                 return timer.get_status(task_obj, timeout_time);
             }
         };

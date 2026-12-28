@@ -4,6 +4,7 @@
 // (See accompanying file LICENSE or copy at
 // http://www.boost.org/LICENSE_1_0.txt)
 
+#include <fast_task/internal/contract.hpp>
 #include <fast_task/internal/futex.hpp>
 #include <fast_task/internal/task_object.hpp>
 #include <fast_task/task.hpp>
@@ -26,111 +27,81 @@ namespace fast_task {
 
     condition_variable::~condition_variable() {
         FT_DEBUG_ONLY(unregister_object(this));
-        if (address.load(std::memory_order_relaxed)) {
-            if (futex::has_waiters(&address)) {
-                fast_task::detail::log_emit(fast_task::log_level::error, "sync", "fast_task::condition_variable destroyed while waited");
-                assert(false && "Condition_variable destroyed while waited");
-                std::terminate();
-            }
+#if FT_HARDENING_LEVEL >= FT_HARDENING_FAST
+    #if FT_HARDENING_LEVEL >= FT_HARDENING_DEBUG
+        if (futex::has_waiters(&address)) {
+    #else
+        if (address.load(std::memory_order_relaxed) && futex::has_waiters(&address)) {
+    #endif
+            fast_task::detail::log_emit(fast_task::log_level::error, "sync", "fast_task::condition_variable destroyed while waited");
+            assert(false && "Condition_variable destroyed while waited");
+            std::terminate();
         }
+#endif
+    }
+
+    namespace {
+        void cv_mark_waiters(void* addr) noexcept {
+            reinterpret_cast<std::atomic_uint8_t*>(addr)->store(HAS_WAITERS, std::memory_order_release);
+        }
+
+        bool cv_never_ready(void*, void*) noexcept {
+            return false;
+        }
+    } // namespace
+
+    bool condition_variable::unlock_mutex_cb(void* mut_, bool more_present) {
+        reinterpret_cast<fast_task::mutex*>(mut_)->set_unlocked(more_present);
+        return true;
+    }
+
+    bool condition_variable::recheck_mutex_cb(void* mut_, bool mark_request) {
+        auto* m = reinterpret_cast<fast_task::mutex*>(mut_);
+        if (mark_request)
+            m->mark_has_wait();
+        return !m->is_locked();
+    }
+
+    template <class Lock>
+    void condition_variable::wait_impl(Lock& guard) {
+        auto* mut = guard.release();
+        try {
+            futex::unlock_and_wait(&address, &cv_mark_waiters, &cv_never_ready, mut, &unlock_mutex_cb, &recheck_mutex_cb);
+        } catch (...) {
+            guard = Lock{*mut};
+            throw;
+        }
+        guard = Lock{*mut};
+    }
+
+    template <class Lock>
+    bool condition_variable::wait_until_impl(Lock& guard, fast_task::time_point time_point) {
+        auto* mut = guard.release();
+        bool res = false;
+        try {
+            res = futex::unlock_and_wait_until(&address, &cv_mark_waiters, &cv_never_ready, mut, &unlock_mutex_cb, &recheck_mutex_cb, time_point);
+        } catch (...) {
+            guard = Lock{*mut};
+            throw;
+        }
+        guard = Lock{*mut};
+        return res;
     }
 
     void condition_variable::wait(fast_task::unique_lock<mutex>& guard) {
-        auto* mut = guard.release();
-        try {
-            futex::unlock_and_wait(
-                &address,
-                [](void* address) { reinterpret_cast<std::atomic_uint8_t*>(address)->store(HAS_WAITERS, std::memory_order_release); },
-                [](void*, void*) { return false; },
-                mut,
-                [](void* mut_, bool more_present) { reinterpret_cast<fast_task::mutex*>(mut_)->set_unlocked(more_present); return true; },
-                [](void* mut_, bool mark_request) {
-                    auto* m = reinterpret_cast<fast_task::mutex*>(mut_);
-                    if (mark_request)
-                        m->mark_has_wait();
-                    return !m->is_locked();
-                }
-            );
-        } catch (...) {
-            guard = fast_task::unique_lock<mutex>{*mut};
-            throw;
-        }
-        guard = fast_task::unique_lock<mutex>{*mut}; //locks
+        wait_impl(guard);
     }
 
     bool condition_variable::wait_until(fast_task::unique_lock<mutex>& guard, fast_task::time_point time_point) {
-        auto* mut = guard.release();
-        bool res = false;
-        try {
-            res = futex::unlock_and_wait_until(
-                &address,
-                [](void* address) { reinterpret_cast<std::atomic_uint8_t*>(address)->store(HAS_WAITERS, std::memory_order_release); },
-                [](void*, void*) { return false; },
-                mut,
-                [](void* mut_, bool more_present) { reinterpret_cast<fast_task::mutex*>(mut_)->set_unlocked(more_present); return true; },
-                [](void* mut_, bool mark_request) {
-                    auto* m = reinterpret_cast<fast_task::mutex*>(mut_);
-                    if (mark_request)
-                        m->mark_has_wait();
-                    return !m->is_locked();
-                },
-                time_point
-            );
-        } catch (...) {
-            guard = fast_task::unique_lock<mutex>{*mut};
-            throw;
-        }
-        guard = fast_task::unique_lock<mutex>{*mut}; //locks
-        return res;
+        return wait_until_impl(guard, time_point);
     }
 
     void condition_variable::wait(std::unique_lock<mutex>& guard) {
-        auto* mut = guard.release();
-        try {
-            futex::unlock_and_wait(
-                &address,
-                [](void* address) { reinterpret_cast<std::atomic_uint8_t*>(address)->store(HAS_WAITERS, std::memory_order_release); },
-                [](void*, void*) { return false; },
-                mut,
-                [](void* mut_, bool more_present) { reinterpret_cast<fast_task::mutex*>(mut_)->set_unlocked(more_present); return true; },
-                [](void* mut_, bool mark_request) {
-                    auto* m = reinterpret_cast<fast_task::mutex*>(mut_);
-                    if (mark_request)
-                        m->mark_has_wait();
-                    return !m->is_locked();
-                }
-            );
-        } catch (...) {
-            guard = std::unique_lock<mutex>{*mut};
-            throw;
-        }
-        guard = std::unique_lock<mutex>{*mut}; //locks
+        wait_impl(guard);
     }
 
     bool condition_variable::wait_until(std::unique_lock<mutex>& guard, fast_task::time_point time_point) {
-        auto* mut = guard.release();
-        bool res = false;
-        try {
-            res = futex::unlock_and_wait_until(
-                &address,
-                [](void* address) { reinterpret_cast<std::atomic_uint8_t*>(address)->store(HAS_WAITERS, std::memory_order_release); },
-                [](void*, void*) { return false; },
-                mut,
-                [](void* mut_, bool more_present) { reinterpret_cast<fast_task::mutex*>(mut_)->set_unlocked(more_present); return true; },
-                [](void* mut_, bool mark_request) {
-                    auto* m = reinterpret_cast<fast_task::mutex*>(mut_);
-                    if (mark_request)
-                        m->mark_has_wait();
-                    return !m->is_locked();
-                },
-                time_point
-            );
-        } catch (...) {
-            guard = std::unique_lock<mutex>{*mut};
-            throw;
-        }
-        guard = std::unique_lock<mutex>{*mut}; //locks
-        return res;
+        return wait_until_impl(guard, time_point);
     }
 
     void condition_variable::notify_all() {

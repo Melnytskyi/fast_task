@@ -493,7 +493,7 @@ BENCHMARK_IO(io_file_lazy_coro_read, io_rw_scales, prepare_for_read) {
         volatile uint64_t sum = 0;
         for (uint64_t i = 0; i < scale; ++i) {
             const uint64_t off = (i % bench_blocks) * bench_block_size;
-            sum += co_await fh.lazy_async_read_at(off, buf.data(), bench_block_size);
+            sum += co_await fh.async_read_at(off, buf.data(), bench_block_size);
         }
         (void)sum;
     };
@@ -513,7 +513,7 @@ BENCHMARK_IO(io_file_lazy_coro_write, io_rw_scales, prepare_for_read) {
         std::vector<uint8_t> buf(bench_block_size, 0x77);
         for (uint64_t i = 0; i < scale; ++i) {
             const uint64_t off = (i % bench_blocks) * bench_block_size;
-            co_await fh.lazy_async_write_at(off, buf.data(), bench_block_size);
+            co_await fh.async_write_at(off, buf.data(), bench_block_size);
         }
     };
     auto c = coro();
@@ -541,7 +541,7 @@ namespace {
         uint64_t local = 0;
         for (uint64_t i = 0; i < iters; ++i) {
             const uint64_t off = ((i * num_tasks + task_idx) % bench_blocks) * bench_block_size;
-            local += co_await fh.lazy_async_read_at(off, buf.data(), bench_block_size);
+            local += co_await fh.async_read_at(off, buf.data(), bench_block_size);
         }
         total.fetch_add(local, std::memory_order_relaxed);
     }

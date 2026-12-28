@@ -24,7 +24,6 @@ namespace fast_task::io {
 
     struct FT_API_LOCAL worker_io_state {
         worker_uring* ring = nullptr;
-        uint32_t observed_epoch = 0;
         bool serving = false;
         bool local_io_failed = false;
     };

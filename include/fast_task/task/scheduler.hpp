@@ -411,7 +411,7 @@ namespace fast_task {
                 disabled = 4,
             };
 
-            enum class c_result : uint8_t {
+            enum class configure_result : uint8_t {
                 ok = 0,
                 invalid_config = 1,
                 invalid_os = 2,
@@ -425,19 +425,19 @@ namespace fast_task {
             // callback or while the runtime holds an active backend lease (returns reentrant).
             // All overloads are noexcept. Note that on worker pools with allow_driver_polling == false,
             // per-worker io_uring rings are also suppressed in favor of the shared fallback backend.
-            FT_API c_result configure(const backend::io_uring& config) noexcept;
-            FT_API c_result configure(const backend::epoll& config) noexcept;
-            FT_API c_result configure(const backend::iocp& config) noexcept;
-            FT_API c_result configure(const backend::automatic& config) noexcept;
-            FT_API c_result configure(const backend::disabled& config) noexcept;
+            FT_API configure_result configure(const backend::io_uring& config) noexcept;
+            FT_API configure_result configure(const backend::epoll& config) noexcept;
+            FT_API configure_result configure(const backend::iocp& config) noexcept;
+            FT_API configure_result configure(const backend::automatic& config) noexcept;
+            FT_API configure_result configure(const backend::disabled& config) noexcept;
             FT_API active_backend current_backend() noexcept;
 
             // Future overloads:
-            // FT_API c_result configure(backend::kqueue&& config);
-            // FT_API c_result configure(backend::win_ioring&& config);
-            // FT_API c_result configure(backend::winsock_rio&& config);
-            // FT_API c_result configure(backend::posix_poll&& config);
-            // FT_API c_result configure(backend::af_xdp&& config);
+            // FT_API configure_result configure(backend::kqueue&& config);
+            // FT_API configure_result configure(backend::win_ioring&& config);
+            // FT_API configure_result configure(backend::winsock_rio&& config);
+            // FT_API configure_result configure(backend::posix_poll&& config);
+            // FT_API configure_result configure(backend::af_xdp&& config);
         }
     }
 }

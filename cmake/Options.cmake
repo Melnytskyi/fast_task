@@ -3,7 +3,7 @@ option(FAST_TASK_STATIC "Enable static build for fast task library" ON)
 option(FAST_TASK_BUILD_TESTS "Build the test suite" OFF)
 option(FAST_TASK_BUILD_BENCHMARKS "Build the benchmark suite" OFF)
 option(FAST_TASK_BUILD_MODULE "Build the optional C++20 module wrapper (import fast_task;)" OFF)
-option(FAST_TASK_DISABLE_IO_TESTS "Disable I/O tests" ON)
+option(FAST_TASK_DISABLE_IO_TESTS "Disable I/O tests" OFF)
 option(FAST_TASK_ENABLE_IO_URING "Enable io_uring backend on Linux" ON)
 option(FAST_TASK_ENABLE_DEBUG_API "Enable the debugging and introspection API" OFF)
 option(FAST_TASK_ENABLE_ABORT_IF_ALREADY_STARTED "Abort if the task already started" OFF)
@@ -21,6 +21,9 @@ option(FAST_TASK_NATIVE_ARCH "Enable host-specific ISA optimizations (-march=nat
 option(FAST_TASK_ENABLE_IPO "Enable Interprocedural Optimization (LTO) on static fast_task builds (always enabled for shared Release builds)" OFF)
 set(FAST_TASK_PGO "OFF" CACHE STRING "Profile-Guided Optimization mode: OFF, GENERATE, USE")
 set_property(CACHE FAST_TASK_PGO PROPERTY STRINGS "OFF" "GENERATE" "USE")
+if(NOT FAST_TASK_PGO MATCHES "^(OFF|GENERATE|USE)$")
+  message(FATAL_ERROR "FAST_TASK_PGO must be one of: OFF, GENERATE, USE (got '${FAST_TASK_PGO}').")
+endif()
 set(FAST_TASK_PGO_DIR "${CMAKE_BINARY_DIR}/pgo-profiles" CACHE PATH "Directory for PGO profile data")
 
 set(FAST_TASK_SANITIZERS "" CACHE STRING
@@ -75,6 +78,21 @@ STRING
   - 10ms: 10 millisecond ticks. Low-precision, low-overhead. Good for infrequent timers.")
 
 set_property(CACHE FAST_TASK_TIMER_PRECISION PROPERTY STRINGS "1us" "1ms" "10ms")
+if(NOT FAST_TASK_TIMER_PRECISION MATCHES "^(1us|1ms|10ms)$")
+  message(FATAL_ERROR "FAST_TASK_TIMER_PRECISION must be one of: 1us, 1ms, 10ms (got '${FAST_TASK_TIMER_PRECISION}').")
+endif()
+
+set(FAST_TASK_HARDENING "AUTO" CACHE STRING
+  "Runtime contract hardening level: AUTO, NONE, FAST, EXTENSIVE, DEBUG
+  - AUTO: EXTENSIVE when FAST_TASK_BUILD_TESTS=ON or Debug/RelWithDebInfo; FAST in Release/MinSizeRel
+  - NONE: Zero contract/misuse checks beyond OS/IO & C ABI boundaries
+  - FAST: O(1) local-memory traps only (0 extra TLS/atomic/global-lock overhead)
+  - EXTENSIVE: Owner/switch/unjoined checks
+  - DEBUG: Diagnostic checks, full futex destructor scans, exception-across-switch check")
+set_property(CACHE FAST_TASK_HARDENING PROPERTY STRINGS "AUTO" "NONE" "FAST" "EXTENSIVE" "DEBUG")
+if(NOT FAST_TASK_HARDENING MATCHES "^(AUTO|NONE|FAST|EXTENSIVE|DEBUG)$")
+  message(FATAL_ERROR "FAST_TASK_HARDENING must be one of: AUTO, NONE, FAST, EXTENSIVE, DEBUG (got '${FAST_TASK_HARDENING}').")
+endif()
 
 set(FAST_TASK_EXCEPTION_POLICY "NONE" CACHE 
 STRING 
@@ -84,6 +102,9 @@ STRING
   - PRESERVE: Preserve the exception on context switch and rethrow when switched back. (Has performance cost)")
 
 set_property(CACHE FAST_TASK_EXCEPTION_POLICY PROPERTY STRINGS "NONE" "CHECK" "PRESERVE")
+if(NOT FAST_TASK_EXCEPTION_POLICY MATCHES "^(NONE|CHECK|PRESERVE)$")
+  message(FATAL_ERROR "FAST_TASK_EXCEPTION_POLICY must be one of: NONE, CHECK, PRESERVE (got '${FAST_TASK_EXCEPTION_POLICY}').")
+endif()
 
 
 

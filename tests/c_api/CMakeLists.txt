@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 add_executable(test_c_api test_c_api.c)
-target_link_libraries(test_c_api PRIVATE fast_task)
+target_link_libraries(test_c_api PRIVATE fast_task fast_task_sanitizers)
 target_include_directories(test_c_api PRIVATE
     ${PROJECT_SOURCE_DIR}/include
     ${CMAKE_BINARY_DIR}/generated_include

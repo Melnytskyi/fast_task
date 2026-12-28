@@ -5,6 +5,7 @@
 // http://www.boost.org/LICENSE_1_0.txt)
 
 #include <cassert>
+#include <fast_task/internal/contract.hpp>
 #include <fast_task/internal/futex.hpp>
 #include <fast_task/internal/task_object.hpp>
 #include <fast_task/task.hpp>
@@ -110,7 +111,13 @@ namespace fast_task {
 
     rw_mutex::~rw_mutex() {
         FT_DEBUG_ONLY(unregister_object(this));
+#if FT_HARDENING_LEVEL >= FT_HARDENING_FAST
+    #if FT_HARDENING_LEVEL >= FT_HARDENING_DEBUG
         if (futex::has_waiters(&values.state)) {
+    #else
+        if ((values.state.load(std::memory_order_relaxed) & (private_values::HAS_READER_WAITERS | private_values::HAS_WRITER_WAITERS)) != 0 &&
+            futex::has_waiters(&values.state)) {
+    #endif
             fast_task::detail::log_emit(fast_task::log_level::error, "sync", "fast_task::rw_mutex destroyed while waited");
             assert(false && "Mutex destroyed while waited");
             std::terminate();
@@ -119,6 +126,7 @@ namespace fast_task {
             fast_task::detail::log_emit(fast_task::log_level::error, "sync", "fast_task::rw_mutex destroyed while locked");
             assert(false && "Mutex destroyed while locked");
         }
+#endif
     }
 
     void rw_mutex::read_lock() {
@@ -173,9 +181,6 @@ namespace fast_task {
 
     void rw_mutex::read_unlock() {
         interrupt_unsafe_region region;
-        uint64_t expected = values.state.load(std::memory_order_relaxed);
-        if ((expected & private_values::READER_COUNT_MASK) == 0)
-            throw std::logic_error("Tried unlock non owned mutex");
         uint64_t previous = values.state.fetch_sub(private_values::READER_ONE, std::memory_order_acq_rel);
         if ((previous & private_values::READER_COUNT_MASK) == 0) {
             values.state.fetch_add(private_values::READER_ONE, std::memory_order_relaxed);
@@ -212,8 +217,8 @@ namespace fast_task {
         interrupt_unsafe_region region;
         size_t self = this_task::get_id();
 
+        uint64_t state = 0;
         while (true) {
-            uint64_t state = values.state.load(std::memory_order_relaxed);
             if (writer_can_acquire(state)) {
                 if (values.state.compare_exchange_weak(
                         state,
@@ -233,32 +238,34 @@ namespace fast_task {
                 nullptr,
                 {private_values::WRITER_KEY}
             );
+            state = 0;
         }
     }
 
     bool rw_mutex::try_write_lock() {
         interrupt_unsafe_region region;
         size_t self = this_task::get_id();
-        uint64_t state = values.state.load(std::memory_order_relaxed);
-        if (!writer_can_acquire(state))
-            return false;
-        if (!values.state.compare_exchange_strong(
-                state,
-                state | private_values::WRITER_LOCKED,
-                std::memory_order_acquire,
-                std::memory_order_relaxed
-            ))
-            return false;
-        values.writer_owner.store(self, std::memory_order_relaxed);
-        return true;
+        uint64_t state = 0;
+        while (writer_can_acquire(state)) {
+            if (values.state.compare_exchange_weak(
+                    state,
+                    state | private_values::WRITER_LOCKED,
+                    std::memory_order_acquire,
+                    std::memory_order_relaxed
+                )) {
+                values.writer_owner.store(self, std::memory_order_relaxed);
+                return true;
+            }
+        }
+        return false;
     }
 
     bool rw_mutex::try_write_lock_until(fast_task::time_point time_point) {
         interrupt_unsafe_region region;
         size_t self = this_task::get_id();
+        uint64_t state = 0;
 
         while (true) {
-            uint64_t state = values.state.load(std::memory_order_relaxed);
             if (writer_can_acquire(state)) {
                 if (values.state.compare_exchange_weak(
                         state,
@@ -282,6 +289,7 @@ namespace fast_task {
                 cleanup_timed_out_write_waiter();
                 return false;
             }
+            state = 0;
         }
     }
 
@@ -458,7 +466,7 @@ namespace fast_task {
             return false;
         };
 
-        uint64_t current = values.state.load(std::memory_order_relaxed);
+        uint64_t current = 0;
         while (writer_can_acquire(current)) {
             if (values.state.compare_exchange_weak(
                     current,
@@ -503,7 +511,7 @@ namespace fast_task {
             return false;
         };
 
-        uint64_t current = values.state.load(std::memory_order_relaxed);
+        uint64_t current = 0;
         while (writer_can_acquire(current)) {
             if (values.state.compare_exchange_weak(
                     current,
@@ -526,6 +534,292 @@ namespace fast_task {
             nullptr,
             {private_values::WRITER_KEY},
             [](void* addr, size_t tid, futex::node_data) noexcept { rw_mutex::write_rollback_cb(addr, tid); }
+        );
+    }
+
+    namespace {
+        constexpr uint64_t RW_READER_ONE = 1;
+        constexpr uint64_t RW_HAS_READER_WAITERS = uint64_t(1) << 61;
+        constexpr uint64_t RW_HAS_WRITER_WAITERS = uint64_t(1) << 62;
+        constexpr uint64_t RW_WRITER_LOCKED = uint64_t(1) << 63;
+        constexpr uint64_t RW_READER_COUNT_MASK = RW_HAS_READER_WAITERS - 1;
+        constexpr uint64_t RW_OWNERSHIP_MASK = RW_WRITER_LOCKED | RW_READER_COUNT_MASK;
+        constexpr uint8_t RW_READER_KEY = 1;
+        constexpr uint8_t RW_WRITER_KEY = 0;
+
+        bool slim_rw_read_probe(void* addr, void*) noexcept {
+            auto& st = *static_cast<std::atomic<uint64_t>*>(addr);
+            uint64_t s = st.load(std::memory_order_relaxed);
+            if ((s & (RW_WRITER_LOCKED | RW_HAS_WRITER_WAITERS)) == 0)
+                return true;
+            s = st.fetch_or(RW_HAS_READER_WAITERS, std::memory_order_acq_rel) | RW_HAS_READER_WAITERS;
+            return (s & (RW_WRITER_LOCKED | RW_HAS_WRITER_WAITERS)) == 0;
+        }
+
+        bool slim_rw_write_probe(void* addr, void*) noexcept {
+            auto& st = *static_cast<std::atomic<uint64_t>*>(addr);
+            uint64_t s = st.load(std::memory_order_relaxed);
+            if ((s & RW_OWNERSHIP_MASK) == 0)
+                return true;
+            s = st.fetch_or(RW_HAS_WRITER_WAITERS, std::memory_order_acq_rel) | RW_HAS_WRITER_WAITERS;
+            return (s & RW_OWNERSHIP_MASK) == 0;
+        }
+
+        void slim_writer_wake(std::atomic<uint64_t>& st, uint64_t state_snapshot) noexcept {
+            if ((state_snapshot & RW_HAS_WRITER_WAITERS) != 0) {
+                const size_t woke = futex::wake_and_requeue_on_address_select(
+                    &st,
+                    [](void* addr, size_t, bool has_remaining) {
+                        if (!has_remaining)
+                            static_cast<std::atomic<uint64_t>*>(addr)->fetch_and(~RW_HAS_WRITER_WAITERS, std::memory_order_release);
+                    },
+                    [](void*, futex::node_data node, bool) { return node.data == RW_WRITER_KEY; },
+                    1,
+                    1
+                );
+                if (woke == 0 && (st.load(std::memory_order_acquire) & RW_HAS_READER_WAITERS) != 0)
+                    goto wake_readers;
+                return;
+            }
+            if ((state_snapshot & RW_HAS_READER_WAITERS) == 0)
+                return;
+        wake_readers:
+            futex::wake_and_requeue_on_address_select(
+                &st,
+                [](void* addr, size_t, bool has_remaining) {
+                    if (!has_remaining)
+                        static_cast<std::atomic<uint64_t>*>(addr)->fetch_and(~RW_HAS_READER_WAITERS, std::memory_order_release);
+                },
+                [](void*, futex::node_data node, bool) { return node.data == RW_READER_KEY; },
+                SIZE_MAX,
+                SIZE_MAX
+            );
+        }
+
+        void slim_reader_left(std::atomic<uint64_t>& st, uint64_t prev) noexcept {
+            if ((prev & RW_READER_COUNT_MASK) != RW_READER_ONE)
+                return;
+            if ((prev & RW_WRITER_LOCKED) != 0)
+                return;
+            slim_writer_wake(st, prev);
+        }
+
+        bool slim_rw_read_lock_cb(void* addr, const task&, futex::node_data) noexcept {
+            auto& st = *static_cast<std::atomic<uint64_t>*>(addr);
+            uint64_t current = st.load(std::memory_order_relaxed);
+            while ((current & (RW_WRITER_LOCKED | RW_HAS_WRITER_WAITERS)) == 0) {
+                if (st.compare_exchange_weak(current, current + RW_READER_ONE, std::memory_order_acquire, std::memory_order_relaxed))
+                    return true;
+            }
+            return false;
+        }
+
+        bool slim_rw_write_lock_cb(void* addr, const task&, futex::node_data) noexcept {
+            auto& st = *static_cast<std::atomic<uint64_t>*>(addr);
+            uint64_t current = st.load(std::memory_order_relaxed);
+            while ((current & RW_OWNERSHIP_MASK) == 0) {
+                if (st.compare_exchange_weak(current, current | RW_WRITER_LOCKED, std::memory_order_acquire, std::memory_order_relaxed))
+                    return true;
+            }
+            return false;
+        }
+
+        void slim_rw_read_rollback_cb(void* addr, size_t, futex::node_data) noexcept {
+            auto& st = *static_cast<std::atomic<uint64_t>*>(addr);
+            slim_reader_left(st, st.fetch_sub(RW_READER_ONE, std::memory_order_acq_rel));
+        }
+
+        void slim_rw_write_rollback_cb(void* addr, size_t, futex::node_data) noexcept {
+            auto& st = *static_cast<std::atomic<uint64_t>*>(addr);
+            const uint64_t prev = st.fetch_and(~RW_WRITER_LOCKED, std::memory_order_acq_rel);
+            if ((prev & RW_WRITER_LOCKED) != 0)
+                slim_writer_wake(st, prev);
+        }
+    } // namespace
+
+    slim_rw_mutex::~slim_rw_mutex() {
+#if FT_HARDENING_LEVEL >= FT_HARDENING_FAST
+    #if FT_HARDENING_LEVEL >= FT_HARDENING_DEBUG
+        if (futex::has_waiters(&state)) {
+    #else
+        if ((state.load(std::memory_order_relaxed) & (HAS_READER_WAITERS | HAS_WRITER_WAITERS)) != 0 &&
+            futex::has_waiters(&state)) {
+    #endif
+            fast_task::detail::log_emit(fast_task::log_level::error, "sync", "fast_task::slim_rw_mutex destroyed while waited");
+            assert(false && "slim_rw_mutex destroyed while waited");
+            std::terminate();
+        }
+        if ((state.load(std::memory_order_relaxed) & OWNERSHIP_MASK) != 0) {
+            fast_task::detail::log_emit(fast_task::log_level::error, "sync", "fast_task::slim_rw_mutex destroyed while locked");
+            assert(false && "slim_rw_mutex destroyed while locked");
+        }
+#endif
+    }
+
+    void slim_rw_mutex::cleanup_timed_out_write_waiter() noexcept {
+        const uint64_t s = state.load(std::memory_order_acquire);
+        if ((s & OWNERSHIP_MASK) == 0)
+            slim_writer_wake(state, s);
+    }
+
+    void slim_rw_mutex::read_lock() {
+        while (true) {
+            const uint64_t prev = state.fetch_add(READER_ONE, std::memory_order_acquire);
+            if ((prev & (WRITER_LOCKED | HAS_WRITER_WAITERS)) == 0)
+                return;
+            slim_reader_left(state, state.fetch_sub(READER_ONE, std::memory_order_acq_rel));
+            futex::wait_on_address(&state, &slim_rw_read_probe, nullptr, {RW_READER_KEY});
+        }
+    }
+
+    bool slim_rw_mutex::try_read_lock() noexcept {
+        const uint64_t prev = state.fetch_add(READER_ONE, std::memory_order_acquire);
+        if ((prev & (WRITER_LOCKED | HAS_WRITER_WAITERS)) == 0)
+            return true;
+        slim_reader_left(state, state.fetch_sub(READER_ONE, std::memory_order_acq_rel));
+        return false;
+    }
+
+    bool slim_rw_mutex::try_read_lock_until(fast_task::time_point time_point) {
+        while (true) {
+            const uint64_t prev = state.fetch_add(READER_ONE, std::memory_order_acquire);
+            if ((prev & (WRITER_LOCKED | HAS_WRITER_WAITERS)) == 0)
+                return true;
+            slim_reader_left(state, state.fetch_sub(READER_ONE, std::memory_order_acq_rel));
+            if (!futex::wait_on_address_until(&state, &slim_rw_read_probe, time_point, nullptr, {RW_READER_KEY}))
+                return false;
+        }
+    }
+
+    void slim_rw_mutex::read_unlock() noexcept {
+        slim_reader_left(state, state.fetch_sub(READER_ONE, std::memory_order_acq_rel));
+    }
+
+    bool slim_rw_mutex::is_read_locked() const noexcept {
+        return (state.load(std::memory_order_relaxed) & READER_COUNT_MASK) != 0;
+    }
+
+    void slim_rw_mutex::write_lock() {
+        uint64_t cur = 0;
+        while (true) {
+            if ((cur & OWNERSHIP_MASK) == 0) {
+                if (state.compare_exchange_weak(cur, cur | WRITER_LOCKED, std::memory_order_acquire, std::memory_order_relaxed))
+                    return;
+                continue;
+            }
+            futex::wait_on_address(&state, &slim_rw_write_probe, nullptr, {RW_WRITER_KEY});
+            cur = 0;
+        }
+    }
+
+    bool slim_rw_mutex::try_write_lock() noexcept {
+        uint64_t cur = 0;
+        while ((cur & OWNERSHIP_MASK) == 0) {
+            if (state.compare_exchange_weak(cur, cur | WRITER_LOCKED, std::memory_order_acquire, std::memory_order_relaxed))
+                return true;
+        }
+        return false;
+    }
+
+    bool slim_rw_mutex::try_write_lock_until(fast_task::time_point time_point) {
+        uint64_t cur = 0;
+        while (true) {
+            if ((cur & OWNERSHIP_MASK) == 0) {
+                if (state.compare_exchange_weak(cur, cur | WRITER_LOCKED, std::memory_order_acquire, std::memory_order_relaxed))
+                    return true;
+                continue;
+            }
+            if (!futex::wait_on_address_until(&state, &slim_rw_write_probe, time_point, nullptr, {RW_WRITER_KEY})) {
+                cleanup_timed_out_write_waiter();
+                return false;
+            }
+            cur = 0;
+        }
+    }
+
+    void slim_rw_mutex::write_unlock() noexcept {
+        const uint64_t prev = state.fetch_and(~WRITER_LOCKED, std::memory_order_acq_rel);
+        if ((prev & (HAS_WRITER_WAITERS | HAS_READER_WAITERS)) != 0)
+            slim_writer_wake(state, prev);
+    }
+
+    bool slim_rw_mutex::is_write_locked() const noexcept {
+        return (state.load(std::memory_order_relaxed) & WRITER_LOCKED) != 0;
+    }
+
+    bool slim_rw_mutex::enter_read_wait(const task& task_obj, enter_state& st) {
+        uint64_t cur = state.load(std::memory_order_relaxed);
+        while ((cur & (WRITER_LOCKED | HAS_WRITER_WAITERS)) == 0) {
+            if (state.compare_exchange_weak(cur, cur + READER_ONE, std::memory_order_acquire, std::memory_order_relaxed))
+                return true;
+        }
+        return futex::enter_wait_on_address_lock(
+            task_obj,
+            &state,
+            &slim_rw_read_probe,
+            &slim_rw_read_lock_cb,
+            st,
+            nullptr,
+            {RW_READER_KEY},
+            &slim_rw_read_rollback_cb
+        );
+    }
+
+    bool slim_rw_mutex::enter_read_wait_until(const task& task_obj, enter_state& st, fast_task::time_point time_point) {
+        get_data(task_obj).set_time_end(false);
+        uint64_t cur = state.load(std::memory_order_relaxed);
+        while ((cur & (WRITER_LOCKED | HAS_WRITER_WAITERS)) == 0) {
+            if (state.compare_exchange_weak(cur, cur + READER_ONE, std::memory_order_acquire, std::memory_order_relaxed))
+                return true;
+        }
+        return futex::enter_wait_on_address_lock_until(
+            task_obj,
+            &state,
+            &slim_rw_read_probe,
+            &slim_rw_read_lock_cb,
+            st,
+            time_point,
+            nullptr,
+            {RW_READER_KEY},
+            &slim_rw_read_rollback_cb
+        );
+    }
+
+    bool slim_rw_mutex::enter_write_wait(const task& task_obj, enter_state& st) {
+        uint64_t cur = 0;
+        while ((cur & OWNERSHIP_MASK) == 0) {
+            if (state.compare_exchange_weak(cur, cur | WRITER_LOCKED, std::memory_order_acquire, std::memory_order_relaxed))
+                return true;
+        }
+        return futex::enter_wait_on_address_lock(
+            task_obj,
+            &state,
+            &slim_rw_write_probe,
+            &slim_rw_write_lock_cb,
+            st,
+            nullptr,
+            {RW_WRITER_KEY},
+            &slim_rw_write_rollback_cb
+        );
+    }
+
+    bool slim_rw_mutex::enter_write_wait_until(const task& task_obj, enter_state& st, fast_task::time_point time_point) {
+        get_data(task_obj).set_time_end(false);
+        uint64_t cur = 0;
+        while ((cur & OWNERSHIP_MASK) == 0) {
+            if (state.compare_exchange_weak(cur, cur | WRITER_LOCKED, std::memory_order_acquire, std::memory_order_relaxed))
+                return true;
+        }
+        return futex::enter_wait_on_address_lock_until(
+            task_obj,
+            &state,
+            &slim_rw_write_probe,
+            &slim_rw_write_lock_cb,
+            st,
+            time_point,
+            nullptr,
+            {RW_WRITER_KEY},
+            &slim_rw_write_rollback_cb
         );
     }
 }

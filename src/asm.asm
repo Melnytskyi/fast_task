@@ -299,6 +299,173 @@ thread_interrupter_asm_zmm PROC FRAME
     ret
 thread_interrupter_asm_zmm ENDP
 
+; AVX-512F variant without AVX-512BW (uses kmovw instead of kmovq) (E-01)
+thread_interrupter_asm_zmm_f PROC FRAME
+    ;inserted_context + arg (16 bytes) already pushed by insert_context
+    .allocstack 16
+    push rbp
+    .pushreg rbp
+
+    ;save flags
+    pushfq
+    .allocstack 8
+
+    ;save registers
+    push rax
+    .pushreg rax
+    push rbx
+    .pushreg rbx
+    push rcx
+    .pushreg rcx
+    push rdx
+    .pushreg rdx
+    push rsi
+    .pushreg rsi
+    push rdi
+    .pushreg rdi
+    push r8
+    .pushreg r8
+    push r9
+    .pushreg r9
+    push r10
+    .pushreg r10
+    push r11
+    .pushreg r11
+    push r12
+    .pushreg r12
+    push r13
+    .pushreg r13
+    push r14
+    .pushreg r14
+    push r15
+    .pushreg r15
+    mov rbp, rsp
+    .setframe rbp, 0h
+    .endprolog
+
+    ;save zmm0-zmm31 (800h) + k0-k7 (40h) = 840h bytes, 64-byte aligned
+    sub rsp, 840h
+    and rsp, 0ffffffffffffffc0h
+    vmovups [rsp], zmm0
+    vmovups [rsp+40h], zmm1
+    vmovups [rsp+80h], zmm2
+    vmovups [rsp+0c0h], zmm3
+    vmovups [rsp+100h], zmm4
+    vmovups [rsp+140h], zmm5
+    vmovups [rsp+180h], zmm6
+    vmovups [rsp+1c0h], zmm7
+    vmovups [rsp+200h], zmm8
+    vmovups [rsp+240h], zmm9
+    vmovups [rsp+280h], zmm10
+    vmovups [rsp+2c0h], zmm11
+    vmovups [rsp+300h], zmm12
+    vmovups [rsp+340h], zmm13
+    vmovups [rsp+380h], zmm14
+    vmovups [rsp+3c0h], zmm15
+    vmovups [rsp+400h], zmm16
+    vmovups [rsp+440h], zmm17
+    vmovups [rsp+480h], zmm18
+    vmovups [rsp+4c0h], zmm19
+    vmovups [rsp+500h], zmm20
+    vmovups [rsp+540h], zmm21
+    vmovups [rsp+580h], zmm22
+    vmovups [rsp+5c0h], zmm23
+    vmovups [rsp+600h], zmm24
+    vmovups [rsp+640h], zmm25
+    vmovups [rsp+680h], zmm26
+    vmovups [rsp+6c0h], zmm27
+    vmovups [rsp+700h], zmm28
+    vmovups [rsp+740h], zmm29
+    vmovups [rsp+780h], zmm30
+    vmovups [rsp+7c0h], zmm31
+    kmovw word ptr [rsp+800h], k0
+    kmovw word ptr [rsp+808h], k1
+    kmovw word ptr [rsp+810h], k2
+    kmovw word ptr [rsp+818h], k3
+    kmovw word ptr [rsp+820h], k4
+    kmovw word ptr [rsp+828h], k5
+    kmovw word ptr [rsp+830h], k6
+    kmovw word ptr [rsp+838h], k7
+
+    mov rax, [rbp + 136] ;get interrupter
+    mov rcx, [rbp + 128] ;get args
+    and rsp, 0fffffffffffffff0h
+    ;make shadow space for Windows x64 ABI
+    sub rsp, 20h
+    cld
+    ;call void interrupter(void*)
+    call rax
+
+    ;restore zmm0-zmm31 and k0-k7 from the exact saved base
+    mov rsp, rbp
+    sub rsp, 840h
+    and rsp, 0ffffffffffffffc0h
+    kmovw k0, word ptr [rsp+800h]
+    kmovw k1, word ptr [rsp+808h]
+    kmovw k2, word ptr [rsp+810h]
+    kmovw k3, word ptr [rsp+818h]
+    kmovw k4, word ptr [rsp+820h]
+    kmovw k5, word ptr [rsp+828h]
+    kmovw k6, word ptr [rsp+830h]
+    kmovw k7, word ptr [rsp+838h]
+    vmovups zmm0, [rsp]
+    vmovups zmm1, [rsp+40h]
+    vmovups zmm2, [rsp+80h]
+    vmovups zmm3, [rsp+0c0h]
+    vmovups zmm4, [rsp+100h]
+    vmovups zmm5, [rsp+140h]
+    vmovups zmm6, [rsp+180h]
+    vmovups zmm7, [rsp+1c0h]
+    vmovups zmm8, [rsp+200h]
+    vmovups zmm9, [rsp+240h]
+    vmovups zmm10, [rsp+280h]
+    vmovups zmm11, [rsp+2c0h]
+    vmovups zmm12, [rsp+300h]
+    vmovups zmm13, [rsp+340h]
+    vmovups zmm14, [rsp+380h]
+    vmovups zmm15, [rsp+3c0h]
+    vmovups zmm16, [rsp+400h]
+    vmovups zmm17, [rsp+440h]
+    vmovups zmm18, [rsp+480h]
+    vmovups zmm19, [rsp+4c0h]
+    vmovups zmm20, [rsp+500h]
+    vmovups zmm21, [rsp+540h]
+    vmovups zmm22, [rsp+580h]
+    vmovups zmm23, [rsp+5c0h]
+    vmovups zmm24, [rsp+600h]
+    vmovups zmm25, [rsp+640h]
+    vmovups zmm26, [rsp+680h]
+    vmovups zmm27, [rsp+6c0h]
+    vmovups zmm28, [rsp+700h]
+    vmovups zmm29, [rsp+740h]
+    vmovups zmm30, [rsp+780h]
+    vmovups zmm31, [rsp+7c0h]
+
+    mov rsp, rbp
+    mov rax, [rbp + 112]
+    mov [rbp + 136], rax
+    mov rax, [rbp + 120]
+    mov [rbp + 128], rax
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    add rsp, 16
+    pop rbp
+    popfq
+    ret
+thread_interrupter_asm_zmm_f ENDP
+
 thread_interrupter_asm_ymm PROC FRAME
     ;inserted_context + arg (16 bytes) already pushed by insert_context
     .allocstack 16

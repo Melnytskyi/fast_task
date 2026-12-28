@@ -26,11 +26,11 @@ class UdpPeerTest : public SchedulerFixture {};
 
 TEST_F(UdpTest, SendRecvLoopback) {
     run_task([] {
-        auto server = udp_socket::bind(address("127.0.0.1", 0));
+        auto server = udp_socket::bind(fast_task::as_expected, address("127.0.0.1", 0));
         ASSERT_TRUE(server.has_value());
         uint16_t server_port = server->local_address().port();
 
-        auto client = udp_socket::bind(address("127.0.0.1", 0));
+        auto client = udp_socket::bind(fast_task::as_expected, address("127.0.0.1", 0));
         ASSERT_TRUE(client.has_value());
 
         const std::string msg = "hello udp";
@@ -57,11 +57,11 @@ TEST_F(UdpTest, SendRecvLoopback) {
 
 TEST_F(UdpTest, VectoredSendRecv) {
     run_task([] {
-        auto server = udp_socket::bind(address("127.0.0.1", 0));
+        auto server = udp_socket::bind(fast_task::as_expected, address("127.0.0.1", 0));
         ASSERT_TRUE(server.has_value());
         uint16_t server_port = server->local_address().port();
 
-        auto client = udp_socket::bind(address("127.0.0.1", 0));
+        auto client = udp_socket::bind(fast_task::as_expected, address("127.0.0.1", 0));
         ASSERT_TRUE(client.has_value());
 
         const uint8_t p1[] = {1, 2, 3};
@@ -95,11 +95,11 @@ TEST_F(UdpTest, VectoredSendRecv) {
 TEST_F(UdpTest, MultipleDatagrams) {
     constexpr int N = 8;
     run_task([&] {
-        auto server = udp_socket::bind(address("127.0.0.1", 0));
+        auto server = udp_socket::bind(fast_task::as_expected, address("127.0.0.1", 0));
         ASSERT_TRUE(server.has_value());
         uint16_t server_port = server->local_address().port();
 
-        auto client = udp_socket::bind(address("127.0.0.1", 0));
+        auto client = udp_socket::bind(fast_task::as_expected, address("127.0.0.1", 0));
         ASSERT_TRUE(client.has_value());
 
         for (int i = 0; i < N; ++i) {
@@ -128,12 +128,12 @@ TEST_F(UdpTest, MultipleDatagrams) {
 TEST_F(UdpPeerTest, ConnectedSendRecv) {
     run_task([] {
         // Raw server socket for the other side
-        auto server = udp_socket::bind(address("127.0.0.1", 0));
+        auto server = udp_socket::bind(fast_task::as_expected, address("127.0.0.1", 0));
         ASSERT_TRUE(server.has_value());
         uint16_t server_port = server->local_address().port();
 
         // Peer connects to server
-        auto peer = udp_peer::connect(address("127.0.0.1", server_port));
+        auto peer = udp_peer::connect(fast_task::as_expected, address("127.0.0.1", server_port));
         ASSERT_TRUE(peer.has_value());
         uint16_t peer_port = peer->local_address().port();
 
@@ -167,11 +167,11 @@ TEST_F(UdpPeerTest, ConnectedSendRecv) {
 
 TEST_F(UdpPeerTest, VectoredSendRecv) {
     run_task([] {
-        auto server = udp_socket::bind(address("127.0.0.1", 0));
+        auto server = udp_socket::bind(fast_task::as_expected, address("127.0.0.1", 0));
         ASSERT_TRUE(server.has_value());
         uint16_t server_port = server->local_address().port();
 
-        auto peer = udp_peer::connect(address("127.0.0.1", server_port));
+        auto peer = udp_peer::connect(fast_task::as_expected, address("127.0.0.1", server_port));
         ASSERT_TRUE(peer.has_value());
 
         const uint8_t a[] = {0xAA, 0xBB};
@@ -197,11 +197,11 @@ TEST_F(UdpPeerTest, VectoredSendRecv) {
 
 TEST_F(UdpPeerTest, PeerVectoredRecv) {
     run_task([] {
-        auto server = udp_socket::bind(address("127.0.0.1", 0));
+        auto server = udp_socket::bind(fast_task::as_expected, address("127.0.0.1", 0));
         ASSERT_TRUE(server.has_value());
         uint16_t server_port = server->local_address().port();
 
-        auto peer = udp_peer::connect(address("127.0.0.1", server_port));
+        auto peer = udp_peer::connect(fast_task::as_expected, address("127.0.0.1", server_port));
         ASSERT_TRUE(peer.has_value());
         uint16_t peer_port = peer->local_address().port();
 
@@ -227,8 +227,8 @@ TEST_F(UdpPeerTest, PeerVectoredRecv) {
 TEST_F(UdpTest, ConcurrentRecvAndSendSameSocket) {
     constexpr int N = 16;
     run_task([] {
-        auto sock_a = udp_socket::bind(address("127.0.0.1", 0));
-        auto sock_b = udp_socket::bind(address("127.0.0.1", 0));
+        auto sock_a = udp_socket::bind(fast_task::as_expected, address("127.0.0.1", 0));
+        auto sock_b = udp_socket::bind(fast_task::as_expected, address("127.0.0.1", 0));
         ASSERT_TRUE(sock_a.has_value());
         ASSERT_TRUE(sock_b.has_value());
         uint16_t port_b = sock_b->local_address().port();
@@ -289,12 +289,12 @@ TEST(UdpDriverDeadlockTest, NativeCloseWithGlobalMaxWorkersZero) {
     // Case A: 0 pools and 0 global workers -> native close must not deadlock or spawn global workers.
     configure_zero_global();
     {
-        auto server = udp_socket::bind(address("127.0.0.1", 0));
+        auto server = udp_socket::bind(fast_task::as_expected, address("127.0.0.1", 0));
         ASSERT_TRUE(server.has_value());
         const uint16_t port = server->local_address().port();
         ASSERT_GT(port, 0u);
 
-        auto peer = udp_peer::connect(address("127.0.0.1", port));
+        auto peer = udp_peer::connect(fast_task::as_expected, address("127.0.0.1", port));
         ASSERT_TRUE(peer.has_value());
         EXPECT_GT(peer->local_address().port(), 0u);
 
@@ -316,11 +316,11 @@ TEST(UdpDriverDeadlockTest, NativeCloseWithGlobalMaxWorkersZero) {
         popts.allow_driver_polling = true;
         auto pool = ft::scheduler::worker_pool::create(popts);
 
-        auto server = udp_socket::bind(address("127.0.0.1", 0));
+        auto server = udp_socket::bind(fast_task::as_expected, address("127.0.0.1", 0));
         ASSERT_TRUE(server.has_value());
         const uint16_t port = server->local_address().port();
 
-        auto peer = udp_peer::connect(address("127.0.0.1", port));
+        auto peer = udp_peer::connect(fast_task::as_expected, address("127.0.0.1", port));
         ASSERT_TRUE(peer.has_value());
 
         auto ping_task = ft::task::create([&] {

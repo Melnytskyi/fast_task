@@ -13,28 +13,62 @@
 #include <fast_task/file.hpp>
 
 namespace fast_task::net {
+    namespace {
+        HANDLE open_sendfile_utf8(const char* file_path, size_t file_path_len, int& out_err) noexcept {
+            if (!file_path || file_path_len == 0) {
+                out_err = ERROR_INVALID_PARAMETER;
+                return INVALID_HANDLE_VALUE;
+            }
+            const int needed = ::MultiByteToWideChar(
+                CP_UTF8, 0, file_path, static_cast<int>(file_path_len), nullptr, 0
+            );
+            if (needed <= 0) {
+                out_err = static_cast<int>(::GetLastError());
+                return INVALID_HANDLE_VALUE;
+            }
+            std::wstring wide_path(static_cast<size_t>(needed), L'\0');
+            if (::MultiByteToWideChar(
+                    CP_UTF8, 0, file_path, static_cast<int>(file_path_len), wide_path.data(), needed
+                ) <= 0) {
+                out_err = static_cast<int>(::GetLastError());
+                return INVALID_HANDLE_VALUE;
+            }
+            HANDLE h = ::CreateFileW(
+                wide_path.c_str(),
+                GENERIC_READ,
+                FILE_SHARE_READ,
+                NULL,
+                OPEN_EXISTING,
+                FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OVERLAPPED,
+                NULL
+            );
+            if (h == INVALID_HANDLE_VALUE)
+                out_err = static_cast<int>(::GetLastError());
+            return h;
+        }
+    } // namespace
+
     struct FT_API_LOCAL transmit_file_state : public native_state {
         HANDLE file_handle = INVALID_HANDLE_VALUE;
         bool close_file_on_complete = false;
 
-        explicit transmit_file_state(io::io_callback cb) : native_state(cb) {
-            on_complete = [](void* base) {
-                auto* s = static_cast<transmit_file_state*>(base);
-                if (s->close_file_on_complete && s->file_handle != INVALID_HANDLE_VALUE) {
-                    ::CloseHandle(s->file_handle);
-                    s->file_handle = INVALID_HANDLE_VALUE;
-                    s->close_file_on_complete = false;
-                }
-            };
-        }
-
-        ~transmit_file_state() {
-            cancel_and_wait();
+        void close_owned_file() noexcept {
             if (close_file_on_complete && file_handle != INVALID_HANDLE_VALUE) {
                 ::CloseHandle(file_handle);
                 file_handle = INVALID_HANDLE_VALUE;
                 close_file_on_complete = false;
             }
+        }
+
+        explicit transmit_file_state(io::io_callback cb) : native_state(cb) {
+            on_complete = [](void* base) {
+                static_cast<transmit_file_state*>(base)->close_owned_file();
+            };
+        }
+
+        ~transmit_file_state() {
+            cancel_and_wait();
+            close_owned_file();
         }
     };
 
@@ -44,46 +78,15 @@ namespace fast_task::net {
         explicit transmit_filev_state(io::io_callback cb) : transmit_file_state(cb) {}
     };
 
-    int32_t tcp_socket::send_file(const char* file_path, size_t file_path_len, uint32_t data_len, uint64_t offset, uint32_t chunks_size) {
-        opaque_network_state state;
-        int32_t res = 0;
-        wait_sync_net_op([&](const task& t) {
-            return tcp_socket::enter_send_file(t, state, res, file_path, file_path_len, data_len, offset, chunks_size);
-        });
-        return res;
-    }
-
-    int32_t tcp_socket::send_file(class fast_task::file::file_handle& file, uint32_t data_len, uint64_t offset, uint32_t chunks_size) {
-        opaque_network_state state;
-        int32_t res = 0;
-        wait_sync_net_op([&](const task& t) {
-            return tcp_socket::enter_send_file(t, state, res, file, data_len, offset, chunks_size);
-        });
-        return res;
-    }
-
-    int32_t tcp_socket::sendv_file(const std::span<const uint8_t> prefix, const std::span<const uint8_t> postfix, const char* file_path, size_t file_path_len, uint32_t data_len, uint64_t offset, uint32_t chunks_size) {
-        opaque_network_state state;
-        int32_t res = 0;
-        wait_sync_net_op([&](const task& t) {
-            return tcp_socket::enter_sendv_file(t, state, res, prefix, postfix, file_path, file_path_len, data_len, offset, chunks_size);
-        });
-        return res;
-    }
-
-    int32_t tcp_socket::sendv_file(const std::span<const uint8_t> prefix, const std::span<const uint8_t> postfix, class fast_task::file::file_handle& file, uint32_t data_len, uint64_t offset, uint32_t chunks_size) {
-        opaque_network_state state;
-        int32_t res = 0;
-        wait_sync_net_op([&](const task& t) {
-            return tcp_socket::enter_sendv_file(t, state, res, prefix, postfix, file, data_len, offset, chunks_size);
-        });
-        return res;
-    }
-
     bool tcp_socket::enter_send_file(const task& t, opaque_network_state& state, int32_t& bytes_sent, const char* file_path, size_t file_path_len, uint32_t data_len, uint64_t offset, uint32_t chunks_size) {
         if (!handle || handle->get_socket() == INVALID_SOCKET) {
             bytes_sent = -1;
             state.use<native_state>(nullptr)->error = WSAENOTSOCK;
+            return true;
+        }
+        if (!handle->ensure_registered()) {
+            bytes_sent = -1;
+            state.use<native_state>(nullptr)->error = WSAEOPNOTSUPP;
             return true;
         }
 
@@ -92,32 +95,41 @@ namespace fast_task::net {
         ns.awaiting_task = t;
         ns.out_processed_bytes = &bytes_sent;
 
-        if (!file_path) {
-            bytes_sent = -1;
-            ns.error = ERROR_INVALID_PARAMETER;
-            return true;
-        }
-        std::string path_str(file_path, file_path_len);
-        ns.file_handle = ::CreateFileA(path_str.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+        int open_err = 0;
+        ns.file_handle = open_sendfile_utf8(file_path, file_path_len, open_err);
         if (ns.file_handle == INVALID_HANDLE_VALUE) {
             bytes_sent = -1;
-            ns.error = ::GetLastError();
+            ns.error = open_err;
             return true;
         }
         ns.close_file_on_complete = true;
 
+        const SOCKET op_sock = handle->get_socket_for_ops();
+        if (op_sock == INVALID_SOCKET) {
+            ns.close_owned_file();
+            bytes_sent = -1;
+            ns.error = WSAENOTSOCK;
+            return true;
+        }
+
+        if (!arm_win_net_deadline(ns, 0)) {
+            ns.close_owned_file();
+            bytes_sent = -1;
+            return true;
+        }
         ns.overlapped.Offset = static_cast<DWORD>(offset & 0xFFFFFFFF);
         ns.overlapped.OffsetHigh = static_cast<DWORD>((offset >> 32) & 0xFFFFFFFF);
         ns.error = WSA_IO_PENDING;
-        ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
+        ns.arm_cancel(reinterpret_cast<HANDLE>(op_sock));
         io::on_win_op_started();
 
-        BOOL res = _TransmitFile(handle->get_socket_for_ops(), ns.file_handle, data_len, chunks_size, &ns.overlapped, NULL, 0);
+        BOOL res = _TransmitFile(op_sock, ns.file_handle, data_len, chunks_size, &ns.overlapped, NULL, 0);
 
         if (res == TRUE) {
             if (!handle->skips_iocp_on_success())
                 return false;
             ns.disarm_cancel();
+            fast_task::io_deadline_node::disarm(ns.deadline);
             io::on_win_op_finished();
             ns.error = 0;
             if (data_len == 0) {
@@ -129,6 +141,7 @@ namespace fast_task::net {
             } else {
                 bytes_sent = static_cast<int32_t>(data_len);
             }
+            ns.close_owned_file();
             return true;
         }
         int err = ::WSAGetLastError();
@@ -137,7 +150,9 @@ namespace fast_task::net {
         }
 
         ns.disarm_cancel();
+        fast_task::io_deadline_node::disarm(ns.deadline);
         io::on_win_op_finished();
+        ns.close_owned_file();
         bytes_sent = -1;
         ns.error = err;
         return true;
@@ -149,6 +164,11 @@ namespace fast_task::net {
             state.use<native_state>(nullptr)->error = WSAENOTSOCK;
             return true;
         }
+        if (!handle->ensure_registered()) {
+            bytes_sent = -1;
+            state.use<native_state>(nullptr)->error = WSAEOPNOTSUPP;
+            return true;
+        }
 
         auto& ns = *state.use<transmit_file_state>(&net_iocp_callback);
         ns.io_sock = handle->get_socket();
@@ -157,19 +177,36 @@ namespace fast_task::net {
 
         ns.file_handle = static_cast<HANDLE>(file_path.internal_get_handle());
         ns.close_file_on_complete = false;
+        if (ns.file_handle == INVALID_HANDLE_VALUE || ns.file_handle == nullptr) {
+            bytes_sent = -1;
+            ns.error = WSAEBADF;
+            return true;
+        }
 
+        const SOCKET op_sock = handle->get_socket_for_ops();
+        if (op_sock == INVALID_SOCKET) {
+            bytes_sent = -1;
+            ns.error = WSAENOTSOCK;
+            return true;
+        }
+
+        if (!arm_win_net_deadline(ns, 0)) {
+            bytes_sent = -1;
+            return true;
+        }
         ns.overlapped.Offset = static_cast<DWORD>(offset & 0xFFFFFFFF);
         ns.overlapped.OffsetHigh = static_cast<DWORD>((offset >> 32) & 0xFFFFFFFF);
         ns.error = WSA_IO_PENDING;
-        ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
+        ns.arm_cancel(reinterpret_cast<HANDLE>(op_sock));
         io::on_win_op_started();
 
-        BOOL res = _TransmitFile(handle->get_socket_for_ops(), ns.file_handle, data_len, chunks_size, &ns.overlapped, NULL, 0);
+        BOOL res = _TransmitFile(op_sock, ns.file_handle, data_len, chunks_size, &ns.overlapped, NULL, 0);
 
         if (res == TRUE) {
             if (!handle->skips_iocp_on_success())
                 return false;
             ns.disarm_cancel();
+            fast_task::io_deadline_node::disarm(ns.deadline);
             io::on_win_op_finished();
             ns.error = 0;
             if (data_len == 0) {
@@ -189,6 +226,7 @@ namespace fast_task::net {
         }
 
         ns.disarm_cancel();
+        fast_task::io_deadline_node::disarm(ns.deadline);
         io::on_win_op_finished();
         bytes_sent = -1;
         ns.error = err;
@@ -204,25 +242,33 @@ namespace fast_task::net {
             state.use<native_state>(nullptr)->error = WSAENOTSOCK;
             return true;
         }
+        if (!handle->ensure_registered()) {
+            bytes_sent = -1;
+            state.use<native_state>(nullptr)->error = WSAEOPNOTSUPP;
+            return true;
+        }
 
         auto& ns = *state.use<transmit_filev_state>(&net_iocp_callback);
         ns.io_sock = handle->get_socket();
         ns.awaiting_task = t;
         ns.out_processed_bytes = &bytes_sent;
 
-        if (!file_path) {
-            bytes_sent = -1;
-            ns.error = ERROR_INVALID_PARAMETER;
-            return true;
-        }
-        std::string path_str(file_path, file_path_len);
-        ns.file_handle = ::CreateFileA(path_str.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+        int open_err = 0;
+        ns.file_handle = open_sendfile_utf8(file_path, file_path_len, open_err);
         if (ns.file_handle == INVALID_HANDLE_VALUE) {
             bytes_sent = -1;
-            ns.error = ::GetLastError();
+            ns.error = open_err;
             return true;
         }
         ns.close_file_on_complete = true;
+
+        const SOCKET op_sock = handle->get_socket_for_ops();
+        if (op_sock == INVALID_SOCKET) {
+            ns.close_owned_file();
+            bytes_sent = -1;
+            ns.error = WSAENOTSOCK;
+            return true;
+        }
 
         if (!prefix.empty()) {
             ns.tfb.Head = const_cast<uint8_t*>(prefix.data());
@@ -233,18 +279,24 @@ namespace fast_task::net {
             ns.tfb.TailLength = static_cast<DWORD>(postfix.size());
         }
 
+        if (!arm_win_net_deadline(ns, 0)) {
+            ns.close_owned_file();
+            bytes_sent = -1;
+            return true;
+        }
         ns.overlapped.Offset = static_cast<DWORD>(offset & 0xFFFFFFFF);
         ns.overlapped.OffsetHigh = static_cast<DWORD>((offset >> 32) & 0xFFFFFFFF);
         ns.error = WSA_IO_PENDING;
-        ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
+        ns.arm_cancel(reinterpret_cast<HANDLE>(op_sock));
         io::on_win_op_started();
 
-        BOOL res = _TransmitFile(handle->get_socket(), ns.file_handle, data_len, chunks_size, &ns.overlapped, (ns.tfb.HeadLength || ns.tfb.TailLength) ? &ns.tfb : NULL, 0);
+        BOOL res = _TransmitFile(op_sock, ns.file_handle, data_len, chunks_size, &ns.overlapped, (ns.tfb.HeadLength || ns.tfb.TailLength) ? &ns.tfb : NULL, 0);
 
         if (res == TRUE) {
             if (!handle->skips_iocp_on_success())
                 return false;
             ns.disarm_cancel();
+            fast_task::io_deadline_node::disarm(ns.deadline);
             io::on_win_op_finished();
             ns.error = 0;
             uint64_t file_bytes = data_len;
@@ -254,6 +306,7 @@ namespace fast_task::net {
                     file_bytes = static_cast<uint64_t>(fsz.QuadPart) - offset;
             }
             bytes_sent = static_cast<int32_t>(file_bytes + prefix.size() + postfix.size());
+            ns.close_owned_file();
             return true;
         }
         int err = ::WSAGetLastError();
@@ -262,7 +315,9 @@ namespace fast_task::net {
         }
 
         ns.disarm_cancel();
+        fast_task::io_deadline_node::disarm(ns.deadline);
         io::on_win_op_finished();
+        ns.close_owned_file();
         bytes_sent = -1;
         ns.error = err;
         return true;
@@ -277,6 +332,11 @@ namespace fast_task::net {
             state.use<native_state>(nullptr)->error = WSAENOTSOCK;
             return true;
         }
+        if (!handle->ensure_registered()) {
+            bytes_sent = -1;
+            state.use<native_state>(nullptr)->error = WSAEOPNOTSUPP;
+            return true;
+        }
 
         auto& ns = *state.use<transmit_filev_state>(&net_iocp_callback);
         ns.io_sock = handle->get_socket();
@@ -285,6 +345,18 @@ namespace fast_task::net {
 
         ns.file_handle = static_cast<HANDLE>(file_path.internal_get_handle());
         ns.close_file_on_complete = false;
+        if (ns.file_handle == INVALID_HANDLE_VALUE || ns.file_handle == nullptr) {
+            bytes_sent = -1;
+            ns.error = WSAEBADF;
+            return true;
+        }
+
+        const SOCKET op_sock = handle->get_socket_for_ops();
+        if (op_sock == INVALID_SOCKET) {
+            bytes_sent = -1;
+            ns.error = WSAENOTSOCK;
+            return true;
+        }
 
         if (!prefix.empty()) {
             ns.tfb.Head = const_cast<uint8_t*>(prefix.data());
@@ -295,18 +367,23 @@ namespace fast_task::net {
             ns.tfb.TailLength = static_cast<DWORD>(postfix.size());
         }
 
+        if (!arm_win_net_deadline(ns, 0)) {
+            bytes_sent = -1;
+            return true;
+        }
         ns.overlapped.Offset = static_cast<DWORD>(offset & 0xFFFFFFFF);
         ns.overlapped.OffsetHigh = static_cast<DWORD>((offset >> 32) & 0xFFFFFFFF);
         ns.error = WSA_IO_PENDING;
-        ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
+        ns.arm_cancel(reinterpret_cast<HANDLE>(op_sock));
         io::on_win_op_started();
 
-        BOOL res = _TransmitFile(handle->get_socket(), ns.file_handle, data_len, chunks_size, &ns.overlapped, (ns.tfb.HeadLength || ns.tfb.TailLength) ? &ns.tfb : NULL, 0);
+        BOOL res = _TransmitFile(op_sock, ns.file_handle, data_len, chunks_size, &ns.overlapped, (ns.tfb.HeadLength || ns.tfb.TailLength) ? &ns.tfb : NULL, 0);
 
         if (res == TRUE) {
             if (!handle->skips_iocp_on_success())
                 return false;
             ns.disarm_cancel();
+            fast_task::io_deadline_node::disarm(ns.deadline);
             io::on_win_op_finished();
             ns.error = 0;
             uint64_t file_bytes = data_len;
@@ -324,6 +401,7 @@ namespace fast_task::net {
         }
 
         ns.disarm_cancel();
+        fast_task::io_deadline_node::disarm(ns.deadline);
         io::on_win_op_finished();
         bytes_sent = -1;
         ns.error = err;

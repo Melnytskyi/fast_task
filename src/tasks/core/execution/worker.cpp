@@ -9,6 +9,7 @@
 #include <fast_task/shared.hpp>
 #include <tasks/core/execution/executors_local.hpp>
 #include <tasks/core/runtime/allocators.hpp>
+#include <tasks/core/notify/driver.hpp>
 #include <tasks/core/runtime/runtime.hpp>
 
 namespace fast_task {
@@ -79,6 +80,7 @@ namespace fast_task {
         curr_task.reset();
         transfer_state.pending.reset();
         pending_timer = fast_task::time_point::min();
+        local_timer_poll_tasks = 0;
         driver_poll_tasks = 0;
         pending_unlock_spin = nullptr;
         pending_post_unlock_fn = nullptr;
@@ -95,11 +97,14 @@ namespace fast_task {
         counters_enabled = true;
         driver_polling_enabled = false;
         is_spawned = false;
+        is_serving_timers = false;
         slot_flags = 0;
         consumer_token_slot = UINT32_MAX;
     }
 
     executors_local::~executors_local() {
+        is_serving_timers = false;
+        migrate_local_timers(this, true);
         reset();
         if (stw.registered)
             glob.stw.unregister_slot(stw);

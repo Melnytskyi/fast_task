@@ -7,15 +7,45 @@
 #ifndef SRC_NET_SHARED_HELPERS
 #define SRC_NET_SHARED_HELPERS
 
+#include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <thread>
 
+#include "net_address_internal.hpp"
 #include <fast_task/task.hpp>
 #include <tasks/core/execution/context_switch.hpp>
 #include <tasks/core/execution/executors_local.hpp>
+#include <tasks/core/notify/driver.hpp>
+#include <tasks/core/notify/io_deadline.hpp>
 #include <tasks/core/runtime/allocators.hpp>
 #include <tasks/core/runtime/runtime.hpp>
+#include <tasks/util/hashed_timing_wheel.hpp>
 
 namespace fast_task::net::detail {
+    struct FT_API_LOCAL small_64_pooled {
+        static void* operator new(size_t size) {
+            if (size <= small_64_allocator::block_size - sizeof(uint16_t))
+                return alloc_pool_64();
+            return ::operator new(size);
+        }
+
+        static void operator delete(void* p, size_t size) noexcept {
+            if (!p)
+                return;
+            if (size <= small_64_allocator::block_size - sizeof(uint16_t))
+                free_pool_64(p);
+            else
+                ::operator delete(p);
+        }
+    };
+
+    template <class Fn>
+    inline void wait_sync_net_op_shared(Fn&& fn) {
+        wait_sync_net_op_erased(&fn, [](void* ctx, const task& t) -> bool {
+            return (*static_cast<Fn*>(ctx))(t);
+        });
+    }
     template <class WaiterT>
     struct sync_waiter_scope_impl {
         WaiterT*& slot;
@@ -92,6 +122,8 @@ namespace fast_task::net::detail {
         else
             delete[] p;
     }
+
+    using fast_task::io_deadline_node;
 }
 
 #endif /* SRC_NET_SHARED_HELPERS */

@@ -40,6 +40,9 @@
 #endif
 #ifdef FT_ASAN_ENABLED
     #include <sanitizer/common_interface_defs.h>
+    #ifndef BOOST_USE_WINFIB
+        #define FT_ASAN_FIBER_SWITCH 1
+    #endif
 #endif
 
 namespace fast_task {
@@ -53,12 +56,14 @@ namespace fast_task {
         size_t interrupt_count = 0;
         size_t interrupt_data = 0;
 #endif
-#if PLATFORM_LINUX
+#if PLATFORM_LINUX || defined(FT_ASAN_FIBER_SWITCH)
         void* stack_ptr = nullptr;
         size_t stack_size = 0;
+#endif
+#if PLATFORM_LINUX
         unsigned int valgrind_stack_id = 0;
 #endif
-#ifdef FT_ASAN_ENABLED
+#ifdef FT_ASAN_FIBER_SWITCH
         void* asan_fake_stack = nullptr;
         const void* asan_caller_stack_bottom = nullptr;
         size_t asan_caller_stack_size = 0;

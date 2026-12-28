@@ -42,17 +42,17 @@ function layer_of(p) {
         p == "tasks/io/worker_io.hpp")
         return 0
     if (p == "tasks/core/notify/pool_wake.hpp")
-        return 3
-    if (p ~ /^tasks\/core\/pool\//)
-        return 1
-    if (p ~ /^tasks\/core\/notify\//)
-        return 2
-    if (p ~ /^tasks\/core\/runtime\//)
-        return 3
-    if (p ~ /^tasks\/core\/execution\//)
         return 4
     if (p ~ /^tasks\/io\//)
         return is_io_bridge(p) ? -1 : 1
+    if (p ~ /^tasks\/core\/pool\//)
+        return 2
+    if (p ~ /^tasks\/core\/notify\//)
+        return 3
+    if (p ~ /^tasks\/core\/runtime\//)
+        return 4
+    if (p ~ /^tasks\/core\/execution\//)
+        return 5
     return -1
 }
 
@@ -105,4 +105,11 @@ END {
     }
     exit status
 }
-' $(find src/tasks -type f -name '*.hpp' | sort)
+' $(find src/tasks -type f -name '*.hpp' | sort) || exit 1
+
+# Public-header isolation gate: installed headers must never include internal src/tasks/* headers (G-20).
+if grep -rnE '^[[:space:]]*#[[:space:]]*include[[:space:]]*[<"](tasks/|src/)' include/; then
+    echo "check_layers: public header includes internal tasks/ or src/ header" >&2
+    exit 1
+fi
+echo "check_layers: public-header isolation is clean"

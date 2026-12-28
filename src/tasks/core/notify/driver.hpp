@@ -21,6 +21,7 @@
 namespace fast_task {
     struct executors_local;
     struct timer_node;
+    struct timer_payload;
 
     struct alignas(hardware_destructive_interference_size) FT_API_LOCAL driver_context {
         // Line 1 (0..63): Driver ownership, handoff claim, active poll flag, handoff epoch
@@ -111,7 +112,6 @@ namespace fast_task {
         void park_until(executors_local* loc, fast_task::time_point max_wait, uint32_t token_before, uint32_t work_epoch_before);
         void wake();
         void handoff();
-        uint64_t handoff_with_epoch() noexcept;
         void ensure_driver();
         bool wake_existing_driver_no_spawn() noexcept;
         void wake_driver_candidate();
@@ -135,6 +135,10 @@ namespace fast_task {
     void FT_API_LOCAL arm_scheduled_task_timer(const task& t, fast_task::time_point time_point, bool is_cold);
     void FT_API_LOCAL cancel_and_free_task_timer(task_object& td) noexcept;
     void FT_API_LOCAL resetTimeWait();
+    bool FT_API_LOCAL arm_timer_node(timer_node& node, uint64_t tick, const timer_payload& payload, bool replacing = false) noexcept;
+    void FT_API_LOCAL migrate_local_timers(executors_local* loc, bool release_wheel) noexcept;
+    bool FT_API_LOCAL poll_local_timers(executors_local& loc) noexcept;
+    bool FT_API_LOCAL all_timing_wheels_empty() noexcept;
 }
 
 #endif /* FAST_TASK_CORE_DRIVER */

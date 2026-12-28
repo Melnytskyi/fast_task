@@ -4,6 +4,7 @@
 // (See accompanying file LICENSE or copy at
 // http://www.boost.org/LICENSE_1_0.txt)
 
+#include <fast_task/internal/contract.hpp>
 #include <fast_task/native.hpp>
 #include <fast_task/task.hpp>
 #include <tasks/core/execution/executors_local.hpp>
@@ -73,9 +74,13 @@ namespace fast_task {
                         task_mark_completed(*data, &loc, acc_pool_slot, false);
                 }
             }
+            // Hold run_guard (in_run >= 1) across task_mark_completed and publish_ended_status
+            // so quiescent observers cannot see idle before ended status is published (E-06).
+            const bool need_wake = data->publish_ended_status(clear_resume_requested, clear_restartable);
             if (run_guard)
                 run_guard->exit_now();
-            data->publish_ended_and_notify(clear_resume_requested, clear_restartable);
+            if (need_wake)
+                data->wake_ended_waiters();
             if (claimed && acc_pool_slot != task_object::unassigned_pool_slot)
                 task_notify_completed(&loc, acc_pool_slot);
         }
@@ -243,13 +248,13 @@ namespace fast_task {
             void* caller_fiber = __tsan_get_current_fiber();
             __tsan_switch_to_fiber(ex.tsan_fiber, 0);
 #endif
-#ifdef FT_ASAN_ENABLED
+#ifdef FT_ASAN_FIBER_SWITCH
             // Keep the caller's fake_stack strictly local so worker and fiber never overwrite each other.
             void* asan_caller_fake = nullptr;
             __sanitizer_start_switch_fiber(&asan_caller_fake, ex.stack_ptr, ex.stack_size);
 #endif
             stack_current_context = std::move(stack_current_context).resume();
-#ifdef FT_ASAN_ENABLED
+#ifdef FT_ASAN_FIBER_SWITCH
             {
                 const void* prev_bottom = nullptr;
                 size_t prev_size = 0;
@@ -275,7 +280,7 @@ namespace fast_task {
 #else
             light_stack stack_alloc(1048576 /*1 mb*/);
             auto ss = stack_alloc.allocate();
-    #if PLATFORM_LINUX
+    #if PLATFORM_LINUX || defined(FT_ASAN_FIBER_SWITCH)
             ex.stack_ptr = ((char*)ss.sp) - ss.size;
             ex.stack_size = ss.size;
     #endif
@@ -284,12 +289,12 @@ namespace fast_task {
             ex.tsan_fiber = __tsan_create_fiber(0);
             __tsan_switch_to_fiber(ex.tsan_fiber, 0);
     #endif
-    #ifdef FT_ASAN_ENABLED
+    #ifdef FT_ASAN_FIBER_SWITCH
             void* asan_caller_fake = nullptr;
             __sanitizer_start_switch_fiber(&asan_caller_fake, ex.stack_ptr, ex.stack_size);
     #endif
             stack_current_context = boost::context::callcc(std::allocator_arg, boost::context::preallocated(ss.sp, ss.size, ss), stack_alloc, context_exec);
-    #ifdef FT_ASAN_ENABLED
+    #ifdef FT_ASAN_FIBER_SWITCH
             {
                 const void* prev_bottom = nullptr;
                 size_t prev_size = 0;
@@ -318,7 +323,7 @@ namespace fast_task {
 #else
                 light_stack stack_alloc(1048576 /*1 mb*/);
                 auto ss = stack_alloc.allocate();
-    #if PLATFORM_LINUX
+    #if PLATFORM_LINUX || defined(FT_ASAN_FIBER_SWITCH)
                 ex.stack_ptr = ((char*)ss.sp) - ss.size;
                 ex.stack_size = ss.size;
     #endif
@@ -327,12 +332,12 @@ namespace fast_task {
                 ex.tsan_fiber = __tsan_create_fiber(0);
                 __tsan_switch_to_fiber(ex.tsan_fiber, 0);
     #endif
-    #ifdef FT_ASAN_ENABLED
+    #ifdef FT_ASAN_FIBER_SWITCH
                 void* asan_caller_fake = nullptr;
                 __sanitizer_start_switch_fiber(&asan_caller_fake, ex.stack_ptr, ex.stack_size);
     #endif
                 stack_current_context = boost::context::callcc(std::allocator_arg, boost::context::preallocated(ss.sp, ss.size, ss), stack_alloc, context_ex_handle);
-    #ifdef FT_ASAN_ENABLED
+    #ifdef FT_ASAN_FIBER_SWITCH
                 {
                     const void* prev_bottom = nullptr;
                     size_t prev_size = 0;
@@ -386,7 +391,7 @@ namespace fast_task {
                 for (;;) {
                     const auto st = task_object::extract_status(cur);
                     if (st == task_object::status_e::ended || st == task_object::status_e::cancelling) {
-                        if (data->unused.load(std::memory_order_acquire) != nullptr)
+                        if (data->active_timer_node.load(std::memory_order_acquire) != nullptr)
                             cancel_and_free_task_timer(*data);
                         goto end_task;
                     }
@@ -404,7 +409,7 @@ namespace fast_task {
                 }
             }
 
-            if (data->unused.load(std::memory_order_acquire) != nullptr)
+            if (data->active_timer_node.load(std::memory_order_acquire) != nullptr)
                 cancel_and_free_task_timer(*data);
             if (task::enable_task_naming) [[unlikely]]
                 worker_mode_desk("process task - ", this_task::get_id());
@@ -539,11 +544,13 @@ namespace fast_task {
                            (cur & static_cast<uint64_t>(task_object::state_f::awaked)) == 0) {
                     next |= static_cast<uint64_t>(task_object::state_f::awaked);
                     iter_yield = true;
+#if FT_HARDENING_LEVEL >= FT_HARDENING_EXTENSIVE
                 } else if (mode != task_object::execution_mode::as_coroutine &&
                            !iter_yield &&
                            finished.link_counter.load(std::memory_order_acquire) == 1) {
                     next |= static_cast<uint64_t>(task_object::state_f::invalid_switch_caught);
                     iter_invalid = true;
+#endif
                 }
 
                 const auto target_status = iter_yield

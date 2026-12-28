@@ -206,3 +206,79 @@ TEST_F(TaskMutexTest, DoubleLockThrowsAndTryLockUntilReturnsFalse) {
     EXPECT_TRUE(threw);
     EXPECT_FALSE(try_res);
 }
+
+TEST_F(TaskMutexTest, AsyncScopedLockUnlocksOnScopeExit) {
+    fast_task::mutex mtx;
+    int value = 0;
+
+    run_task([&] {
+        auto coro_fn = [&]() -> fast_task::task_coro<void> {
+            {
+                auto guard = co_await mtx.async_scoped_lock();
+                EXPECT_TRUE(guard.owns_lock());
+                value = 42;
+            }
+            EXPECT_FALSE(mtx.is_locked());
+            auto timed = co_await mtx.async_try_scoped_lock_for(std::chrono::milliseconds(10));
+            EXPECT_TRUE(static_cast<bool>(timed));
+            co_return;
+        };
+        auto c = coro_fn();
+        c->await_task();
+    });
+
+    EXPECT_EQ(value, 42);
+    EXPECT_FALSE(mtx.is_locked());
+}
+
+TEST_F(TaskMutexTest, SlimMutexContentionTimeoutAndAsyncScopedLock) {
+    fast_task::slim_mutex mtx;
+    std::atomic<int> counter{0};
+    constexpr int tasks_count = 8;
+    constexpr int iters = 200;
+
+    run_task([&] {
+        std::vector<fast_task::task> tasks;
+        tasks.reserve(tasks_count);
+        for (int i = 0; i < tasks_count; ++i) {
+            tasks.push_back(fast_task::task::run([&] {
+                for (int j = 0; j < iters; ++j) {
+                    fast_task::lock_guard<fast_task::slim_mutex> lk(mtx);
+                    counter.fetch_add(1, std::memory_order_relaxed);
+                }
+            }));
+        }
+        fast_task::task::await_multiple(tasks, false);
+    });
+    EXPECT_EQ(counter.load(), tasks_count * iters);
+    EXPECT_FALSE(mtx.is_locked());
+
+    bool timed_out = false;
+    bool coro_ok = false;
+    mtx.lock();
+    auto waiter = fast_task::task::run([&] {
+        timed_out = !mtx.try_lock_for(std::chrono::milliseconds(15));
+    });
+    waiter.await_task();
+    EXPECT_TRUE(timed_out);
+    mtx.unlock();
+
+    run_task([&] {
+        auto coro_fn = [&]() -> fast_task::task_coro<void> {
+            {
+                auto lk = co_await mtx.async_scoped_lock();
+                EXPECT_TRUE(lk.owns_lock());
+                coro_ok = true;
+            }
+            EXPECT_FALSE(mtx.is_locked());
+            co_await mtx.async_lock();
+            EXPECT_TRUE(mtx.is_locked());
+            mtx.unlock();
+            co_return;
+        };
+        auto c = coro_fn();
+        c->await_task();
+    });
+    EXPECT_TRUE(coro_ok);
+    EXPECT_FALSE(mtx.is_locked());
+}

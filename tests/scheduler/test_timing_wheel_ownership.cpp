@@ -37,14 +37,14 @@ TEST_F(TimingWheelOwnershipTest, StackLocalTimerNodeUnlinksCleanlyOnCancelWake) 
     ASSERT_TRUE(sleeping.wait_for(std::chrono::seconds(5)));
 
     const auto arm_deadline = fast_task::clock::now() + std::chrono::seconds(5);
-    while (fast_task::glob.timing.wheel.empty() && fast_task::clock::now() < arm_deadline)
+    while (fast_task::all_timing_wheels_empty() && fast_task::clock::now() < arm_deadline)
         std::this_thread::yield();
-    ASSERT_FALSE(fast_task::glob.timing.wheel.empty());
+    ASSERT_FALSE(fast_task::all_timing_wheels_empty());
 
     t.notify_cancel();
     ASSERT_TRUE(t.await_task_until(fast_task::deadline_after(std::chrono::seconds(5))));
     EXPECT_TRUE(cancelled.load(std::memory_order_acquire));
-    EXPECT_TRUE(fast_task::glob.timing.wheel.empty());
+    EXPECT_TRUE(fast_task::all_timing_wheels_empty());
 }
 
 TEST_F(TimingWheelOwnershipTest, PooledScheduledTaskTimerIsReclaimedOnNotifyCancel) {
@@ -55,13 +55,13 @@ TEST_F(TimingWheelOwnershipTest, PooledScheduledTaskTimerIsReclaimedOnNotifyCanc
     auto& td = fast_task::get_data(t);
 
     fast_task::scheduler::schedule_until(t, fast_task::clock::now() + std::chrono::seconds(30));
-    EXPECT_NE(td.unused.load(std::memory_order_acquire), nullptr);
+    EXPECT_NE(td.active_timer_node.load(std::memory_order_acquire), nullptr);
     EXPECT_FALSE(fast_task::glob.timing.wheel.empty());
 
     t.notify_cancel();
     ASSERT_TRUE(t.await_task_until(fast_task::deadline_after(std::chrono::seconds(5))));
     EXPECT_FALSE(executed.load(std::memory_order_acquire));
-    EXPECT_EQ(td.unused.load(std::memory_order_acquire), nullptr);
+    EXPECT_EQ(td.active_timer_node.load(std::memory_order_acquire), nullptr);
     EXPECT_TRUE(fast_task::glob.timing.wheel.empty());
 }
 
@@ -232,4 +232,175 @@ TEST(TimingWheelOwnershipStandaloneTest, LocalWheelTeardownDetachesRemainingNode
     }
     // ~hashed_timing_wheel cleared orphan cleanly so its destructor sees !armed_bit.
     EXPECT_EQ(orphan.state_flags.load(std::memory_order_acquire) & fast_task::timer_node::armed_bit, 0u);
+}
+
+TEST_F(TimingWheelOwnershipTest, LocalWheelArmsAndFiresWithoutTouchingGlobalWheel) {
+    fast_task::manual_reset_event sleeping;
+    std::atomic<bool> saw_local{false};
+    std::atomic<bool> saw_global_empty{false};
+    std::atomic<bool> woke{false};
+
+    auto observer = fast_task::task::create([&]() {
+        ASSERT_TRUE(sleeping.wait_for(std::chrono::seconds(5)));
+        const auto dl = fast_task::clock::now() + std::chrono::seconds(5);
+        while (fast_task::glob.timing.locals.empty() && fast_task::clock::now() < dl)
+            std::this_thread::yield();
+        saw_local.store(!fast_task::glob.timing.locals.empty(), std::memory_order_release);
+        saw_global_empty.store(fast_task::glob.timing.wheel.empty(), std::memory_order_release);
+    });
+
+    auto sleeper = fast_task::task::create([&]() {
+        sleeping.set();
+        fast_task::this_task::sleep_for(std::chrono::milliseconds(60));
+        woke.store(true, std::memory_order_release);
+    });
+
+    fast_task::scheduler::start(sleeper);
+    fast_task::scheduler::start(observer);
+    ASSERT_TRUE(observer.await_task_until(fast_task::deadline_after(std::chrono::seconds(5))));
+    ASSERT_TRUE(sleeper.await_task_until(fast_task::deadline_after(std::chrono::seconds(5))));
+    EXPECT_TRUE(saw_local.load(std::memory_order_acquire));
+    EXPECT_TRUE(saw_global_empty.load(std::memory_order_acquire));
+    EXPECT_TRUE(woke.load(std::memory_order_acquire));
+    EXPECT_TRUE(fast_task::all_timing_wheels_empty());
+}
+
+TEST_F(TimingWheelOwnershipTest, LocalWheelOverflowFallsBackToGlobalWheel) {
+    fast_task::manual_reset_event sleeping;
+    std::atomic<bool> cancelled{false};
+
+    // Beyond 2^24 ticks even at 10ms precision (~46.6 hours -> 72h).
+    auto t = fast_task::task::create([&]() {
+        try {
+            sleeping.set();
+            fast_task::this_task::sleep_for(std::chrono::hours(72));
+            fast_task::this_task::check_cancellation();
+        } catch (const fast_task::task_cancellation&) {
+            cancelled.store(true, std::memory_order_release);
+        }
+    });
+    fast_task::scheduler::start(t);
+    ASSERT_TRUE(sleeping.wait_for(std::chrono::seconds(5)));
+
+    const auto dl = fast_task::clock::now() + std::chrono::seconds(5);
+    while (fast_task::glob.timing.wheel.empty() && fast_task::clock::now() < dl)
+        std::this_thread::yield();
+    EXPECT_FALSE(fast_task::glob.timing.wheel.empty());
+
+    t.notify_cancel();
+    ASSERT_TRUE(t.await_task_until(fast_task::deadline_after(std::chrono::seconds(5))));
+    EXPECT_TRUE(cancelled.load(std::memory_order_acquire));
+    EXPECT_TRUE(fast_task::all_timing_wheels_empty());
+}
+
+TEST_F(TimingWheelOwnershipTest, CrossThreadCancelAndPauseMigrationPreserveLocalTimers) {
+    fast_task::scheduler::worker_pool_options opts;
+    opts.initial_workers = 1;
+    opts.start_with_worker_per_core = false;
+    opts.min_workers = 1;
+    opts.max_workers = 1;
+    opts.allow_driver_polling = true;
+    auto pool = fast_task::scheduler::worker_pool::create(opts);
+
+    fast_task::mutex mtx;
+    fast_task::condition_variable cv;
+    bool ready = false;
+    fast_task::manual_reset_event waiting;
+    std::atomic<bool> woken{false};
+
+    auto t_waiter = fast_task::task::create([&]() {
+        fast_task::unique_lock<fast_task::mutex> lk(mtx);
+        waiting.set();
+        (void)cv.wait_for(lk, std::chrono::seconds(30), [&] { return ready; });
+        woken.store(true, std::memory_order_release);
+    });
+    pool.post(fast_task::task(t_waiter));
+    ASSERT_TRUE(waiting.wait_for(std::chrono::seconds(5)));
+
+    const auto dl = fast_task::clock::now() + std::chrono::seconds(5);
+    while (fast_task::all_timing_wheels_empty() && fast_task::clock::now() < dl)
+        std::this_thread::yield();
+    ASSERT_FALSE(fast_task::all_timing_wheels_empty());
+
+    // Pause pool while local timer is armed -> migrates cleanly to global wheel.
+    pool.pause();
+    const auto mig_dl = fast_task::clock::now() + std::chrono::seconds(5);
+    while (!fast_task::glob.timing.locals.empty() && fast_task::clock::now() < mig_dl)
+        std::this_thread::yield();
+    EXPECT_TRUE(fast_task::glob.timing.locals.empty());
+    EXPECT_FALSE(fast_task::glob.timing.wheel.empty());
+    pool.resume();
+
+    // Wake from main thread -> t_waiter resumes and destroys its stack timer_node cleanly.
+    {
+        fast_task::unique_lock<fast_task::mutex> lk(mtx);
+        ready = true;
+        cv.notify_one();
+    }
+    ASSERT_TRUE(t_waiter.await_task_until(fast_task::deadline_after(std::chrono::seconds(5))));
+    EXPECT_TRUE(woken.load(std::memory_order_acquire));
+    EXPECT_TRUE(fast_task::all_timing_wheels_empty());
+}
+
+TEST_F(TimingWheelOwnershipTest, OverdueLocalTimerIsStolenByParkedDriverWhileOwnerWorkerRunsCpuHog) {
+    // 1-worker custom pool + global pool serving as parked driver peer.
+    // Arm a long external global timer first so glob.driver parks with wake_deadline,
+    // then sleeper arms a short 40 ms local timer on pool worker W1 right before a
+    // 600 ms non-yielding CPU hog stalls W1. Global driver wakes at 40 ms and steals it.
+    fast_task::scheduler::worker_pool_options opts;
+    opts.initial_workers = 1;
+    opts.start_with_worker_per_core = false;
+    opts.min_workers = 1;
+    opts.max_workers = 1;
+    opts.allow_driver_polling = false;
+    auto hog_pool = fast_task::scheduler::worker_pool::create(opts);
+
+    auto anchor = fast_task::task::create([]() {
+        fast_task::this_task::sleep_for(std::chrono::seconds(30));
+    });
+    fast_task::scheduler::schedule_until(anchor, fast_task::clock::now() + std::chrono::seconds(30));
+
+    // Wait until a global driver has claimed/parked.
+    const auto park_dl = fast_task::clock::now() + std::chrono::seconds(5);
+    while (!fast_task::glob.driver.parked.load(std::memory_order_acquire) && fast_task::clock::now() < park_dl)
+        std::this_thread::yield();
+
+    fast_task::manual_reset_event sleeper_starting;
+    fast_task::manual_reset_event hog_started;
+    fast_task::manual_reset_event hog_release;
+
+    auto sleeper = fast_task::task::create([&]() {
+        sleeper_starting.set();
+        fast_task::this_task::sleep_for(std::chrono::milliseconds(40));
+    });
+
+    auto hog_task = fast_task::task::create([&]() {
+        hog_started.set();
+        const auto stop_at = fast_task::clock::now() + std::chrono::milliseconds(600);
+        while (!hog_release.is_set() && fast_task::clock::now() < stop_at)
+            std::this_thread::yield();
+    });
+
+    hog_pool.post(fast_task::task(sleeper));
+    ASSERT_TRUE(sleeper_starting.wait_for(std::chrono::seconds(5)));
+    const auto sleep_arm_dl = fast_task::clock::now() + std::chrono::seconds(5);
+    while (fast_task::glob.timing.locals.empty() && fast_task::clock::now() < sleep_arm_dl)
+        std::this_thread::yield();
+    ASSERT_FALSE(fast_task::glob.timing.locals.empty());
+
+    hog_pool.post(fast_task::task(hog_task));
+    ASSERT_TRUE(hog_started.wait_for(std::chrono::seconds(5)));
+    EXPECT_FALSE(fast_task::glob.timing.locals.empty());
+
+    // Wait for the parked global driver to steal the overdue timer from W1 while W1 is stuck in hog_task.
+    const auto steal_dl = fast_task::clock::now() + std::chrono::seconds(2);
+    while (!fast_task::glob.timing.locals.empty() && fast_task::clock::now() < steal_dl)
+        std::this_thread::yield();
+    EXPECT_TRUE(fast_task::glob.timing.locals.empty());
+    hog_release.set();
+
+    ASSERT_TRUE(hog_task.await_task_until(fast_task::deadline_after(std::chrono::seconds(5))));
+    ASSERT_TRUE(sleeper.await_task_until(fast_task::deadline_after(std::chrono::seconds(5))));
+    anchor.notify_cancel();
+    ASSERT_TRUE(anchor.await_task_until(fast_task::deadline_after(std::chrono::seconds(5))));
 }

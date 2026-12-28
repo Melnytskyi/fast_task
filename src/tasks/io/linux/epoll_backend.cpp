@@ -34,11 +34,14 @@ namespace fast_task::io::detail {
             int epfd = -1;
             epoll_fd_table fds;
             file_pool_state file_pool;
+            std::vector<epoll_event> event_buf;
+            std::atomic<bool> event_buf_in_use{false};
             uint16_t max_events_per_wait = 64;
             bool file_inline_on_worker = false;
 
-            explicit epoll_reactor_state(const epoll_options& opts) noexcept
+            explicit epoll_reactor_state(const epoll_options& opts)
                 : fds(opts.fast_fd_table_limit >= 64 ? opts.fast_fd_table_limit : 4096),
+                  event_buf(std::clamp<uint16_t>(opts.max_events_per_wait, 8, 512)),
                   max_events_per_wait(std::clamp<uint16_t>(opts.max_events_per_wait, 8, 512)),
                   file_inline_on_worker(opts.file_inline_on_worker) {
                 file_pool.max_threads = opts.file_pool_threads;
@@ -89,7 +92,7 @@ namespace fast_task::io::detail {
             const auto& req = linux_io_access::data(h);
             if (req.fd < 0)
                 return;
-            std::lock_guard<std::mutex> lk(st.fds.mtx);
+            std::lock_guard<std::mutex> lk(st.fds.shard_for(req.fd).mtx);
             if (fd_epoll_slot* slot = st.fds.get_slot(req.fd, false)) {
                 if (slot->pending_epoch_refs > 0)
                     --slot->pending_epoch_refs;
@@ -103,9 +106,8 @@ namespace fast_task::io::detail {
             release_fd_epoch_ref(static_cast<epoll_reactor_state&>(base), h);
             completing_request_guard comp_guard(h);
             op_finish_guard finish_guard;
-            const auto& req = linux_io_access::data(h);
             auto cb = linux_io_access::callback(h);
-            if (req.opcode == operations::async_cancel || !cb) {
+            if (!cb) {
                 finish_guard.release();
                 on_io_op_finished();
                 h->mark_completed();
@@ -138,18 +140,28 @@ namespace fast_task::io::detail {
         void handle_close_epoll(epoll_reactor_state& st, io_request* h) {
             const int fd = linux_io_access::data(h).fd;
             detached_fd_slots dangling;
-            int32_t res = 0;
-            {
-                std::lock_guard<std::mutex> lk(st.fds.mtx);
-                if (fd >= 0) {
-                    try {
-                        st.fds.detach_locked(st.epfd, fd, dangling);
-                    } catch (...) {
-                        st.fds.detach_existing_locked(st.epfd, fd, dangling);
-                    }
+            bool marked_closing = false;
+            if (fd >= 0) {
+                std::lock_guard<std::mutex> lk(st.fds.shard_for(fd).mtx);
+                try {
+                    st.fds.detach_locked(st.epfd, fd, dangling);
+                } catch (...) {
+                    st.fds.detach_existing_locked(st.epfd, fd, dangling);
                 }
-                const int rc = (fd >= 0) ? ::close(fd) : -1;
-                res = (rc == 0) ? 0 : -(fd >= 0 ? errno : EBADF);
+                if (fd_epoll_slot* slot = st.fds.get_slot(fd, false)) {
+                    slot->closing = true;
+                    marked_closing = true;
+                }
+            }
+            // Perform ::close(fd) outside the shard mutex so slow closes never block other fds (B-09).
+            const int rc = (fd >= 0) ? ::close(fd) : -1;
+            const int32_t res = (rc == 0) ? 0 : -(fd >= 0 ? errno : EBADF);
+            if (marked_closing) {
+                std::lock_guard<std::mutex> lk(st.fds.shard_for(fd).mtx);
+                if (fd_epoll_slot* slot = st.fds.get_slot(fd, false)) {
+                    slot->closing = false;
+                    st.fds.erase_if_empty(fd, *slot);
+                }
             }
             complete_detached_slots(st, dangling, -ECANCELED);
             complete_epoll_handle(st, h, res, 0);
@@ -175,15 +187,19 @@ namespace fast_task::io::detail {
         }
 
         void handle_async_cancel_epoll(epoll_reactor_state& st, io_request* cancel_req) {
-            auto* target = static_cast<io_request*>(linux_io_access::data(cancel_req).cancel_target);
+            const auto& creq = linux_io_access::data(cancel_req);
+            auto* target = static_cast<io_request*>(creq.cancel_target);
             bool cancelled_target = false;
-            if (target && target->is_in_flight()) {
-                const auto& treq = linux_io_access::data(target);
-                if (is_file_pool_op(treq.opcode)) {
+            detached_fd_slots err_slots;
+            int32_t err_code = 0;
+            // Never dereference target before locating it in an active queue/slot,
+            // so fire-and-forget cancels (e.g. timeouts) cannot UAF completed ops.
+            if (target) {
+                if (creq.flags != 0) {
                     cancelled_target = file_pool_try_cancel(st.file_pool, target);
-                } else if (treq.fd >= 0) {
-                    std::lock_guard<std::mutex> lk(st.fds.mtx);
-                    if (fd_epoll_slot* slot = st.fds.get_slot(treq.fd, false)) {
+                } else if (creq.fd >= 0) {
+                    std::lock_guard<std::mutex> lk(st.fds.shard_for(creq.fd).mtx);
+                    if (fd_epoll_slot* slot = st.fds.get_slot(creq.fd, false)) {
                         auto* ex = slot->extras.get();
                         cancelled_target = remove_waiter(slot->read_handle, ex ? &ex->reads : nullptr, target, true);
                         if (!cancelled_target)
@@ -198,13 +214,18 @@ namespace fast_task::io::detail {
                         }
                         if (cancelled_target) {
                             slot->maybe_release_extras();
-                            st.fds.sync_epoll(st.epfd, treq.fd, *slot);
+                            if (const int err = st.fds.sync_epoll(st.epfd, creq.fd, *slot); err != 0) {
+                                err_code = -err;
+                                st.fds.fail_slot_on_error_locked(creq.fd, *slot, err_slots);
+                            }
                         }
                     }
                 }
             }
             if (cancelled_target)
                 complete_epoll_handle(st, target, -ECANCELED, 0);
+            if (err_code != 0)
+                complete_detached_slots(st, err_slots, err_code);
             complete_epoll_handle(st, cancel_req, 0, 0);
         }
 
@@ -216,161 +237,164 @@ namespace fast_task::io::detail {
             while ((count = st.queue.try_dequeue_bulk(handles, 256)) > 0) {
                 any = true;
                 st.pending_submissions.fetch_sub(static_cast<uint32_t>(count), std::memory_order_acq_rel);
-                size_t idx = 0;
-                while (idx < count) {
-                    io_request* h0 = handles[idx];
-                    const auto op0 = linux_io_access::data(h0).opcode;
-                    if (op0 == operations::async_cancel) {
-                        handle_async_cancel_epoll(st, h0);
-                        ++idx;
+                size_t completed_count = 0;
+                for (size_t idx = 0; idx < count; ++idx) {
+                    io_request* h = handles[idx];
+                    auto& req = linux_io_access::data(h);
+                    if (req.opcode == operations::async_cancel) {
+                        for (size_t i = 0; i < completed_count; ++i)
+                            complete_epoll_handle(st, completed[i].h, completed[i].res, 0);
+                        completed_count = 0;
+                        handle_async_cancel_epoll(st, h);
                         continue;
                     }
-                    if (op0 == operations::close) {
-                        handle_close_epoll(st, h0);
-                        ++idx;
+                    if (req.opcode == operations::close) {
+                        for (size_t i = 0; i < completed_count; ++i)
+                            complete_epoll_handle(st, completed[i].h, completed[i].res, 0);
+                        completed_count = 0;
+                        handle_close_epoll(st, h);
                         continue;
                     }
-                    size_t completed_count = 0;
+                    if (req.opcode == operations::nop) {
+                        completed[completed_count++] = {h, 0};
+                        continue;
+                    }
+                    const int fd = req.fd;
+                    if (fd < 0) {
+                        completed[completed_count++] = {h, -EBADF};
+                        continue;
+                    }
+
                     detached_fd_slots err_slots;
                     int32_t err_code = 0;
-                    size_t failed_at = count;
                     bool failed_oom = false;
                     {
-                        std::lock_guard<std::mutex> lk(st.fds.mtx);
-                        while (idx < count) {
-                            io_request* h = handles[idx];
-                            auto& req = linux_io_access::data(h);
-                            if (req.opcode == operations::async_cancel || req.opcode == operations::close)
-                                break;
-                            fd_epoll_slot* active_slot = nullptr;
-                            enum class inserted_kind { none, read_head, read_extra, write_head, write_extra, poll_head, poll_extra };
-                            inserted_kind inserted = inserted_kind::none;
-                            try {
-                                ++idx;
-                                if (req.opcode == operations::connect || req.opcode == operations::fast_connect)
-                                    req.linked_error = 0;
+                        std::lock_guard<std::mutex> lk(st.fds.shard_for(fd).mtx);
+                        fd_epoll_slot* active_slot = nullptr;
+                        enum class inserted_kind { none, read_head, read_extra, write_head, write_extra, poll_head, poll_extra };
+                        inserted_kind inserted = inserted_kind::none;
+                        try {
+                            if (req.opcode == operations::connect || req.opcode == operations::fast_connect)
+                                req.linked_error = 0;
 
-                                const int fd = req.fd;
-                                if (req.opcode != operations::nop &&
-                                    linux_io_access::cancel_requested(h).load(std::memory_order_acquire)) {
-                                    completed[completed_count++] = {h, -ECANCELED};
-                                    continue;
-                                }
-                                if (req.opcode != operations::nop && fd >= 0 &&
-                                    (st.fds.get_epoch_locked(fd) & 0x7FFFFFFFu) != (linux_io_access::fd_epoch(h) & 0x7FFFFFFFu)) {
-                                    completed[completed_count++] = {h, -ECANCELED};
-                                    continue;
-                                }
+                            if (linux_io_access::cancel_requested(h).load(std::memory_order_acquire)) {
+                                completed[completed_count++] = {h, -ECANCELED};
+                                continue;
+                            }
+                            if ((st.fds.get_epoch_locked(fd) & 0x7FFFFFFFu) != (linux_io_access::fd_epoch(h) & 0x7FFFFFFFu)) {
+                                completed[completed_count++] = {h, -ECANCELED};
+                                continue;
+                            }
+                            if (fd_epoll_slot* existing = st.fds.get_slot(fd, false); existing && existing->closing) {
+                                completed[completed_count++] = {h, -EBADF};
+                                continue;
+                            }
 
-                                int32_t res = 0;
-                                uint32_t poll_mask = 0;
-                                const op_status status = try_execute_socket_op(h, res, poll_mask);
-                                if (status == op_status::done) {
-                                    completed[completed_count++] = {h, res};
-                                    continue;
-                                }
+                            int32_t res = 0;
+                            uint32_t poll_mask = 0;
+                            const op_status status = try_execute_socket_op(h, res, poll_mask);
+                            if (status == op_status::done) {
+                                completed[completed_count++] = {h, res};
+                                continue;
+                            }
 
-                                fd_epoll_slot* slot = st.fds.get_slot(fd, true);
-                                if (!slot) {
-                                    completed[completed_count++] = {h, -EBADF};
-                                    continue;
-                                }
-                                active_slot = slot;
-                                if (status == op_status::wait_read) {
-                                    if (!slot->read_handle) {
-                                        slot->read_handle = h;
-                                        inserted = inserted_kind::read_head;
-                                    } else {
-                                        slot->ensure_extras().reads.push_back(h);
-                                        inserted = inserted_kind::read_extra;
-                                    }
-                                } else if (status == op_status::wait_write) {
-                                    if (!slot->write_handle) {
-                                        slot->write_handle = h;
-                                        inserted = inserted_kind::write_head;
-                                    } else {
-                                        slot->ensure_extras().writes.push_back(h);
-                                        inserted = inserted_kind::write_extra;
-                                    }
+                            fd_epoll_slot* slot = st.fds.get_slot(fd, true);
+                            if (!slot) {
+                                completed[completed_count++] = {h, -EBADF};
+                                continue;
+                            }
+                            active_slot = slot;
+                            if (status == op_status::wait_read) {
+                                if (!slot->read_handle) {
+                                    slot->read_handle = h;
+                                    inserted = inserted_kind::read_head;
                                 } else {
-                                    if (!slot->poll_handle) {
-                                        slot->poll_handle = h;
-                                        slot->poll_events = poll_mask;
-                                        inserted = inserted_kind::poll_head;
-                                    } else {
-                                        slot->ensure_extras().polls.push_back(h);
-                                        inserted = inserted_kind::poll_extra;
-                                    }
+                                    slot->ensure_extras().reads.push_back(h);
+                                    inserted = inserted_kind::read_extra;
                                 }
-                                if (const int err = st.fds.sync_epoll(st.epfd, fd, *slot); err != 0) {
-                                    err_code = -err;
-                                    st.fds.fail_slot_on_error_locked(fd, *slot, err_slots);
+                            } else if (status == op_status::wait_write) {
+                                if (!slot->write_handle) {
+                                    slot->write_handle = h;
+                                    inserted = inserted_kind::write_head;
+                                } else {
+                                    slot->ensure_extras().writes.push_back(h);
+                                    inserted = inserted_kind::write_extra;
+                                }
+                            } else {
+                                if (!slot->poll_handle) {
+                                    slot->poll_handle = h;
+                                    slot->poll_events = poll_mask;
+                                    inserted = inserted_kind::poll_head;
+                                } else {
+                                    slot->ensure_extras().polls.push_back(h);
+                                    inserted = inserted_kind::poll_extra;
+                                }
+                            }
+                            if (const int err = st.fds.sync_epoll(st.epfd, fd, *slot); err != 0) {
+                                err_code = -err;
+                                st.fds.fail_slot_on_error_locked(fd, *slot, err_slots);
+                            }
+                        } catch (...) {
+                            if (active_slot) {
+                                switch (inserted) {
+                                case inserted_kind::read_head:
+                                    if (active_slot->read_handle == h)
+                                        active_slot->read_handle = nullptr;
+                                    break;
+                                case inserted_kind::read_extra:
+                                    if (active_slot->extras && !active_slot->extras->reads.empty() && active_slot->extras->reads.back() == h)
+                                        active_slot->extras->reads.pop_back();
+                                    break;
+                                case inserted_kind::write_head:
+                                    if (active_slot->write_handle == h)
+                                        active_slot->write_handle = nullptr;
+                                    break;
+                                case inserted_kind::write_extra:
+                                    if (active_slot->extras && !active_slot->extras->writes.empty() && active_slot->extras->writes.back() == h)
+                                        active_slot->extras->writes.pop_back();
+                                    break;
+                                case inserted_kind::poll_head:
+                                    if (active_slot->poll_handle == h) {
+                                        active_slot->poll_handle = nullptr;
+                                        active_slot->poll_events = 0;
+                                    }
+                                    break;
+                                case inserted_kind::poll_extra:
+                                    if (active_slot->extras && !active_slot->extras->polls.empty() && active_slot->extras->polls.back() == h)
+                                        active_slot->extras->polls.pop_back();
+                                    break;
+                                case inserted_kind::none:
                                     break;
                                 }
-                            } catch (...) {
-                                if (active_slot) {
-                                    switch (inserted) {
-                                    case inserted_kind::read_head:
-                                        if (active_slot->read_handle == h)
-                                            active_slot->read_handle = nullptr;
-                                        break;
-                                    case inserted_kind::read_extra:
-                                        if (active_slot->extras && !active_slot->extras->reads.empty() && active_slot->extras->reads.back() == h)
-                                            active_slot->extras->reads.pop_back();
-                                        break;
-                                    case inserted_kind::write_head:
-                                        if (active_slot->write_handle == h)
-                                            active_slot->write_handle = nullptr;
-                                        break;
-                                    case inserted_kind::write_extra:
-                                        if (active_slot->extras && !active_slot->extras->writes.empty() && active_slot->extras->writes.back() == h)
-                                            active_slot->extras->writes.pop_back();
-                                        break;
-                                    case inserted_kind::poll_head:
-                                        if (active_slot->poll_handle == h) {
-                                            active_slot->poll_handle = nullptr;
-                                            active_slot->poll_events = 0;
-                                        }
-                                        break;
-                                    case inserted_kind::poll_extra:
-                                        if (active_slot->extras && !active_slot->extras->polls.empty() && active_slot->extras->polls.back() == h)
-                                            active_slot->extras->polls.pop_back();
-                                        break;
-                                    case inserted_kind::none:
-                                        break;
-                                    }
-                                    active_slot->maybe_release_extras();
-                                }
-                                failed_oom = true;
-                                failed_at = idx - 1;
-                                break;
+                                active_slot->maybe_release_extras();
                             }
+                            failed_oom = true;
                         }
                     }
-                    for (size_t i = 0; i < completed_count; ++i)
-                        complete_epoll_handle(st, completed[i].h, completed[i].res, 0);
                     if (err_code != 0)
                         complete_detached_slots(st, err_slots, err_code);
-                    if (failed_oom) {
-                        for (size_t rem = failed_at; rem < count; ++rem)
-                            complete_epoll_handle(st, handles[rem], -ENOMEM, 0);
-                        break;
-                    }
+                    if (failed_oom)
+                        complete_epoll_handle(st, h, -ENOMEM, 0);
                 }
+                for (size_t i = 0; i < completed_count; ++i)
+                    complete_epoll_handle(st, completed[i].h, completed[i].res, 0);
             }
             return any;
         }
 
         void dispatch_epoll_event(epoll_reactor_state& st, const epoll_event& ev) {
-            const int fd = static_cast<int>(ev.data.u64);
+            const int fd = epoll_fd_table::unpack_event_fd(ev.data.u64);
+            const uint32_t ev_epoch = epoll_fd_table::unpack_event_epoch(ev.data.u64);
+            if (fd < 0)
+                return;
             pending_done stack_done[3]{};
             size_t stack_count = 0;
             detached_fd_slots err_slots;
             int32_t err_code = 0;
             {
-                std::lock_guard<std::mutex> lk(st.fds.mtx);
+                std::lock_guard<std::mutex> lk(st.fds.shard_for(fd).mtx);
                 fd_epoll_slot* slot = st.fds.get_slot(fd, false);
-                if (!slot)
+                if (!slot || slot->closing || (slot->epoch & 0x7FFFFFFFu) != ev_epoch)
                     return;
 
                 slot->armed_mask = 0;
@@ -447,18 +471,22 @@ namespace fast_task::io::detail {
                 progressed = true;
 
             epoll_event stack_events[64];
-            std::vector<epoll_event> heap_events;
-            epoll_event* events = stack_events;
-            const int ev_cap = static_cast<int>(max_events_per_wait);
-            if (ev_cap > 64) {
-                try {
-                    heap_events.resize(static_cast<size_t>(ev_cap));
-                    events = heap_events.data();
-                } catch (...) {
-                    events = stack_events;
+            struct event_buf_lease {
+                std::atomic<bool>* flag = nullptr;
+                ~event_buf_lease() noexcept {
+                    if (flag)
+                        flag->store(false, std::memory_order_release);
                 }
+            } buf_lease;
+
+            epoll_event* events = stack_events;
+            int actual_cap = std::min<int>(static_cast<int>(max_events_per_wait), 64);
+            if (max_events_per_wait > 64 && !event_buf.empty() &&
+                !event_buf_in_use.exchange(true, std::memory_order_acq_rel)) {
+                buf_lease.flag = &event_buf_in_use;
+                events = event_buf.data();
+                actual_cap = static_cast<int>(event_buf.size());
             }
-            const int actual_cap = (events == stack_events) ? std::min(ev_cap, 64) : ev_cap;
 
             int wait_ms = (progressed || pending_submissions.load(std::memory_order_acquire) != 0) ? 0 : timeout_ms;
             for (;;) {
@@ -519,75 +547,80 @@ namespace fast_task::io::detail {
             }
 
             std::vector<io_request*> dangling;
-            for (;;) {
-                io_request* overflow[64]{};
-                size_t overflow_count = 0;
-                bool more_overflow = false;
-                {
-                    std::lock_guard<std::mutex> lk(fds.mtx);
-                    auto push_or_stage = [&](io_request* req) -> bool {
-                        if (!req)
-                            return true;
-                        try {
-                            dangling.push_back(req);
-                            return true;
-                        } catch (...) {
-                            if (overflow_count < 64) {
-                                overflow[overflow_count++] = req;
+            for (size_t sh_idx = 0; sh_idx < epoll_fd_table::SHARD_COUNT; ++sh_idx) {
+                auto& sh = fds.shards[sh_idx];
+                for (;;) {
+                    io_request* overflow[64]{};
+                    size_t overflow_count = 0;
+                    bool more_overflow = false;
+                    {
+                        std::lock_guard<std::mutex> lk(sh.mtx);
+                        auto push_or_stage = [&](io_request* req) -> bool {
+                            if (!req)
                                 return true;
+                            try {
+                                dangling.push_back(req);
+                                return true;
+                            } catch (...) {
+                                if (overflow_count < 64) {
+                                    overflow[overflow_count++] = req;
+                                    return true;
+                                }
+                                more_overflow = true;
+                                return false;
                             }
-                            more_overflow = true;
-                            return false;
-                        }
-                    };
-                    auto drain_slot = [&](int fd, fd_epoll_slot& slot) {
-                        ++slot.epoch;
-                        if (slot.in_epfd && epfd >= 0) {
-                            ::epoll_ctl(epfd, EPOLL_CTL_DEL, fd, nullptr);
-                            slot.in_epfd = false;
-                            slot.armed_mask = 0;
-                        }
-                        if (slot.read_handle && push_or_stage(slot.read_handle))
-                            slot.read_handle = nullptr;
-                        if (slot.write_handle && push_or_stage(slot.write_handle))
-                            slot.write_handle = nullptr;
-                        if (slot.poll_handle && push_or_stage(slot.poll_handle)) {
-                            slot.poll_handle = nullptr;
-                            slot.poll_events = 0;
-                        }
-                        if (slot.extras) {
-                            while (!slot.extras->reads.empty()) {
-                                if (!push_or_stage(slot.extras->reads.back()))
-                                    break;
-                                slot.extras->reads.pop_back();
+                        };
+                        auto drain_slot = [&](int fd, fd_epoll_slot& slot) {
+                            ++slot.epoch;
+                            if (slot.in_epfd && epfd >= 0) {
+                                ::epoll_ctl(epfd, EPOLL_CTL_DEL, fd, nullptr);
+                                slot.in_epfd = false;
+                                slot.armed_mask = 0;
                             }
-                            while (!slot.extras->writes.empty()) {
-                                if (!push_or_stage(slot.extras->writes.back()))
-                                    break;
-                                slot.extras->writes.pop_back();
+                            if (slot.read_handle && push_or_stage(slot.read_handle))
+                                slot.read_handle = nullptr;
+                            if (slot.write_handle && push_or_stage(slot.write_handle))
+                                slot.write_handle = nullptr;
+                            if (slot.poll_handle && push_or_stage(slot.poll_handle)) {
+                                slot.poll_handle = nullptr;
+                                slot.poll_events = 0;
                             }
-                            while (!slot.extras->polls.empty()) {
-                                if (!push_or_stage(slot.extras->polls.back()))
-                                    break;
-                                slot.extras->polls.pop_back();
+                            if (slot.extras) {
+                                while (!slot.extras->reads.empty()) {
+                                    if (!push_or_stage(slot.extras->reads.back()))
+                                        break;
+                                    slot.extras->reads.pop_back();
+                                }
+                                while (!slot.extras->writes.empty()) {
+                                    if (!push_or_stage(slot.extras->writes.back()))
+                                        break;
+                                    slot.extras->writes.pop_back();
+                                }
+                                while (!slot.extras->polls.empty()) {
+                                    if (!push_or_stage(slot.extras->polls.back()))
+                                        break;
+                                    slot.extras->polls.pop_back();
+                                }
+                                slot.maybe_release_extras();
                             }
-                            slot.maybe_release_extras();
+                        };
+                        for (size_t vi = 0; vi < sh.fd_vec.size() && !more_overflow; ++vi)
+                            drain_slot(static_cast<int>(vi * epoll_fd_table::SHARD_COUNT + sh_idx), sh.fd_vec[vi]);
+                        for (auto& [fd, slot] : sh.fd_map) {
+                            if (more_overflow)
+                                break;
+                            drain_slot(fd, slot);
                         }
-                    };
-                    for (size_t fd = 0; fd < fds.fd_vec.size() && !more_overflow; ++fd)
-                        drain_slot(static_cast<int>(fd), fds.fd_vec[fd]);
-                    for (auto& [fd, slot] : fds.fd_map) {
-                        if (more_overflow)
-                            break;
-                        drain_slot(fd, slot);
+                        if (!more_overflow) {
+                            sh.fd_vec.clear();
+                            sh.fd_map.clear();
+                        }
                     }
+                    for (size_t i = 0; i < overflow_count; ++i)
+                        complete_epoll_handle(*this, overflow[i], -ECANCELED, 0);
                     if (!more_overflow)
-                        fds.clear();
+                        break;
                 }
-                for (size_t i = 0; i < overflow_count; ++i)
-                    complete_epoll_handle(*this, overflow[i], -ECANCELED, 0);
-                if (!more_overflow)
-                    break;
             }
             for (auto* dh : dangling)
                 complete_epoll_handle(*this, dh, -ECANCELED, 0);
@@ -617,7 +650,7 @@ namespace fast_task::io::detail {
                                      req.fd >= 0;
             if (track_epoch) {
                 try {
-                    std::lock_guard<std::mutex> lk(self.fds.mtx);
+                    std::lock_guard<std::mutex> lk(self.fds.shard_for(req.fd).mtx);
                     if (fd_epoll_slot* slot = self.fds.get_slot(req.fd, true)) {
                         const uint32_t ep = slot->epoch & 0x7FFFFFFFu;
                         linux_io_access::fd_epoch(handle) = ep | 0x80000000u;
@@ -631,6 +664,7 @@ namespace fast_task::io::detail {
                         return false;
                     }
                     on_io_op_finished();
+                    linux_io_access::owner_engine(handle).store(nullptr, std::memory_order_release);
                     linux_io_access::clear_in_flight(handle);
                     throw;
                 }
@@ -666,15 +700,17 @@ namespace fast_task::io::detail {
 
             self.pending_submissions.fetch_add(1, std::memory_order_release);
             try {
-                self.queue.enqueue(handle);
+                if (!self.queue.enqueue(handle))
+                    throw std::bad_alloc();
             } catch (...) {
-                self.pending_submissions.fetch_sub(1, std::memory_order_release);
+                self.pending_submissions.fetch_sub(1, std::memory_order_acq_rel);
                 if (bulk_mode) {
                     complete_epoll_handle(self, handle, -ENOMEM, 0);
                     return false;
                 }
                 release_fd_epoch_ref(self, handle);
                 on_io_op_finished();
+                linux_io_access::owner_engine(handle).store(nullptr, std::memory_order_release);
                 linux_io_access::clear_in_flight(handle);
                 throw;
             }
@@ -709,7 +745,7 @@ namespace fast_task::io::detail {
         bool epoll_reactor_state::is_fd_epoch_current(int fd, uint32_t epoch) noexcept {
             if (fd < 0)
                 return true;
-            std::lock_guard<std::mutex> lk(fds.mtx);
+            std::lock_guard<std::mutex> lk(fds.shard_for(fd).mtx);
             return (fds.get_epoch_locked(fd) & 0x7FFFFFFFu) == (epoch & 0x7FFFFFFFu);
         }
 
@@ -718,7 +754,7 @@ namespace fast_task::io::detail {
                 return;
             detached_fd_slots slot_dangling;
             {
-                std::lock_guard<std::mutex> lk(fds.mtx);
+                std::lock_guard<std::mutex> lk(fds.shard_for(fd).mtx);
                 if (epfd < 0)
                     return;
                 try {

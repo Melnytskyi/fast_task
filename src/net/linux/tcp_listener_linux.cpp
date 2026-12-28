@@ -9,26 +9,12 @@
 #include "net_linux_common.hpp"
 
 namespace fast_task::net {
-    class tcp_listener::manager {
+    class tcp_listener::manager : public detail::small_64_pooled {
         std::atomic<int> sock{-1};
+        bool ipv6_socket_ = true;
 
     public:
-        static void* operator new(size_t size) {
-            if (size <= small_64_allocator::block_size - sizeof(uint16_t))
-                return alloc_pool_64();
-            return ::operator new(size);
-        }
-
-        static void operator delete(void* p, size_t size) noexcept {
-            if (!p)
-                return;
-            if (size <= small_64_allocator::block_size - sizeof(uint16_t))
-                free_pool_64(p);
-            else
-                ::operator delete(p);
-        }
-
-        explicit manager(int s) : sock(s) {}
+        explicit manager(int s, bool ipv6 = true) : sock(s), ipv6_socket_(ipv6) {}
 
         ~manager() {
             int fd = sock.exchange(INVALID_SOCKET, std::memory_order_acq_rel);
@@ -43,6 +29,10 @@ namespace fast_task::net {
         manager(manager&&) = delete;
         manager& operator=(manager&&) = delete;
 
+        bool is_ipv6() const noexcept {
+            return ipv6_socket_;
+        }
+
         int get_socket() const noexcept {
             return sock.load(std::memory_order_acquire);
         }
@@ -52,50 +42,25 @@ namespace fast_task::net {
         }
 
         bool set_configuration(const tcp_configuration& config) {
-            int fd = get_socket();
-            if (fd == INVALID_SOCKET)
-                return false;
-            int cfg = !config.allow_ip4;
-            if (setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &cfg, sizeof(cfg)) == -1)
-                return false;
-
-            cfg = !config.enable_delay;
-            if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &cfg, sizeof(cfg)) == -1)
-                return false;
-
-            if (!set_socket_timeout(fd, SO_RCVTIMEO, config.recv_timeout_ms))
-                return false;
-
-            if (!set_socket_timeout(fd, SO_SNDTIMEO, config.send_timeout_ms))
-                return false;
-
-            cfg = config.enable_keep_alive;
-            if (setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &cfg, sizeof(cfg)) == -1)
-                return false;
-            if (config.enable_keep_alive) {
-                int kcfg = static_cast<int>(std::max<uint32_t>(1, config.keep_alive_settings.idle_ms / 1000));
-                if (setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &kcfg, sizeof(kcfg)) == -1)
-                    return false;
-                kcfg = static_cast<int>(std::max<uint32_t>(1, config.keep_alive_settings.interval_ms / 1000));
-                if (setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &kcfg, sizeof(kcfg)) == -1)
-                    return false;
-                kcfg = config.keep_alive_settings.retry_count == 0 ? 3 : config.keep_alive_settings.retry_count;
-                if (setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &kcfg, sizeof(kcfg)) == -1)
-                    return false;
-                kcfg = static_cast<int>(config.keep_alive_settings.user_timeout_ms);
-                if (setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &kcfg, sizeof(kcfg)) == -1)
-                    return false;
-            }
-            return true;
+            return configure_tcp_socket_options(get_socket(), ipv6_socket_, config);
         }
     };
 
     struct FT_API_LOCAL accept_state : public native_state {
         std::optional<tcp_socket>* out_socket = nullptr;
         int32_t new_fd = -1;
+        bool ipv6_socket = true;
 
-        explicit accept_state(io::io_callback mgr) : native_state(mgr) {
+        accept_state(io::io_callback mgr, bool ipv6) : native_state(mgr), ipv6_socket(ipv6) {
             out_processed_bytes = &new_fd;
+        }
+
+        ~accept_state() {
+            cancel_and_wait();
+            if (new_fd >= 0) {
+                ::close(new_fd);
+                new_fd = -1;
+            }
         }
     };
 
@@ -104,52 +69,59 @@ namespace fast_task::net {
     tcp_listener& tcp_listener::operator=(tcp_listener&&) = default;
     tcp_listener::~tcp_listener() = default;
 
-    std::optional<tcp_listener> tcp_listener::bind(const address& ip_port, const tcp_configuration& config) {
-        int sock = ::socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, IPPROTO_TCP);
+    tcp_listener tcp_listener::bind(const address& ip_port, const tcp_configuration& config) {
+        auto res = bind(as_expected, ip_port, config);
+        if (!res)
+            throw std::system_error(res.error());
+        return std::move(*res);
+    }
+
+#if __cplusplus >= 202002
+    polyfill::expected<tcp_listener, std::error_code> tcp_listener::bind(as_expected_t, const address& ip_port, const tcp_configuration& config) {
+        const bool use_ipv6 = ipv6_supported();
+        if (!use_ipv6 && !config.allow_ip4)
+            return polyfill::unexpected(std::error_code(EAFNOSUPPORT, std::system_category()));
+        sockaddr_storage bind_addr{};
+        socklen_t bind_len = 0;
+        if (!copy_sockaddr_for_socket(ip_port, use_ipv6, bind_addr, bind_len))
+            return polyfill::unexpected(std::error_code(EAFNOSUPPORT, std::system_category()));
+
+        int sock = ::socket(use_ipv6 ? AF_INET6 : AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, IPPROTO_TCP);
         if (sock == INVALID_SOCKET)
-            return std::nullopt;
-        auto mgr = std::make_unique<manager>(sock);
+            return polyfill::unexpected(std::error_code(errno, std::system_category()));
+        auto mgr = std::make_unique<manager>(sock, use_ipv6);
         if (!mgr->set_configuration(config))
-            return std::nullopt;
-        if (::bind(sock, reinterpret_cast<sockaddr*>(ip_port.get_data()), ip_port.data_size()) == -1)
-            return std::nullopt;
+            return polyfill::unexpected(std::error_code(errno, std::system_category()));
+        if (::bind(sock, reinterpret_cast<const sockaddr*>(&bind_addr), bind_len) == -1)
+            return polyfill::unexpected(std::error_code(errno, std::system_category()));
+#ifdef TCP_FASTOPEN
+        if (config.use_fast_open) {
+            int qlen = 128;
+            (void)::setsockopt(sock, IPPROTO_TCP, TCP_FASTOPEN, &qlen, sizeof(qlen));
+        }
+#endif
         if (::listen(sock, SOMAXCONN) == -1)
-            return std::nullopt;
+            return polyfill::unexpected(std::error_code(errno, std::system_category()));
 
         tcp_listener new_listener;
         new_listener.handle = std::move(mgr);
         return new_listener;
     }
-
-    std::optional<tcp_socket> tcp_listener::accept() {
-        std::optional<tcp_socket> res;
-        opaque_network_state state;
-        wait_sync_net_op([&](const task& t) {
-            return enter_accept(t, state, res);
-        });
-        return res;
-    }
-
-    void tcp_listener::close() {
-        close_fd_sync(handle, common_net_completion_mgr(), [](int) {});
-    }
+#endif
 
     bool tcp_listener::is_open() const noexcept {
         return handle && handle->get_socket() != INVALID_SOCKET;
     }
 
     address tcp_listener::local_address() const noexcept {
-        if (!handle || handle->get_socket() == INVALID_SOCKET)
+        const int fd = handle ? handle->get_socket() : INVALID_SOCKET;
+        if (fd == INVALID_SOCKET)
             return address();
         sockaddr_storage addr{};
         socklen_t addr_len = sizeof(addr);
-        if (getsockname(handle->get_socket(), reinterpret_cast<sockaddr*>(&addr), &addr_len) == -1)
+        if (getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &addr_len) == -1)
             return address();
         return to_address(&addr);
-    }
-
-    address tcp_listener::remote_address() const noexcept {
-        return address();
     }
 
     bool tcp_listener::enter_close(const task& t, opaque_network_state& state) {
@@ -159,56 +131,90 @@ namespace fast_task::net {
         if (fd == INVALID_SOCKET)
             return true;
         auto& ns = *state.use<native_state>(common_net_completion_mgr());
+        if (!arm_linux_net_deadline(ns, 0)) {
+            io::cleanup_fd(fd);
+            ::close(fd);
+            return true;
+        }
         ns.awaiting_task = t;
-        io::post_close(&ns, fd);
+        try {
+            io::post_op(&ns, {.op = io::io_op::close, .fd = fd});
+        } catch (...) {
+            fast_task::io_deadline_node::disarm(ns.deadline);
+            if (!ns.is_in_flight()) {
+                io::cleanup_fd(fd);
+                ::close(fd);
+            }
+            throw;
+        }
         return false;
     }
 
     bool tcp_listener::enter_accept(const task& t, opaque_network_state& state, std::optional<tcp_socket>& res) {
-        if (!handle || handle->get_socket() == INVALID_SOCKET) {
+        const int fd = handle ? handle->get_socket() : INVALID_SOCKET;
+        if (fd == INVALID_SOCKET) {
             res = std::nullopt;
             store_sync_net_error(state, EBADF);
             return true;
         }
-        const int fd = handle->get_socket();
-        for (;;) {
-            const int nfd = ::accept4(fd, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
-            if (nfd >= 0) {
-                try {
-                    tcp_socket new_sock;
-                    new_sock.handle = std::make_unique<tcp_socket::manager>(nfd);
-                    res = std::move(new_sock);
-                    store_sync_net_error(state, 0);
-                } catch (...) {
-                    ::close(nfd);
+        const bool ipv6 = handle->is_ipv6();
+        if (try_speculative_sock_io(
+                [&] { return ::accept4(fd, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK); },
+                [&](int nfd) {
+                    try {
+                        tcp_socket new_sock;
+                        new_sock.handle = std::make_unique<tcp_socket::manager>(nfd, ipv6);
+                        res = std::move(new_sock);
+                        store_sync_net_error(state, 0);
+                    } catch (...) {
+                        ::close(nfd);
+                        res = std::nullopt;
+                        store_sync_net_error(state, ENOMEM);
+                    }
+                },
+                [&](int err) {
                     res = std::nullopt;
-                    store_sync_net_error(state, ENOMEM);
+                    store_sync_net_error(state, err);
                 }
-                return true;
-            }
-            const int err = errno;
-            if (err == EINTR)
-                continue;
-            if (err == EAGAIN || err == EWOULDBLOCK)
-                break;
-            res = std::nullopt;
-            store_sync_net_error(state, err);
+            )) {
             return true;
         }
-        auto& ns = *state.use<accept_state>(common_net_completion_mgr());
-        ns.awaiting_task = t;
+        auto& ns = *state.use<accept_state>(common_net_completion_mgr(), ipv6);
         ns.out_socket = &res;
         ns.on_complete = [](void* base) {
             auto* s = static_cast<accept_state*>(base);
             if (s->error == 0 && s->new_fd >= 0 && s->out_socket) {
-                tcp_socket new_sock;
-                new_sock.handle = std::make_unique<tcp_socket::manager>(s->new_fd);
-                *s->out_socket = std::move(new_sock);
-            } else if (s->out_socket) {
-                *s->out_socket = std::nullopt;
+                const int accepted_fd = s->new_fd;
+                s->new_fd = -1;
+                try {
+                    tcp_socket new_sock;
+                    new_sock.handle = std::make_unique<tcp_socket::manager>(accepted_fd, s->ipv6_socket);
+                    *s->out_socket = std::move(new_sock);
+                } catch (...) {
+                    ::close(accepted_fd);
+                    s->error = ENOMEM;
+                    *s->out_socket = std::nullopt;
+                }
+            } else {
+                if (s->new_fd >= 0) {
+                    ::close(s->new_fd);
+                    s->new_fd = -1;
+                }
+                if (s->out_socket)
+                    *s->out_socket = std::nullopt;
             }
         };
-        io::post_accept(&ns, fd, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
+        if (!arm_linux_net_deadline(ns, 0)) {
+            res = std::nullopt;
+            return true;
+        }
+        ns.awaiting_task = t;
+        try {
+            io::post_op(&ns, {.op = io::io_op::accept, .fd = fd, .flags = SOCK_CLOEXEC | SOCK_NONBLOCK});
+        } catch (...) {
+            fast_task::io_deadline_node::disarm(ns.deadline);
+            throw;
+        }
         return false;
     }
 }

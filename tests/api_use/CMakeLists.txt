@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.20)
 
 function(add_api_use_c_example TARGET_NAME TEST_NAME SOURCE_FILE)
     add_executable(${TARGET_NAME} ${SOURCE_FILE})
-    target_link_libraries(${TARGET_NAME} PRIVATE fast_task)
+    target_link_libraries(${TARGET_NAME} PRIVATE fast_task fast_task_sanitizers)
     target_include_directories(${TARGET_NAME} PRIVATE
         ${PROJECT_SOURCE_DIR}/include
         ${CMAKE_BINARY_DIR}/generated_include
@@ -39,7 +39,7 @@ endfunction()
 
 function(add_api_use_cxx_example TARGET_NAME TEST_NAME SOURCE_FILE)
     add_executable(${TARGET_NAME} ${SOURCE_FILE})
-    target_link_libraries(${TARGET_NAME} PRIVATE fast_task)
+    target_link_libraries(${TARGET_NAME} PRIVATE fast_task fast_task_sanitizers)
     target_include_directories(${TARGET_NAME} PRIVATE
         ${PROJECT_SOURCE_DIR}/include
         ${CMAKE_BINARY_DIR}/generated_include
@@ -71,3 +71,4 @@ add_api_use_c_example(api_use_c_foreign_coroutine ApiUse.CForeignCoroutine c_for
 add_api_use_c_example(api_use_c_basics_and_sync ApiUse.CBasicsAndSync c_basics_and_sync.c)
 add_api_use_cxx_example(api_use_cpp_tasks_and_sync ApiUse.CppTasksAndSync cpp_tasks_and_sync.cpp)
 add_api_use_cxx_example(api_use_cpp_coroutines_and_foreign ApiUse.CppCoroutinesAndForeign cpp_coroutines_and_foreign.cpp)
+add_api_use_cxx_example(api_use_cpp_file_and_net ApiUse.CppFileAndNet cpp_file_and_net.cpp)

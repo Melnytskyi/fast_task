@@ -41,7 +41,6 @@ namespace fast_task {
     bool FT_API_LOCAL has_active_driver_worker() noexcept;
     bool FT_API_LOCAL global_can_serve_driver() noexcept;
     void FT_API_LOCAL wake_or_spawn_driver_worker() noexcept;
-    void FT_API_LOCAL ensure_driver_worker_if_needed() noexcept;
     void FT_API_LOCAL ensure_driver_worker_on_scale_down(worker_pool_storage& pool, bool from_park = true) noexcept;
 }
 

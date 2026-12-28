@@ -8,8 +8,14 @@
 #define FAST_TASK_NET
 #include "shared.hpp"
 #include "task.hpp"
+#include <filesystem>
 #include <functional>
+#include <optional>
 #include <span>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <vector>
 
 #if __cplusplus >= 202002
     #include "coroutine/core.hpp"
@@ -22,24 +28,23 @@ namespace fast_task::file {
 
 namespace fast_task::net {
     struct FT_API tcp_configuration {
-        uint32_t recv_timeout_ms = 2000;
-        uint32_t send_timeout_ms = 2000;
-        uint32_t buffer_size = 8192;
-        uint32_t fast_open_queue = 5; //0 - disable fast open
+        uint32_t recv_timeout_ms = 0; // 0 = no per-op recv deadline (zero timer overhead on hot path)
+        uint32_t send_timeout_ms = 0; // 0 = no per-op send deadline (zero timer overhead on hot path)
+        uint32_t buffer_size = 0;     // 0 = OS TCP window autotuning; >0 applies SO_RCVBUF/SO_SNDBUF
 
-        uint32_t connection_timeout_ms = 2000; //set send_timeout_ms to this value when connecting to server, rollback to send_timeout_ms after connection, also start user space timeout when connecting
-        //int32_t max_retransmit_count; is not portable across platforms
+        uint32_t connection_timeout_ms = 2000; // 0 = OS default connect timeout; >0 enforces timing-wheel deadline
 
+        bool use_fast_open : 1 = true;     // best-effort TCP_FASTOPEN / TCP_FASTOPEN_CONNECT
         bool allow_ip4 : 1 = true;
-        bool enable_delay : 1 = true;      //TCP_NODELAY
-        bool enable_timestamps : 1 = true; //TCP_TIMESTAMP, some websites report that enabling this option can cause performance spikes, turn off if you have problems
+        bool disable_delay : 1 = true;     // TCP_NODELAY (true disables Nagle buffering)
+        bool enable_timestamps : 1 = true; // TCP_TIMESTAMP
         bool enable_keep_alive : 1 = true;
 
         struct {
             uint32_t idle_ms = 5000;
             uint32_t interval_ms = 3000;
-            uint8_t retry_count = 3;                                        //255 is max,0 - invalid value and will be replaced by 3
-            uint32_t user_timeout_ms = idle_ms + interval_ms * retry_count; //not recommended to decrease this value
+            uint8_t retry_count = 3; // 255 is max, 0 replaced by 3
+            uint32_t user_timeout_ms = idle_ms + interval_ms * retry_count;
         } keep_alive_settings{};
     };
 
@@ -62,6 +67,7 @@ namespace fast_task::net {
     struct alignas(std::max_align_t) FT_API opaque_network_state {
         std::byte data[384];
         void (*destruct)(void*) = nullptr;
+        uint8_t state_kind = 0;
 
         template <class T, class... Args>
         T* use(Args&&... args) {
@@ -69,11 +75,13 @@ namespace fast_task::net {
             static_assert(alignof(opaque_network_state) >= alignof(T), "opaque_network_state alignment too small for this type");
             release();
             T* ptr = new (data) T(std::forward<Args>(args)...);
-            destruct = [](void* self) { reinterpret_cast<T*>(self)->~T(); };
+            destruct = [](void* self) { std::launder(reinterpret_cast<T*>(self))->~T(); };
+            state_kind = 1;
             return ptr;
         }
 
         void release() {
+            state_kind = 0;
             if (destruct) {
                 auto fn = destruct;
                 destruct = nullptr;
@@ -94,86 +102,13 @@ namespace fast_task::net {
         tcp_error get_error() const noexcept;
         std::error_code get_error_code() const noexcept;
     };
+}
 
-    namespace detail {
-        // Awaiter that drives a network "enter_*" operation which produces a value.
-        // The operation is started lazily on suspension, so an unawaited awaiter is a no-op.
-        template <class Result, class Starter>
-        struct [[nodiscard("network operations must be awaited")]] value_awaiter {
-            Starter start;
-            opaque_network_state state{};
-            Result result{};
+#if __cplusplus >= 202002
+    #include "net/detail/awaiters.hpp"
+#endif
 
-            bool await_ready() const noexcept {
-                return false;
-            }
-
-            template <std::derived_from<task_promise_base> Promise>
-            bool await_suspend(std::coroutine_handle<Promise> h) {
-                return !start(h.promise().task_object, state, result);
-            }
-
-            Result await_resume() {
-                return std::move(result);
-            }
-        };
-
-        template <class Result, class Starter>
-        struct [[nodiscard("network operations must be awaited")]] safe_value_awaiter {
-            Starter start;
-            opaque_network_state state{};
-            Result result{};
-
-            bool await_ready() const noexcept {
-                return false;
-            }
-
-            template <std::derived_from<task_promise_base> Promise>
-            bool await_suspend(std::coroutine_handle<Promise> h) {
-                return !start(h.promise().task_object, state, result);
-            }
-
-            polyfill::expected<Result, std::error_code> await_resume() {
-                if (auto ec = state.get_error_code())
-                    return polyfill::unexpected(ec);
-                return std::move(result);
-            }
-        };
-
-        // Awaiter for "enter_*" operations without a meaningful return value.
-        template <class Starter>
-        struct [[nodiscard("network operations must be awaited")]] void_awaiter {
-            Starter start;
-            opaque_network_state state{};
-
-            bool await_ready() const noexcept {
-                return false;
-            }
-
-            template <std::derived_from<task_promise_base> Promise>
-            bool await_suspend(std::coroutine_handle<Promise> h) {
-                return !start(h.promise().task_object, state);
-            }
-
-            void await_resume() {}
-        };
-
-        template <class Result, class Starter>
-        value_awaiter<Result, std::decay_t<Starter>> make_value_awaiter(Starter&& s) {
-            return value_awaiter<Result, std::decay_t<Starter>>{std::forward<Starter>(s)};
-        }
-
-        template <class Result, class Starter>
-        safe_value_awaiter<Result, std::decay_t<Starter>> make_safe_value_awaiter(Starter&& s) {
-            return safe_value_awaiter<Result, std::decay_t<Starter>>{std::forward<Starter>(s)};
-        }
-
-        template <class Starter>
-        void_awaiter<std::decay_t<Starter>> make_void_awaiter(Starter&& s) {
-            return void_awaiter<std::decay_t<Starter>>{std::forward<Starter>(s)};
-        }
-    }
-
+namespace fast_task::net {
     class FT_API address {
         char data[128]{0};
 
@@ -193,7 +128,6 @@ namespace fast_task::net {
         address& operator=(const address& ip);
         address& operator=(address&& ip) noexcept;
 
-
         enum class family : uint8_t {
             none,
             ipv4,
@@ -203,8 +137,10 @@ namespace fast_task::net {
 
         static address resolve(std::string_view host, std::string_view service, address::family preferred_family = address::family::none);
         static address resolve(std::string_view host, std::string_view service, uint16_t port, address::family preferred_family = address::family::none);
+        static address resolve(std::string_view host, uint16_t port, address::family preferred_family = address::family::none);
         static std::vector<address> resolve_multiple(std::string_view host, std::string_view service, address::family preferred_family = address::family::none);
         static std::vector<address> resolve_multiple(std::string_view host, std::string_view service, uint16_t port, address::family preferred_family = address::family::none);
+        static std::vector<address> resolve_multiple(std::string_view host, uint16_t port, address::family preferred_family = address::family::none);
 
         family get_family() const noexcept;
         uint16_t port() const noexcept;
@@ -228,67 +164,43 @@ namespace fast_task::net {
 
 #if __cplusplus >= 202002
         static auto async_resolve(std::string_view host, std::string_view service, address::family preferred_family = address::family::none) {
-            return detail::make_value_awaiter<address>(
-                [host, service, preferred_family](const task& t, opaque_network_state& st, address& r) {
-                    return address::enter_resolve(t, st, r, host, service, preferred_family);
+            return detail::make_net_value<address, false>(
+                [host_s = std::string(host), service_s = std::string(service), preferred_family](const task& t, opaque_network_state& st, address& r) {
+                    return address::enter_resolve(t, st, r, host_s, service_s, preferred_family);
                 }
             );
         }
 
         static auto async_resolve(std::string_view host, std::string_view service, uint16_t port, address::family preferred_family = address::family::none) {
-            return detail::make_value_awaiter<address>(
-                [host, service, port, preferred_family](const task& t, opaque_network_state& st, address& r) {
-                    return address::enter_resolve(t, st, r, host, service, port, preferred_family);
+            return detail::make_net_value<address, false>(
+                [host_s = std::string(host), service_s = std::string(service), port, preferred_family](const task& t, opaque_network_state& st, address& r) {
+                    return address::enter_resolve(t, st, r, host_s, service_s, port, preferred_family);
                 }
             );
         }
 
+        static auto async_resolve(std::string_view host, uint16_t port, address::family preferred_family = address::family::none) {
+            return async_resolve(host, std::string_view{}, port, preferred_family);
+        }
+
         static auto async_resolve_multiple(std::string_view host, std::string_view service, address::family preferred_family = address::family::none) {
-            return detail::make_value_awaiter<std::vector<address>>(
-                [host, service, preferred_family](const task& t, opaque_network_state& st, std::vector<address>& r) {
-                    return address::enter_resolve_multiple(t, st, r, host, service, preferred_family);
+            return detail::make_net_value<std::vector<address>, false>(
+                [host_s = std::string(host), service_s = std::string(service), preferred_family](const task& t, opaque_network_state& st, std::vector<address>& r) {
+                    return address::enter_resolve_multiple(t, st, r, host_s, service_s, preferred_family);
                 }
             );
         }
 
         static auto async_resolve_multiple(std::string_view host, std::string_view service, uint16_t port, address::family preferred_family = address::family::none) {
-            return detail::make_value_awaiter<std::vector<address>>(
-                [host, service, port, preferred_family](const task& t, opaque_network_state& st, std::vector<address>& r) {
-                    return address::enter_resolve_multiple(t, st, r, host, service, port, preferred_family);
+            return detail::make_net_value<std::vector<address>, false>(
+                [host_s = std::string(host), service_s = std::string(service), port, preferred_family](const task& t, opaque_network_state& st, std::vector<address>& r) {
+                    return address::enter_resolve_multiple(t, st, r, host_s, service_s, port, preferred_family);
                 }
             );
         }
 
-        static auto safe_async_resolve(std::string_view host, std::string_view service, address::family preferred_family = address::family::none) {
-            return detail::make_safe_value_awaiter<address>(
-                [host, service, preferred_family](const task& t, opaque_network_state& st, address& r) {
-                    return address::enter_resolve(t, st, r, host, service, preferred_family);
-                }
-            );
-        }
-
-        static auto safe_async_resolve(std::string_view host, std::string_view service, uint16_t port, address::family preferred_family = address::family::none) {
-            return detail::make_safe_value_awaiter<address>(
-                [host, service, port, preferred_family](const task& t, opaque_network_state& st, address& r) {
-                    return address::enter_resolve(t, st, r, host, service, port, preferred_family);
-                }
-            );
-        }
-
-        static auto safe_async_resolve_multiple(std::string_view host, std::string_view service, address::family preferred_family = address::family::none) {
-            return detail::make_safe_value_awaiter<std::vector<address>>(
-                [host, service, preferred_family](const task& t, opaque_network_state& st, std::vector<address>& r) {
-                    return address::enter_resolve_multiple(t, st, r, host, service, preferred_family);
-                }
-            );
-        }
-
-        static auto safe_async_resolve_multiple(std::string_view host, std::string_view service, uint16_t port, address::family preferred_family = address::family::none) {
-            return detail::make_safe_value_awaiter<std::vector<address>>(
-                [host, service, port, preferred_family](const task& t, opaque_network_state& st, std::vector<address>& r) {
-                    return address::enter_resolve_multiple(t, st, r, host, service, port, preferred_family);
-                }
-            );
+        static auto async_resolve_multiple(std::string_view host, uint16_t port, address::family preferred_family = address::family::none) {
+            return async_resolve_multiple(host, std::string_view{}, port, preferred_family);
         }
 #endif
     };
@@ -304,8 +216,12 @@ namespace fast_task::net {
         tcp_socket& operator=(tcp_socket&&);
         ~tcp_socket();
 
-        static std::optional<tcp_socket> connect(const address& ip_port, const tcp_configuration& config = {});
-        static std::optional<tcp_socket> connect(const address& ip_port, uint8_t* data, int32_t& size, const tcp_configuration& config = {});
+        static tcp_socket connect(const address& ip_port, const tcp_configuration& config = {});
+        static tcp_socket connect(const address& ip_port, uint8_t* data, int32_t& size, const tcp_configuration& config = {});
+#if __cplusplus >= 202002
+        static polyfill::expected<tcp_socket, std::error_code> connect(as_expected_t, const address& ip_port, const tcp_configuration& config = {});
+        static polyfill::expected<tcp_socket, std::error_code> connect(as_expected_t, const address& ip_port, uint8_t* data, int32_t& size, const tcp_configuration& config = {});
+#endif
 
         int32_t recv(std::span<uint8_t> data);
         int32_t send(std::span<const uint8_t> data);
@@ -318,9 +234,8 @@ namespace fast_task::net {
         int32_t sendv_file(const std::span<const uint8_t> prefix, const std::span<const uint8_t> postfix, class fast_task::file::file_handle& file_path, uint32_t data_len, uint64_t offset, uint32_t chunks_size);
 
         void shutdown(shutdown_mode mode);
-        void reset(); //TCP RST
-        void close(); //shutdown + reset
-
+        void reset(); // TCP RST
+        void close(); // shutdown + reset
 
         void set_configuration(const tcp_configuration& config);
         uint32_t available_bytes() const noexcept;
@@ -342,12 +257,12 @@ namespace fast_task::net {
         bool enter_sendv_file(const task& t, opaque_network_state& state, int32_t& bytes_sent, const std::span<const uint8_t> prefix, const std::span<const uint8_t> postfix, class fast_task::file::file_handle& file_path, uint32_t data_len, uint64_t offset, uint32_t chunks_size);
 
         bool enter_shutdown(const task& t, opaque_network_state& state, shutdown_mode mode);
-        bool enter_reset(const task& t, opaque_network_state& state); //TCP RST
-        bool enter_close(const task& t, opaque_network_state& state); //shutdown + reset
+        bool enter_reset(const task& t, opaque_network_state& state);
+        bool enter_close(const task& t, opaque_network_state& state);
 
 #if __cplusplus >= 202002
         static auto async_connect(const address& ip_port, const tcp_configuration& config = {}) {
-            return detail::make_value_awaiter<std::optional<tcp_socket>>(
+            return detail::make_net_optional<tcp_socket>(
                 [ip_port, config](const task& t, opaque_network_state& st, std::optional<tcp_socket>& r) {
                     return tcp_socket::enter_connect(t, st, r, ip_port, config);
                 }
@@ -355,7 +270,7 @@ namespace fast_task::net {
         }
 
         static auto async_connect(const address& ip_port, uint8_t* data, int32_t& size, const tcp_configuration& config = {}) {
-            return detail::make_value_awaiter<std::optional<tcp_socket>>(
+            return detail::make_net_optional<tcp_socket>(
                 [ip_port, data, &size, config](const task& t, opaque_network_state& st, std::optional<tcp_socket>& r) {
                     return tcp_socket::enter_connect(t, st, r, ip_port, data, size, config);
                 }
@@ -363,7 +278,7 @@ namespace fast_task::net {
         }
 
         inline auto async_recv(std::span<uint8_t> data) {
-            return detail::make_value_awaiter<int32_t>(
+            return detail::make_net_value<int32_t>(
                 [this, data](const task& t, opaque_network_state& st, int32_t& r) {
                     return enter_recv(t, st, r, data);
                 }
@@ -371,7 +286,7 @@ namespace fast_task::net {
         }
 
         inline auto async_recvv(std::span<std::span<uint8_t>> data) {
-            return detail::make_value_awaiter<int32_t>(
+            return detail::make_net_value<int32_t>(
                 [this, data](const task& t, opaque_network_state& st, int32_t& r) {
                     return enter_recvv(t, st, r, data);
                 }
@@ -379,7 +294,7 @@ namespace fast_task::net {
         }
 
         inline auto async_send(std::span<const uint8_t> data) {
-            return detail::make_value_awaiter<int32_t>(
+            return detail::make_net_value<int32_t>(
                 [this, data](const task& t, opaque_network_state& st, int32_t& r) {
                     return enter_send(t, st, r, data);
                 }
@@ -387,7 +302,7 @@ namespace fast_task::net {
         }
 
         inline auto async_sendv(std::span<const std::span<const uint8_t>> data) {
-            return detail::make_value_awaiter<int32_t>(
+            return detail::make_net_value<int32_t>(
                 [this, data](const task& t, opaque_network_state& st, int32_t& r) {
                     return enter_sendv(t, st, r, data);
                 }
@@ -395,15 +310,24 @@ namespace fast_task::net {
         }
 
         inline auto async_send_file(const char* file_path, size_t file_path_len, uint32_t data_len, uint64_t offset, uint32_t chunks_size) {
-            return detail::make_value_awaiter<int32_t>(
-                [this, file_path, file_path_len, data_len, offset, chunks_size](const task& t, opaque_network_state& st, int32_t& r) {
-                    return enter_send_file(t, st, r, file_path, file_path_len, data_len, offset, chunks_size);
+            return detail::make_net_value<int32_t>(
+                [this, path = (file_path ? std::string(file_path, file_path_len) : std::string{}), data_len, offset, chunks_size](const task& t, opaque_network_state& st, int32_t& r) {
+                    return enter_send_file(t, st, r, path.data(), path.size(), data_len, offset, chunks_size);
                 }
             );
         }
 
+        inline auto async_send_file(std::string_view file_path, uint32_t data_len, uint64_t offset, uint32_t chunks_size) {
+            return async_send_file(file_path.data(), file_path.size(), data_len, offset, chunks_size);
+        }
+
+        inline auto async_send_file(const std::filesystem::path& file_path, uint32_t data_len, uint64_t offset, uint32_t chunks_size) {
+            const auto path_str = file_path.string();
+            return async_send_file(path_str.data(), path_str.size(), data_len, offset, chunks_size);
+        }
+
         inline auto async_send_file(file::file_handle& file, uint32_t data_len, uint64_t offset, uint32_t chunks_size) {
-            return detail::make_value_awaiter<int32_t>(
+            return detail::make_net_value<int32_t>(
                 [this, &file, data_len, offset, chunks_size](const task& t, opaque_network_state& st, int32_t& r) {
                     return enter_send_file(t, st, r, file, data_len, offset, chunks_size);
                 }
@@ -411,15 +335,24 @@ namespace fast_task::net {
         }
 
         inline auto async_sendv_file(std::span<const uint8_t> prefix, std::span<const uint8_t> postfix, const char* file_path, size_t file_path_len, uint32_t data_len, uint64_t offset, uint32_t chunks_size) {
-            return detail::make_value_awaiter<int32_t>(
-                [this, prefix, postfix, file_path, file_path_len, data_len, offset, chunks_size](const task& t, opaque_network_state& st, int32_t& r) {
-                    return enter_sendv_file(t, st, r, prefix, postfix, file_path, file_path_len, data_len, offset, chunks_size);
+            return detail::make_net_value<int32_t>(
+                [this, prefix, postfix, path = (file_path ? std::string(file_path, file_path_len) : std::string{}), data_len, offset, chunks_size](const task& t, opaque_network_state& st, int32_t& r) {
+                    return enter_sendv_file(t, st, r, prefix, postfix, path.data(), path.size(), data_len, offset, chunks_size);
                 }
             );
         }
 
+        inline auto async_sendv_file(std::span<const uint8_t> prefix, std::span<const uint8_t> postfix, std::string_view file_path, uint32_t data_len, uint64_t offset, uint32_t chunks_size) {
+            return async_sendv_file(prefix, postfix, file_path.data(), file_path.size(), data_len, offset, chunks_size);
+        }
+
+        inline auto async_sendv_file(std::span<const uint8_t> prefix, std::span<const uint8_t> postfix, const std::filesystem::path& file_path, uint32_t data_len, uint64_t offset, uint32_t chunks_size) {
+            const auto path_str = file_path.string();
+            return async_sendv_file(prefix, postfix, path_str.data(), path_str.size(), data_len, offset, chunks_size);
+        }
+
         inline auto async_sendv_file(std::span<const uint8_t> prefix, std::span<const uint8_t> postfix, file::file_handle& file, uint32_t data_len, uint64_t offset, uint32_t chunks_size) {
-            return detail::make_value_awaiter<int32_t>(
+            return detail::make_net_value<int32_t>(
                 [this, prefix, postfix, &file, data_len, offset, chunks_size](const task& t, opaque_network_state& st, int32_t& r) {
                     return enter_sendv_file(t, st, r, prefix, postfix, file, data_len, offset, chunks_size);
                 }
@@ -427,7 +360,7 @@ namespace fast_task::net {
         }
 
         inline auto async_shutdown(shutdown_mode mode) {
-            return detail::make_void_awaiter(
+            return detail::make_net_void(
                 [this, mode](const task& t, opaque_network_state& st) {
                     return enter_shutdown(t, st, mode);
                 }
@@ -435,7 +368,7 @@ namespace fast_task::net {
         }
 
         inline auto async_reset() {
-            return detail::make_void_awaiter(
+            return detail::make_net_void(
                 [this](const task& t, opaque_network_state& st) {
                     return enter_reset(t, st);
                 }
@@ -443,41 +376,9 @@ namespace fast_task::net {
         }
 
         inline auto async_close() {
-            return detail::make_void_awaiter(
+            return detail::make_net_void(
                 [this](const task& t, opaque_network_state& st) {
                     return enter_close(t, st);
-                }
-            );
-        }
-
-        inline auto safe_async_recv(std::span<uint8_t> data) {
-            return detail::make_safe_value_awaiter<int32_t>(
-                [this, data](const task& t, opaque_network_state& st, int32_t& r) {
-                    return enter_recv(t, st, r, data);
-                }
-            );
-        }
-
-        inline auto safe_async_recvv(std::span<std::span<uint8_t>> data) {
-            return detail::make_safe_value_awaiter<int32_t>(
-                [this, data](const task& t, opaque_network_state& st, int32_t& r) {
-                    return enter_recvv(t, st, r, data);
-                }
-            );
-        }
-
-        inline auto safe_async_send(std::span<const uint8_t> data) {
-            return detail::make_safe_value_awaiter<int32_t>(
-                [this, data](const task& t, opaque_network_state& st, int32_t& r) {
-                    return enter_send(t, st, r, data);
-                }
-            );
-        }
-
-        inline auto safe_async_sendv(std::span<const std::span<const uint8_t>> data) {
-            return detail::make_safe_value_awaiter<int32_t>(
-                [this, data](const task& t, opaque_network_state& st, int32_t& r) {
-                    return enter_sendv(t, st, r, data);
                 }
             );
         }
@@ -494,21 +395,23 @@ namespace fast_task::net {
         tcp_listener& operator=(tcp_listener&&);
         ~tcp_listener();
 
-        static std::optional<tcp_listener> bind(const address& ip_port, const tcp_configuration& config = {});
-
-        std::optional<tcp_socket> accept();
+        static tcp_listener bind(const address& ip_port, const tcp_configuration& config = {});
+        tcp_socket accept();
+#if __cplusplus >= 202002
+        static polyfill::expected<tcp_listener, std::error_code> bind(as_expected_t, const address& ip_port, const tcp_configuration& config = {});
+        polyfill::expected<tcp_socket, std::error_code> accept(as_expected_t);
+#endif
 
         void close();
         bool is_open() const noexcept;
         address local_address() const noexcept;
-        address remote_address() const noexcept;
 
         bool enter_accept(const task& t, opaque_network_state& state, std::optional<tcp_socket>& res);
         bool enter_close(const task& t, opaque_network_state& state);
 
 #if __cplusplus >= 202002
         inline auto async_accept() {
-            return detail::make_value_awaiter<std::optional<tcp_socket>>(
+            return detail::make_net_optional<tcp_socket>(
                 [this](const task& t, opaque_network_state& st, std::optional<tcp_socket>& r) {
                     return enter_accept(t, st, r);
                 }
@@ -516,7 +419,7 @@ namespace fast_task::net {
         }
 
         inline auto async_close() {
-            return detail::make_void_awaiter(
+            return detail::make_net_void(
                 [this](const task& t, opaque_network_state& st) {
                     return enter_close(t, st);
                 }
@@ -528,7 +431,6 @@ namespace fast_task::net {
     struct FT_API udp_configuration {
         uint32_t recv_timeout_ms = 2000;
         uint32_t send_timeout_ms = 2000;
-
 
         uint32_t recv_buffer_size = 0; // 0 - OS default.
         uint32_t send_buffer_size = 0; // 0 - OS default.
@@ -552,7 +454,10 @@ namespace fast_task::net {
         udp_socket& operator=(udp_socket&&);
         ~udp_socket();
 
-        static std::optional<udp_socket> bind(const address& ip_port, const udp_configuration& config = {});
+        static udp_socket bind(const address& ip_port, const udp_configuration& config = {});
+#if __cplusplus >= 202002
+        static polyfill::expected<udp_socket, std::error_code> bind(as_expected_t, const address& ip_port, const udp_configuration& config = {});
+#endif
 
         bool join_multicast_group(const address& multicast_group);
         bool leave_multicast_group(const address& multicast_group);
@@ -574,7 +479,7 @@ namespace fast_task::net {
 
 #if __cplusplus >= 202002
         inline auto async_recv(std::span<uint8_t> data, address& sender) {
-            return detail::make_value_awaiter<uint32_t>(
+            return detail::make_net_value<uint32_t>(
                 [this, data, &sender](const task& t, opaque_network_state& st, uint32_t& r) {
                     return enter_recv(t, st, r, data, sender);
                 }
@@ -582,7 +487,7 @@ namespace fast_task::net {
         }
 
         inline auto async_send(std::span<const uint8_t> data, const address& to) {
-            return detail::make_value_awaiter<uint32_t>(
+            return detail::make_net_value<uint32_t>(
                 [this, data, to](const task& t, opaque_network_state& st, uint32_t& r) {
                     return enter_send(t, st, r, data, to);
                 }
@@ -590,7 +495,7 @@ namespace fast_task::net {
         }
 
         inline auto async_recvv(std::span<std::span<uint8_t>> buffers, address& sender) {
-            return detail::make_value_awaiter<uint32_t>(
+            return detail::make_net_value<uint32_t>(
                 [this, buffers, &sender](const task& t, opaque_network_state& st, uint32_t& r) {
                     return enter_recvv(t, st, r, buffers, sender);
                 }
@@ -598,7 +503,7 @@ namespace fast_task::net {
         }
 
         inline auto async_sendv(std::span<const std::span<const uint8_t>> data, const address& to) {
-            return detail::make_value_awaiter<uint32_t>(
+            return detail::make_net_value<uint32_t>(
                 [this, data, to](const task& t, opaque_network_state& st, uint32_t& r) {
                     return enter_sendv(t, st, r, data, to);
                 }
@@ -606,49 +511,17 @@ namespace fast_task::net {
         }
 
         inline auto async_close() {
-            return detail::make_void_awaiter(
+            return detail::make_net_void(
                 [this](const task& t, opaque_network_state& st) {
                     return enter_close(t, st);
-                }
-            );
-        }
-
-        inline auto safe_async_recv(std::span<uint8_t> data, address& sender) {
-            return detail::make_safe_value_awaiter<uint32_t>(
-                [this, data, &sender](const task& t, opaque_network_state& st, uint32_t& r) {
-                    return enter_recv(t, st, r, data, sender);
-                }
-            );
-        }
-
-        inline auto safe_async_send(std::span<const uint8_t> data, const address& to) {
-            return detail::make_safe_value_awaiter<uint32_t>(
-                [this, data, to](const task& t, opaque_network_state& st, uint32_t& r) {
-                    return enter_send(t, st, r, data, to);
-                }
-            );
-        }
-
-        inline auto safe_async_recvv(std::span<std::span<uint8_t>> buffers, address& sender) {
-            return detail::make_safe_value_awaiter<uint32_t>(
-                [this, buffers, &sender](const task& t, opaque_network_state& st, uint32_t& r) {
-                    return enter_recvv(t, st, r, buffers, sender);
-                }
-            );
-        }
-
-        inline auto safe_async_sendv(std::span<const std::span<const uint8_t>> data, const address& to) {
-            return detail::make_safe_value_awaiter<uint32_t>(
-                [this, data, to](const task& t, opaque_network_state& st, uint32_t& r) {
-                    return enter_sendv(t, st, r, data, to);
                 }
             );
         }
 #endif
     };
 
-    //Slightly faster than regular udp socket for connected UDP communication,
-    // but doesn't support send/recv to arbitrary addresses, only to the address specified at connect
+    // Slightly faster than regular udp_socket for connected UDP communication,
+    // bound/connected to a fixed remote address.
     class FT_API udp_peer {
         std::unique_ptr<class udp_handle> handle;
 
@@ -658,7 +531,10 @@ namespace fast_task::net {
         udp_peer& operator=(udp_peer&&);
         ~udp_peer();
 
-        static std::optional<udp_peer> connect(const address& ip_port, const udp_configuration& config = {});
+        static udp_peer connect(const address& ip_port, const udp_configuration& config = {});
+#if __cplusplus >= 202002
+        static polyfill::expected<udp_peer, std::error_code> connect(as_expected_t, const address& ip_port, const udp_configuration& config = {});
+#endif
 
         uint32_t recv(std::span<uint8_t> data);
         uint32_t send(std::span<const uint8_t> data);
@@ -678,7 +554,7 @@ namespace fast_task::net {
 
 #if __cplusplus >= 202002
         inline auto async_recv(std::span<uint8_t> data) {
-            return detail::make_value_awaiter<uint32_t>(
+            return detail::make_net_value<uint32_t>(
                 [this, data](const task& t, opaque_network_state& st, uint32_t& r) {
                     return enter_recv(t, st, r, data);
                 }
@@ -686,7 +562,7 @@ namespace fast_task::net {
         }
 
         inline auto async_send(std::span<const uint8_t> data) {
-            return detail::make_value_awaiter<uint32_t>(
+            return detail::make_net_value<uint32_t>(
                 [this, data](const task& t, opaque_network_state& st, uint32_t& r) {
                     return enter_send(t, st, r, data);
                 }
@@ -694,7 +570,7 @@ namespace fast_task::net {
         }
 
         inline auto async_recvv(std::span<std::span<uint8_t>> buffers) {
-            return detail::make_value_awaiter<uint32_t>(
+            return detail::make_net_value<uint32_t>(
                 [this, buffers](const task& t, opaque_network_state& st, uint32_t& r) {
                     return enter_recvv(t, st, r, buffers);
                 }
@@ -702,7 +578,7 @@ namespace fast_task::net {
         }
 
         inline auto async_sendv(std::span<const std::span<const uint8_t>> data) {
-            return detail::make_value_awaiter<uint32_t>(
+            return detail::make_net_value<uint32_t>(
                 [this, data](const task& t, opaque_network_state& st, uint32_t& r) {
                     return enter_sendv(t, st, r, data);
                 }
@@ -710,47 +586,20 @@ namespace fast_task::net {
         }
 
         inline auto async_close() {
-            return detail::make_void_awaiter(
+            return detail::make_net_void(
                 [this](const task& t, opaque_network_state& st) {
                     return enter_close(t, st);
-                }
-            );
-        }
-
-        inline auto safe_async_recv(std::span<uint8_t> data) {
-            return detail::make_safe_value_awaiter<uint32_t>(
-                [this, data](const task& t, opaque_network_state& st, uint32_t& r) {
-                    return enter_recv(t, st, r, data);
-                }
-            );
-        }
-
-        inline auto safe_async_send(std::span<const uint8_t> data) {
-            return detail::make_safe_value_awaiter<uint32_t>(
-                [this, data](const task& t, opaque_network_state& st, uint32_t& r) {
-                    return enter_send(t, st, r, data);
-                }
-            );
-        }
-
-        inline auto safe_async_recvv(std::span<std::span<uint8_t>> buffers) {
-            return detail::make_safe_value_awaiter<uint32_t>(
-                [this, buffers](const task& t, opaque_network_state& st, uint32_t& r) {
-                    return enter_recvv(t, st, r, buffers);
-                }
-            );
-        }
-
-        inline auto safe_async_sendv(std::span<const std::span<const uint8_t>> data) {
-            return detail::make_safe_value_awaiter<uint32_t>(
-                [this, data](const task& t, opaque_network_state& st, uint32_t& r) {
-                    return enter_sendv(t, st, r, data);
                 }
             );
         }
 #endif
     };
 
+    // Optional explicit network subsystem initialization (also called lazily on first
+    // network operation). Initializes WinSock (WSAStartup) on Windows or c-ares on Linux.
+    // Returns 0 on success; on Windows, non-zero maps WSA errors:
+    //   1 = WSASYSNOTREADY, 2 = WSAVERNOTSUPPORTED, 4 = WSAEPROCLIM, 5 = WSAEFAULT, 0xFF = other.
+    // Always returns 0 on Linux. Call deinit_networking() at shutdown if cleanup is needed.
     uint8_t FT_API init_networking();
     void FT_API deinit_networking();
     bool FT_API ipv6_supported();

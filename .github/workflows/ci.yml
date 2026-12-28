@@ -22,7 +22,7 @@ jobs:
             arch: x64
             config: Release
             build_type: Release
-            cmake_args: ""
+            cmake_args: "-DFAST_TASK_WARNINGS_AS_ERRORS=ON -DFAST_TASK_BUILD_BENCHMARKS=ON"
           - os: ubuntu-latest
             arch: x64
             config: Shared
@@ -47,7 +47,7 @@ jobs:
             arch: x64
             config: Clang-Release
             build_type: Release
-            cmake_args: "-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++"
+            cmake_args: "-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DFAST_TASK_WARNINGS_AS_ERRORS=ON"
           - os: ubuntu-latest
             arch: x64
             config: Clang-ASan-UBSan
@@ -90,14 +90,15 @@ jobs:
       - name: Check scheduler layer includes
         run: bash scripts/check_layers.sh
 
-      - name: Configure without PkgConfig smoke check
+      - name: Configure and build without PkgConfig smoke check
         if: matrix.config == 'Debug'
-        run: >
-          cmake -B build-nopkg -G Ninja
-          -DCMAKE_BUILD_TYPE=Debug
-          -DCMAKE_DISABLE_FIND_PACKAGE_PkgConfig=ON
-          -DFAST_TASK_BUILD_TESTS=OFF
-          -DFAST_TASK_DISABLE_IO_TESTS=ON
+        run: |
+          cmake -B build-nopkg -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_DISABLE_FIND_PACKAGE_PkgConfig=ON \
+            -DFAST_TASK_BUILD_TESTS=OFF \
+            -DFAST_TASK_DISABLE_IO_TESTS=ON
+          cmake --build build-nopkg --parallel
 
       - name: Configure CMake
         run: >
@@ -111,19 +112,25 @@ jobs:
         run: cmake --build build --parallel
 
       - name: Test
+        env:
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: ctest --test-dir build --parallel 4 --timeout 60 --output-on-failure
 
       - name: Verify install + find_package consumer
-        if: matrix.config == 'Debug' || matrix.config == 'Shared'
+        if: matrix.config == 'Debug' || matrix.config == 'Shared' || matrix.config == 'Module'
         run: |
           cmake --install build --prefix "$PWD/install-prefix"
           mkdir -p consumer-smoke && cat > consumer-smoke/CMakeLists.txt << 'EOF'
-          cmake_minimum_required(VERSION 3.20)
+          cmake_minimum_required(VERSION 3.28)
           project(fast_task_consumer LANGUAGES CXX)
           set(CMAKE_CXX_STANDARD 20)
           find_package(fast_task CONFIG REQUIRED)
           add_executable(consumer main.cpp)
           target_link_libraries(consumer PRIVATE fast_task::fast_task)
+          if(TARGET fast_task::module)
+            add_executable(module_consumer main_module.cpp)
+            target_link_libraries(module_consumer PRIVATE fast_task::module)
+          endif()
           EOF
           cat > consumer-smoke/main.cpp << 'EOF'
           #include <fast_task.hpp>
@@ -134,9 +141,19 @@ jobs:
               return (f->get() == 42) ? 0 : 1;
           }
           EOF
+          cat > consumer-smoke/main_module.cpp << 'EOF'
+          import fast_task;
+          int main() {
+              auto f = fast_task::future<int>::start([] { return 42; });
+              return (f->get() == 42) ? 0 : 1;
+          }
+          EOF
           cmake -S consumer-smoke -B consumer-build -G Ninja -DCMAKE_PREFIX_PATH="$PWD/install-prefix"
           cmake --build consumer-build
           timeout 30 ./consumer-build/consumer
+          if [ -x ./consumer-build/module_consumer ]; then
+            timeout 30 ./consumer-build/module_consumer
+          fi
 
   windows:
     name: Windows (${{ matrix.arch }} / ${{ matrix.config }})
@@ -213,6 +230,8 @@ jobs:
 
       - name: Test
         shell: pwsh
+        env:
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: |
           $vsPath = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
           if ($vsPath) {

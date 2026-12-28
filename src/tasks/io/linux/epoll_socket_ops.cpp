@@ -8,7 +8,9 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <climits>
 #include <csignal>
+#include <fcntl.h>
 #include <poll.h>
 #include <sys/epoll.h>
 #include <sys/sendfile.h>
@@ -21,6 +23,10 @@
 namespace fast_task::io::detail {
     namespace {
         constexpr uint32_t MAX_SPLICE_CHUNK = 65536u;
+
+        inline int32_t saturate_splice_total(uint64_t total) noexcept {
+            return total > static_cast<uint64_t>(INT32_MAX) ? INT32_MAX : static_cast<int32_t>(total);
+        }
 
         struct sigpipe_guard {
             sigset_t old_mask{};
@@ -161,18 +167,35 @@ namespace fast_task::io::detail {
                 out_res = 0;
                 return op_status::done;
             }
-            return exec_nonblock_io(req.fd, op_status::wait_write, out_res, [&] {
-                return ::send(req.fd, req.b.buf, req.b.len, req.flags | MSG_NOSIGNAL | MSG_DONTWAIT);
-            });
+            for (;;) {
+                const ssize_t n = ::send(req.fd, req.b.buf, req.b.len, req.flags | MSG_NOSIGNAL | MSG_DONTWAIT);
+                if (n >= 0) {
+                    out_res = static_cast<int32_t>(n);
+                    return op_status::done;
+                }
+                const int err = errno;
+                if (err == EINTR)
+                    continue;
+                if (err == EINPROGRESS || err == EALREADY) {
+                    // TCP_FASTOPEN_CONNECT defers the SYN to the first send(); without a cached
+                    // TFO cookie the kernel starts the 3-way handshake and returns EINPROGRESS.
+                    req.linked_error = 1;
+                    return op_status::wait_write;
+                }
+                if (err == EAGAIN || err == EWOULDBLOCK)
+                    return op_status::wait_write;
+                out_res = -err;
+                return op_status::done;
+            }
         }
 
-        op_status send_all_nonblock(int fd, const void*& ptr, uint32_t& len, uint32_t& total, int32_t& out_res) noexcept {
+        op_status send_all_nonblock(int fd, const void*& ptr, uint32_t& len, uint64_t& total, int32_t& out_res) noexcept {
             while (len > 0) {
                 const ssize_t n = ::send(fd, ptr, len, MSG_NOSIGNAL | MSG_DONTWAIT);
                 if (n > 0) {
                     ptr = static_cast<const uint8_t*>(ptr) + n;
                     len -= static_cast<uint32_t>(n);
-                    total += static_cast<uint32_t>(n);
+                    total += static_cast<uint64_t>(n);
                 } else if (n == 0) {
                     break;
                 } else {
@@ -238,10 +261,36 @@ namespace fast_task::io::detail {
                 if (ps != op_status::wait_poll)
                     return ps;
             }
+            // If this request migrated from io_uring mid-splice with bytes buffered in the pipe,
+            // drain the pipe into the socket before reading further from file_fd (A-03).
+            if (req.send_file_v.pipe_buffered > 0 && req.splice_fds.pipe_rfd >= 0) {
+                sigpipe_guard sp_guard;
+                while (req.send_file_v.pipe_buffered > 0) {
+                    const ssize_t n = ::splice(req.splice_fds.pipe_rfd, nullptr, fd, nullptr, req.send_file_v.pipe_buffered, SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
+                    if (n > 0) {
+                        const uint32_t drained = std::min(static_cast<uint32_t>(n), req.send_file_v.pipe_buffered);
+                        req.send_file_v.pipe_buffered -= drained;
+                        req.splice_total += drained;
+                    } else if (n == 0) {
+                        out_res = -EPIPE;
+                        return op_status::done;
+                    } else {
+                        const int err = errno;
+                        if (err == EPIPE)
+                            sp_guard.mark_epipe();
+                        if (err == EINTR)
+                            continue;
+                        if (err == EAGAIN || err == EWOULDBLOCK)
+                            return op_status::wait_write;
+                        out_res = -err;
+                        return op_status::done;
+                    }
+                }
+            }
             if (req.opcode != operations::sendv_file_postfix) {
                 int chunks = 0;
                 sigpipe_guard sp_guard;
-                while (req.splice_fds.len > 0 && chunks < 16) {
+                while (req.splice_fds.len > 0 && chunks < 4) {
                     ++chunks;
                     off_t off = static_cast<off_t>(req.offset);
                     const size_t chunk = (req.splice_fds.len == UINT32_MAX)
@@ -250,7 +299,7 @@ namespace fast_task::io::detail {
                     const ssize_t n = ::sendfile(fd, req.splice_fds.file_fd, &off, chunk);
                     if (n > 0) {
                         req.offset = static_cast<uint64_t>(off);
-                        req.splice_total += static_cast<uint32_t>(n);
+                        req.splice_total += static_cast<uint64_t>(n);
                         if (req.splice_fds.len != UINT32_MAX) {
                             req.splice_fds.len = (req.splice_fds.len > static_cast<uint32_t>(n))
                                                      ? (req.splice_fds.len - static_cast<uint32_t>(n))
@@ -289,7 +338,7 @@ namespace fast_task::io::detail {
                 if (ps != op_status::wait_poll)
                     return ps;
             }
-            out_res = static_cast<int32_t>(req.splice_total);
+            out_res = saturate_splice_total(req.splice_total);
             return op_status::done;
         }
     }
@@ -330,15 +379,6 @@ namespace fast_task::io::detail {
             msg.msg_iovlen = req.vector.iovcnt;
             return exec_nonblock_io(fd, op_status::wait_read, out_res, [&] {
                 return ::recvmsg(fd, &msg, req.flags | MSG_DONTWAIT);
-            });
-        }
-
-        case operations::writev: {
-            struct msghdr msg{};
-            msg.msg_iov = req.vector.iovs;
-            msg.msg_iovlen = req.vector.iovcnt;
-            return exec_nonblock_io(fd, op_status::wait_write, out_res, [&] {
-                return ::sendmsg(fd, &msg, req.flags | MSG_NOSIGNAL | MSG_DONTWAIT);
             });
         }
 

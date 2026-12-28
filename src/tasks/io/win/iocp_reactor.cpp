@@ -13,6 +13,7 @@
     #define NOMINMAX
 #endif
 #include <Windows.h>
+#include <winternl.h>
 
 #include <algorithm>
 #include <atomic>
@@ -23,17 +24,42 @@
 #include <vector>
 
 #include <fast_task/native/thread.hpp>
+#include <tasks/core/notify/driver.hpp>
+#include <tasks/core/runtime/runtime.hpp>
+#include <tasks/io/io_config.hpp>
 #include <tasks/io/io_reactor_ops.hpp>
 #include <tasks/io/win_io.hpp>
 #include <tasks/util/log.hpp>
+
+namespace fast_task::util {
+    void driver_notify_io_submission() noexcept;
+}
 
 namespace fast_task::io {
     namespace {
         constexpr ULONG_PTR WAKEUP_KEY = 0;
         std::atomic<bool> g_skip_iocp_on_sync_success{true};
+        std::atomic<uint64_t> g_iocp_epoch{1};
+
+        struct ft_file_completion_info {
+            HANDLE Port;
+            PVOID Key;
+        };
+        using nt_set_information_file_fn = NTSTATUS(NTAPI*)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, ULONG);
+
+        nt_set_information_file_fn resolve_nt_set_information_file() noexcept {
+            static const nt_set_information_file_fn fn = []() -> nt_set_information_file_fn {
+                HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
+                if (!ntdll)
+                    return nullptr;
+                return reinterpret_cast<nt_set_information_file_fn>(::GetProcAddress(ntdll, "NtSetInformationFile"));
+            }();
+            return fn;
+        }
 
         struct iocp_reactor_state final : io_backend {
             HANDLE hCompletionPort = NULL;
+            uint64_t port_epoch = 0;
             std::atomic<uint32_t> posted_packets{0};
             std::mutex handles_mtx;
             std::unordered_set<HANDLE> registered_handles;
@@ -41,7 +67,8 @@ namespace fast_task::io {
             uint32_t shutdown_drain_timeout_ms = 2000;
 
             explicit iocp_reactor_state(const iocp_options& opts)
-                : dequeue_batch_size(static_cast<ULONG>(std::clamp<uint16_t>(opts.dequeue_batch_size, 1, 256))),
+                : port_epoch(g_iocp_epoch.fetch_add(1, std::memory_order_acq_rel)),
+                  dequeue_batch_size(static_cast<ULONG>(std::clamp<uint16_t>(opts.dequeue_batch_size, 1, 256))),
                   shutdown_drain_timeout_ms(opts.shutdown_drain_timeout_ms > 0 ? opts.shutdown_drain_timeout_ms : 2000u) {
                 g_skip_iocp_on_sync_success.store(opts.skip_completion_port_on_sync_success, std::memory_order_release);
                 hCompletionPort = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, opts.concurrency_hint);
@@ -54,7 +81,8 @@ namespace fast_task::io {
             }
 
             bool has_ready_work() noexcept override {
-                return posted_packets.load(std::memory_order_acquire) != 0;
+                return posted_packets.load(std::memory_order_acquire) != 0 ||
+                       detail::reactor_context().active_ops.load(std::memory_order_acquire) != 0;
             }
 
             static void dispatch_entry_noexcept(const OVERLAPPED_ENTRY& entry) noexcept {
@@ -87,18 +115,10 @@ namespace fast_task::io {
                     return false;
                 bool processed = false;
                 DWORD wait_ms = timeout_ms < 0 ? INFINITE : static_cast<DWORD>(timeout_ms);
-                OVERLAPPED_ENTRY stack_batch[64];
-                std::vector<OVERLAPPED_ENTRY> heap_batch;
+                // Fixed stack buffer covers the full [1, 256] dequeue_batch_size range (0 heap allocs/poll, B-07).
+                OVERLAPPED_ENTRY stack_batch[256];
                 OVERLAPPED_ENTRY* batch = stack_batch;
-                ULONG batch_cap = std::min<ULONG>(dequeue_batch_size, 64);
-                if (dequeue_batch_size > 64) {
-                    try {
-                        heap_batch.resize(dequeue_batch_size);
-                        batch = heap_batch.data();
-                        batch_cap = dequeue_batch_size;
-                    } catch (...) {
-                    }
-                }
+                const ULONG batch_cap = std::min<ULONG>(dequeue_batch_size, 256);
                 for (;;) {
                     if (!allow_when_stopped && detail::reactor_context().stopped.load(std::memory_order_acquire))
                         break;
@@ -234,10 +254,47 @@ namespace fast_task::io {
             }
 
             bool register_handle(HANDLE hFile, void* data) {
+                if (hCompletionPort == NULL || hFile == NULL || hFile == INVALID_HANDLE_VALUE)
+                    return false;
                 if (CreateIoCompletionPort(hFile, hCompletionPort, reinterpret_cast<ULONG_PTR>(data), 0) == NULL)
                     return false;
                 std::lock_guard<std::mutex> lk(handles_mtx);
                 registered_handles.insert(hFile);
+                return true;
+            }
+
+            bool ensure_registered(HANDLE hFile, void* data, uint64_t& handle_epoch) noexcept {
+                if (hCompletionPort == NULL || hFile == NULL || hFile == INVALID_HANDLE_VALUE)
+                    return false;
+                if (handle_epoch == port_epoch && handle_epoch != 0)
+                    return true;
+                if (handle_epoch == 0) {
+                    try {
+                        if (!register_handle(hFile, data))
+                            return false;
+                        handle_epoch = port_epoch;
+                        return true;
+                    } catch (...) {
+                        return false;
+                    }
+                }
+                // Handle was registered on an older IOCP port before configure(): rebind via
+                // FileReplaceCompletionInformation (class 61, Win8.1+) (D-07).
+                auto nt_set = resolve_nt_set_information_file();
+                if (!nt_set)
+                    return false;
+                IO_STATUS_BLOCK iosb{};
+                ft_file_completion_info info{hCompletionPort, data};
+                constexpr ULONG FileReplaceCompletionInformation = 61;
+                const NTSTATUS st = nt_set(hFile, &iosb, &info, sizeof(info), FileReplaceCompletionInformation);
+                if (st < 0)
+                    return false;
+                try {
+                    std::lock_guard<std::mutex> lk(handles_mtx);
+                    registered_handles.insert(hFile);
+                } catch (...) {
+                }
+                handle_epoch = port_epoch;
                 return true;
             }
 
@@ -273,13 +330,33 @@ namespace fast_task::io {
         }
     }
 
+    void on_win_op_started() noexcept {
+        const uint64_t prev = glob.io.active_ops.load(std::memory_order_relaxed);
+        detail::on_io_op_started();
+        if (prev == 0 && !detail::io_is_dedicated_polling())
+            fast_task::util::driver_notify_io_submission();
+    }
+
     bool iocp_skip_completion_on_sync_success() noexcept {
         return g_skip_iocp_on_sync_success.load(std::memory_order_acquire);
     }
 
     bool register_handle(HANDLE hFile, void* data) {
+        if (detail::io_is_disabled())
+            return false;
         if (auto lease = detail::acquire_backend(detail::reactor_context(), true))
             return static_cast<iocp_reactor_state*>(lease.get())->register_handle(hFile, data);
+        return false;
+    }
+
+    bool ensure_handle_registered(HANDLE hFile, void* data, uint64_t& handle_epoch) noexcept {
+        if (detail::io_is_disabled() || io_reactor::is_stopped())
+            return false;
+        try {
+            if (auto lease = detail::acquire_backend(detail::reactor_context(), true))
+                return static_cast<iocp_reactor_state*>(lease.get())->ensure_registered(hFile, data, handle_epoch);
+        } catch (...) {
+        }
         return false;
     }
 

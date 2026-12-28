@@ -14,16 +14,36 @@
 
     #ifdef FT_INCLUDE_THREAD_INTERRUPT_CODE
         #if defined(_M_X64) || defined(__x86_64__)
+            #if defined(_MSC_VER)
+                #include <intrin.h>
+            #endif
 extern "C" void thread_interrupter_asm_zmm();
+extern "C" void thread_interrupter_asm_zmm_f();
 extern "C" void thread_interrupter_asm_ymm();
 extern "C" void thread_interrupter_asm_xmm();
 extern "C" void thread_interrupter_asm_xmm_small();
 extern "C" void thread_interrupter_asm();
+static uint64_t read_xcr0_win() noexcept {
+            #if defined(_MSC_VER)
+    return static_cast<uint64_t>(_xgetbv(0));
+            #else
+    uint32_t eax = 0;
+    uint32_t edx = 0;
+    asm volatile("xgetbv" : "=a"(eax), "=d"(edx) : "c"(0));
+    return (static_cast<uint64_t>(edx) << 32) | eax;
+            #endif
+}
 void (*thread_interrupter_asm_ptr)() = []() {
-    if (psnip_cpu_feature_check(PSNIP_CPU_FEATURE_X86_AVX512F))
-        return thread_interrupter_asm_zmm;
-    if (psnip_cpu_feature_check(PSNIP_CPU_FEATURE_X86_AVX))
-        return thread_interrupter_asm_ymm;
+    if (psnip_cpu_feature_check(PSNIP_CPU_FEATURE_X86_OSXSAVE)) {
+        const uint64_t xcr0 = read_xcr0_win();
+        if ((xcr0 & 0xE6ull) == 0xE6ull && psnip_cpu_feature_check(PSNIP_CPU_FEATURE_X86_AVX512F)) {
+            if (psnip_cpu_feature_check(PSNIP_CPU_FEATURE_X86_AVX512BW))
+                return thread_interrupter_asm_zmm;
+            return thread_interrupter_asm_zmm_f;
+        }
+        if ((xcr0 & 0x06ull) == 0x06ull && psnip_cpu_feature_check(PSNIP_CPU_FEATURE_X86_AVX))
+            return thread_interrupter_asm_ymm;
+    }
     if (psnip_cpu_feature_check(PSNIP_CPU_FEATURE_X86_SSE2))
         return thread_interrupter_asm_xmm;
     return thread_interrupter_asm;
@@ -640,6 +660,16 @@ namespace fast_task::native {
 #endif
 
 namespace fast_task::native {
+    thread::~thread() noexcept {
+        if (_thread) {
+            try {
+                detach();
+            } catch (...) {
+                _thread = nullptr;
+            }
+        }
+    }
+
     [[nodiscard]] thread::id thread::get_id() const noexcept {
         return id(_id);
     }

@@ -14,17 +14,34 @@
 #include <type_traits>
 
 namespace {
-    // Public ABI layout invariants (Appendix A §6)
+    // Public ABI layout invariants (Appendix A §6, G-15)
     static_assert(sizeof(fast_task::scheduler::worker_context) == 1024, "worker_context layout changed");
     static_assert(alignof(fast_task::scheduler::worker_context) == 64, "worker_context alignment changed");
     static_assert(sizeof(fast_task::scheduler::worker_pool) == 12288 + 64, "worker_pool layout changed");
     static_assert(alignof(fast_task::scheduler::worker_pool) == 64, "worker_pool alignment changed");
     static_assert(sizeof(fast_task::task_object) == 128, "task_object layout changed");
     static_assert(alignof(fast_task::task_object) == 64, "task_object alignment changed");
-    static_assert(sizeof(fast_task::enter_state) >= 128, "enter_state layout shrank");
-    static_assert(sizeof(fast_task::net::opaque_network_state) >= 384 + sizeof(void*), "opaque_network_state layout shrank");
+    static_assert(sizeof(fast_task::enter_state) == 128, "enter_state layout changed");
+    static_assert(alignof(fast_task::enter_state) == alignof(std::max_align_t), "enter_state alignment changed");
+    static_assert(offsetof(fast_task::enter_state, data) == 0, "enter_state::data offset changed");
+    static_assert(offsetof(fast_task::enter_state, destruct) == 120, "enter_state::destruct offset changed");
+    static_assert(sizeof(fast_task::file::opaque_file_state) == 256 + alignof(std::max_align_t), "opaque_file_state layout changed");
+    static_assert(alignof(fast_task::file::opaque_file_state) == alignof(std::max_align_t), "opaque_file_state alignment changed");
+    static_assert(offsetof(fast_task::file::opaque_file_state, data) == 0, "opaque_file_state::data offset changed");
+    static_assert(offsetof(fast_task::file::opaque_file_state, destruct) == 256, "opaque_file_state::destruct offset changed");
+    static_assert(sizeof(fast_task::net::opaque_network_state) == 384 + alignof(std::max_align_t), "opaque_network_state layout changed");
+    static_assert(alignof(fast_task::net::opaque_network_state) == alignof(std::max_align_t), "opaque_network_state alignment changed");
+    static_assert(offsetof(fast_task::net::opaque_network_state, data) == 0, "opaque_network_state::data offset changed");
+    static_assert(offsetof(fast_task::net::opaque_network_state, destruct) == 384, "opaque_network_state::destruct offset changed");
     static_assert(sizeof(fast_task::net::address) == 128, "net::address layout changed");
+    static_assert(alignof(fast_task::net::address) == 1, "net::address alignment changed");
     static_assert(sizeof(fast_task::task_vtable) == 6 * sizeof(void*), "task_vtable layout changed");
+    static_assert(offsetof(fast_task::task_vtable, on_await) == 0 * sizeof(void*), "task_vtable::on_await offset changed");
+    static_assert(offsetof(fast_task::task_vtable, on_cancel) == 1 * sizeof(void*), "task_vtable::on_cancel offset changed");
+    static_assert(offsetof(fast_task::task_vtable, on_start) == 2 * sizeof(void*), "task_vtable::on_start offset changed");
+    static_assert(offsetof(fast_task::task_vtable, on_exception) == 3 * sizeof(void*), "task_vtable::on_exception offset changed");
+    static_assert(offsetof(fast_task::task_vtable, on_destruct) == 4 * sizeof(void*), "task_vtable::on_destruct offset changed");
+    static_assert(offsetof(fast_task::task_vtable, heap_allocated) == 5 * sizeof(void*), "task_vtable::heap_allocated offset changed");
     static_assert(fast_task::task::sbo_size == 64, "task SBO size changed");
     static_assert(!std::is_base_of_v<std::exception, fast_task::task_cancellation>, "task_cancellation must not derive from std::exception");
 }

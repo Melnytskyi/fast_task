@@ -4,6 +4,7 @@
 // (See accompanying file LICENSE or copy at
 // http://www.boost.org/LICENSE_1_0.txt)
 
+#include <fast_task/internal/contract.hpp>
 #include <fast_task/internal/futex.hpp>
 #include <fast_task/task.hpp>
 #include <tasks/core/execution/task_access.hpp>
@@ -60,11 +61,17 @@ namespace fast_task {
 
     semaphore::~semaphore() {
         FT_DEBUG_ONLY(unregister_object(this));
+#if FT_HARDENING_LEVEL >= FT_HARDENING_FAST
+    #if FT_HARDENING_LEVEL >= FT_HARDENING_DEBUG
         if (futex::has_waiters(&values.state)) {
+    #else
+        if ((values.state.load(std::memory_order_relaxed) & SEM_HAS_WAITER) != 0 && futex::has_waiters(&values.state)) {
+    #endif
             fast_task::detail::log_emit(fast_task::log_level::error, "sync", "fast_task::semaphore destroyed while waited");
             assert(false && "Semaphore destroyed while waited");
             std::terminate();
         }
+#endif
     }
 
     void semaphore::set_max_threshold(size_t val) {

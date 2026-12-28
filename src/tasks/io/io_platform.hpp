@@ -8,14 +8,12 @@
 #define SRC_TASKS_IO_PLATFORM
 
 // Canonical platform and backend feature macros for src/tasks/io/**.
-// Prefer FT_OS_WINDOWS / FT_HAS_IO_URING / FT_HAS_EPOLL / FT_HAS_IOCP over
+// Prefer FT_OS_WINDOWS / FT_OS_LINUX / FT_HAS_IO_URING over
 // ad-hoc _WIN32 / FT_ENABLE_IO_URING checks inside the I/O subsystem.
 
 #if defined(_WIN32)
     #define FT_OS_WINDOWS 1
     #define FT_OS_LINUX 0
-    #define FT_HAS_IOCP 1
-    #define FT_HAS_EPOLL 0
     #define FT_HAS_IO_URING 0
 
     #ifndef WIN32_LEAN_AND_MEAN
@@ -27,8 +25,6 @@
 #else
     #define FT_OS_WINDOWS 0
     #define FT_OS_LINUX 1
-    #define FT_HAS_IOCP 0
-    #define FT_HAS_EPOLL 1
     #ifndef FT_ENABLE_IO_URING
         #define FT_ENABLE_IO_URING 1
     #endif

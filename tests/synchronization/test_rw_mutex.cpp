@@ -341,3 +341,80 @@ TEST_F(TaskRwMutexTest, AsyncWriteLockTimeoutWakesParkedReaders) {
     reader2.await_task();
     EXPECT_TRUE(reader2_acquired.load(std::memory_order_acquire));
 }
+
+TEST_F(TaskRwMutexTest, SlimRwMutexReadersWritersAndAsyncScopedLocks) {
+    fast_task::slim_rw_mutex rw;
+    std::atomic<long long> counter{0};
+    constexpr int iterations = 250;
+
+    run_task([&] {
+        auto reader = [&] {
+            for (int i = 0; i < iterations; ++i) {
+                rw.read_lock();
+                EXPECT_TRUE(rw.is_read_locked());
+                rw.read_unlock();
+            }
+        };
+        auto writer = [&] {
+            for (int i = 0; i < iterations; ++i) {
+                rw.write_lock();
+                EXPECT_TRUE(rw.is_write_locked());
+                counter.fetch_add(1, std::memory_order_relaxed);
+                rw.write_unlock();
+            }
+        };
+        std::vector<fast_task::task> tasks{
+            fast_task::task::run(reader),
+            fast_task::task::run(reader),
+            fast_task::task::run(writer),
+            fast_task::task::run(writer)
+        };
+        fast_task::task::await_multiple(tasks, false);
+    });
+    EXPECT_EQ(counter.load(), iterations * 2);
+
+    std::atomic<bool> writer_acquired{true};
+    std::atomic<bool> reader2_acquired{false};
+    rw.read_lock();
+    auto w = [](fast_task::slim_rw_mutex& mut, std::atomic<bool>& acq) -> fast_task::task_coro<void> {
+        bool ok = co_await mut.async_try_write_lock_for(std::chrono::milliseconds(15));
+        acq.store(ok, std::memory_order_release);
+        if (ok)
+            mut.write_unlock();
+        co_return;
+    }(rw, writer_acquired);
+    fast_task::scheduler::start(w.get_task());
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+    auto r2 = fast_task::task::run([&] {
+        rw.read_lock();
+        reader2_acquired.store(true, std::memory_order_release);
+        rw.read_unlock();
+    });
+    w->await_task();
+    EXPECT_FALSE(writer_acquired.load());
+    rw.read_unlock();
+    r2.await_task();
+    EXPECT_TRUE(reader2_acquired.load());
+
+    run_task([&] {
+        auto coro_scoped = [&]() -> fast_task::task_coro<void> {
+            {
+                auto rlk = co_await rw.async_scoped_read_lock();
+                EXPECT_TRUE(rlk.owns_lock());
+                EXPECT_TRUE(rw.is_read_locked());
+            }
+            EXPECT_FALSE(rw.is_read_locked());
+            {
+                auto wlk = co_await rw.async_scoped_write_lock();
+                EXPECT_TRUE(wlk.owns_lock());
+                EXPECT_TRUE(rw.is_write_locked());
+            }
+            EXPECT_FALSE(rw.is_write_locked());
+            co_return;
+        };
+        auto c = coro_scoped();
+        c->await_task();
+    });
+}
+

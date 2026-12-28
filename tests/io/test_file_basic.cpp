@@ -164,3 +164,28 @@ TEST_F(FileBasicTest, FlushAndRead) {
         EXPECT_EQ(buf[2], 'C');
     });
 }
+
+TEST_F(FileBasicTest, OpenThrowingVsAsExpectedAndStreamDefaultMode) {
+    run_task([&] {
+        EXPECT_THROW(
+            (void)ff::file_handle::open(tmp_path, ff::open_mode::read, ff::on_open_action::open_exists),
+            std::runtime_error
+        );
+        auto missing = ff::file_handle::open(
+            fast_task::as_expected, tmp_path, ff::open_mode::read, ff::on_open_action::open_exists
+        );
+        EXPECT_FALSE(missing.has_value());
+
+        const std::string path_s = tmp_path.string();
+        {
+            ff::async_iofstream rw(path_s.c_str());
+            ASSERT_TRUE(rw.is_open());
+            rw << "abc123";
+            rw.flush();
+            rw.seekg(0);
+            std::string back;
+            rw >> back;
+            EXPECT_EQ(back, "abc123");
+        }
+    });
+}

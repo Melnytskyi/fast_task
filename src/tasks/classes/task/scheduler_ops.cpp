@@ -19,6 +19,7 @@
 #include <tasks/core/pool/router.hpp>
 #include <tasks/core/runtime/runtime.hpp>
 #include <tasks/io/io_reactor.hpp>
+#include <tasks/util/cpu_relax.hpp>
 
 namespace fast_task::scheduler {
     namespace {
@@ -30,7 +31,7 @@ namespace fast_task::scheduler {
             for (unsigned retries = 0; retries < max_retries; ++retries) {
                 if (glob.driver.polling.load(std::memory_order_acquire))
                     return false;
-                if (!glob.timing.wheel.empty())
+                if (!all_timing_wheels_empty())
                     return false;
                 if (fast_task::io::io_reactor::has_active_or_pending_io() ||
                     fast_task::io::io_reactor::has_active_callbacks())
@@ -55,7 +56,7 @@ namespace fast_task::scheduler {
 
                 if (glob.driver.polling.load(std::memory_order_acquire))
                     return false;
-                if (!glob.timing.wheel.empty())
+                if (!all_timing_wheels_empty())
                     return false;
                 if (fast_task::io::io_reactor::has_active_or_pending_io() ||
                     fast_task::io::io_reactor::has_active_callbacks())
@@ -101,7 +102,7 @@ namespace fast_task::scheduler {
             for (unsigned retries = 0; retries < max_retries; ++retries) {
                 if (glob.driver.polling.load(std::memory_order_acquire))
                     return false;
-                if (!glob.timing.wheel.empty())
+                if (!all_timing_wheels_empty())
                     return false;
                 if (fast_task::io::io_reactor::has_active_or_pending_io() ||
                     fast_task::io::io_reactor::has_active_callbacks())
@@ -127,7 +128,7 @@ namespace fast_task::scheduler {
 
                 if (glob.driver.polling.load(std::memory_order_acquire))
                     return false;
-                if (!glob.timing.wheel.empty())
+                if (!all_timing_wheels_empty())
                     return false;
                 if (fast_task::io::io_reactor::has_active_or_pending_io() ||
                     fast_task::io::io_reactor::has_active_callbacks())
@@ -215,6 +216,7 @@ namespace fast_task::scheduler {
             auto& td = get_data(lgr_task);
             bool was_created = false;
             uint64_t cur = td.control.load(std::memory_order_acquire);
+            unsigned mig_spins = 0;
             for (;;) {
                 const auto st = task_object::extract_status(cur);
                 if (st == task_object::status_e::running ||
@@ -232,6 +234,11 @@ namespace fast_task::scheduler {
                     std::abort();
 #endif
                     return;
+                }
+                if ((cur & task_object::ctrl_pool_migrating_bit) != 0) {
+                    spin_backoff(mig_spins);
+                    cur = td.control.load(std::memory_order_acquire);
+                    continue;
                 }
                 was_created = (st == task_object::status_e::created);
                 const uint64_t next = task_object::with_status(cur, task_object::status_e::scheduled);
@@ -261,10 +268,8 @@ namespace fast_task::scheduler {
     }
 
     void start(task&& lgr_task) {
-        if (!lgr_task) {
-            start(static_cast<const task&>(lgr_task));
+        if (!lgr_task)
             return;
-        }
         route_start(std::move(lgr_task));
     }
 
@@ -338,14 +343,14 @@ namespace fast_task::scheduler {
                 if (glob.shutdown.requested.load(std::memory_order_acquire)) {
                     l.unlock();
                     const bool has_driver_items =
-                        (glob.timing.enabled.load(std::memory_order_acquire) && !glob.timing.wheel.empty()) ||
+                        (glob.timing.enabled.load(std::memory_order_acquire) && !all_timing_wheels_empty()) ||
                         fast_task::io::io_reactor::has_active_or_pending_io() ||
                         fast_task::io::io_reactor::has_active_callbacks() ||
                         fast_task::io::io_reactor::has_ready_work();
                     if (has_driver_items)
                         (void)glob.driver.try_poll_once(nullptr, /*handoff_after=*/true);
                     if (!has_active_driver_worker() &&
-                        ((glob.timing.enabled.load(std::memory_order_acquire) && !glob.timing.wheel.empty()) ||
+                        ((glob.timing.enabled.load(std::memory_order_acquire) && !all_timing_wheels_empty()) ||
                          fast_task::io::io_reactor::has_active_or_pending_io() ||
                          fast_task::io::io_reactor::has_active_callbacks() ||
                          fast_task::io::io_reactor::has_ready_work()))

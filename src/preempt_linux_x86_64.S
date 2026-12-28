@@ -198,11 +198,14 @@ ft_linux_preempt_trampoline_avx:
 .size ft_linux_preempt_trampoline_avx, .-ft_linux_preempt_trampoline_avx
 
 // AVX-512 (fxsave64 + zmm0-zmm31 + k0-k7)
-.globl ft_linux_preempt_trampoline_avx512
-.hidden ft_linux_preempt_trampoline_avx512
-.type ft_linux_preempt_trampoline_avx512, @function
+// Instantiated twice so CPUs with AVX512F but without AVX512BW use kmovw
+// instead of faulting with SIGILL on kmovq (E-01).
+.macro DEFINE_AVX512_TRAMPOLINE sym_name, kmov_op
+.globl \sym_name
+.hidden \sym_name
+.type \sym_name, @function
 .p2align 4
-ft_linux_preempt_trampoline_avx512:
+\sym_name:
     PREEMPT_PROLOGUE
 
     // 512 fxsave + 2048 zmm0-31 + 64 k0-7 = 2624 bytes, 64-byte aligned
@@ -241,14 +244,14 @@ ft_linux_preempt_trampoline_avx512:
     vmovdqu64 %zmm29, 2368(%rsp)
     vmovdqu64 %zmm30, 2432(%rsp)
     vmovdqu64 %zmm31, 2496(%rsp)
-    kmovq %k0, 2560(%rsp)
-    kmovq %k1, 2568(%rsp)
-    kmovq %k2, 2576(%rsp)
-    kmovq %k3, 2584(%rsp)
-    kmovq %k4, 2592(%rsp)
-    kmovq %k5, 2600(%rsp)
-    kmovq %k6, 2608(%rsp)
-    kmovq %k7, 2616(%rsp)
+    \kmov_op %k0, 2560(%rsp)
+    \kmov_op %k1, 2568(%rsp)
+    \kmov_op %k2, 2576(%rsp)
+    \kmov_op %k3, 2584(%rsp)
+    \kmov_op %k4, 2592(%rsp)
+    \kmov_op %k5, 2600(%rsp)
+    \kmov_op %k6, 2608(%rsp)
+    \kmov_op %k7, 2616(%rsp)
 
     vzeroupper
     cld
@@ -258,14 +261,14 @@ ft_linux_preempt_trampoline_avx512:
     subq $2624, %rsp
     andq $-64, %rsp
     fxrstor64 (%rsp)
-    kmovq 2560(%rsp), %k0
-    kmovq 2568(%rsp), %k1
-    kmovq 2576(%rsp), %k2
-    kmovq 2584(%rsp), %k3
-    kmovq 2592(%rsp), %k4
-    kmovq 2600(%rsp), %k5
-    kmovq 2608(%rsp), %k6
-    kmovq 2616(%rsp), %k7
+    \kmov_op 2560(%rsp), %k0
+    \kmov_op 2568(%rsp), %k1
+    \kmov_op 2576(%rsp), %k2
+    \kmov_op 2584(%rsp), %k3
+    \kmov_op 2592(%rsp), %k4
+    \kmov_op 2600(%rsp), %k5
+    \kmov_op 2608(%rsp), %k6
+    \kmov_op 2616(%rsp), %k7
     vmovdqu64 512(%rsp),  %zmm0
     vmovdqu64 576(%rsp),  %zmm1
     vmovdqu64 640(%rsp),  %zmm2
@@ -300,7 +303,11 @@ ft_linux_preempt_trampoline_avx512:
     vmovdqu64 2496(%rsp), %zmm31
 
     PREEMPT_EPILOGUE
-.size ft_linux_preempt_trampoline_avx512, .-ft_linux_preempt_trampoline_avx512
+.size \sym_name, .-\sym_name
+.endm
+
+DEFINE_AVX512_TRAMPOLINE ft_linux_preempt_trampoline_avx512bw, kmovq
+DEFINE_AVX512_TRAMPOLINE ft_linux_preempt_trampoline_avx512f,  kmovw
 
 .section .note.GNU-stack,"",@progbits
 

@@ -24,7 +24,12 @@ namespace fast_task {
             scheduler::worker_context_options ctx_options;
             ctx_options.prevent_thread_naming = options.prevent_naming;
             scheduler::worker_context ctx(ctx_options);
-            scheduler::worker_context_impl::of(ctx).join(global_storage(), true, true);
+            try {
+                scheduler::worker_context_impl::of(ctx).join(global_storage(), true, true);
+            } catch (...) {
+                threads_manager::count_thread_exit();
+                return;
+            }
             if (options.mode == worker_entry::until_drained)
                 ctx.poll_drained();
             else
@@ -34,10 +39,10 @@ namespace fast_task {
         threads_manager::count_thread_exit();
     }
 
-    void pool_worker_main(uint8_t slot) {
+    void pool_worker_main(uint32_t slot_token) {
         set_interruptTask();
 
-        pool_ref ref = acquire_pool_ref(slot);
+        pool_ref ref = acquire_pool_ref_slot(slot_token);
         if (!ref) {
             threads_manager::count_thread_exit();
             return;

@@ -37,6 +37,7 @@ namespace fast_task::io::detail {
         uint32_t epoch = 0;
         uint32_t pending_epoch_refs = 0;
         bool in_epfd = false;
+        bool closing = false;
 
         extra_queues& ensure_extras() {
             if (!extras)
@@ -50,7 +51,7 @@ namespace fast_task::io::detail {
         }
 
         bool empty() const noexcept {
-            return !in_epfd && !read_handle && !write_handle && !poll_handle &&
+            return !in_epfd && !closing && !read_handle && !write_handle && !poll_handle &&
                    (!extras || (extras->reads.empty() && extras->writes.empty() && extras->polls.empty()));
         }
     };
@@ -98,51 +99,81 @@ namespace fast_task::io::detail {
         }
     }
 
+    // 64-shard striped fd table so socket ops on independent fds never contend on a single mutex (B-09).
     struct FT_API_LOCAL epoll_fd_table {
-        std::mutex mtx;
-        std::vector<fd_epoll_slot> fd_vec;
-        std::unordered_map<int, fd_epoll_slot> fd_map;
+        static constexpr size_t SHARD_COUNT = 64;
+
+        struct alignas(64) shard {
+            std::mutex mtx;
+            std::vector<fd_epoll_slot> fd_vec;
+            std::unordered_map<int, fd_epoll_slot> fd_map;
+        };
+
+        shard shards[SHARD_COUNT];
         size_t fast_limit = 4096;
 
         explicit epoll_fd_table(size_t limit = 4096) noexcept : fast_limit(limit) {}
 
+        static constexpr size_t shard_index(int fd) noexcept {
+            return static_cast<size_t>(fd) & (SHARD_COUNT - 1u);
+        }
+
+        static constexpr size_t vec_index(int fd) noexcept {
+            return static_cast<size_t>(fd) / SHARD_COUNT;
+        }
+
+        shard& shard_for(int fd) noexcept {
+            return shards[shard_index(fd)];
+        }
+
+        const shard& shard_for(int fd) const noexcept {
+            return shards[shard_index(fd)];
+        }
+
         void clear() noexcept {
-            fd_vec.clear();
-            fd_map.clear();
+            for (size_t i = 0; i < SHARD_COUNT; ++i) {
+                shards[i].fd_vec.clear();
+                shards[i].fd_map.clear();
+            }
         }
 
         fd_epoll_slot* get_slot(int fd, bool create) {
             if (fd < 0)
                 return nullptr;
+            auto& sh = shard_for(fd);
             if (static_cast<size_t>(fd) < fast_limit) {
+                const size_t vi = vec_index(fd);
                 if (!create) {
-                    if (static_cast<size_t>(fd) >= fd_vec.size())
+                    if (vi >= sh.fd_vec.size())
                         return nullptr;
-                    return &fd_vec[fd];
+                    return &sh.fd_vec[vi];
                 }
-                if (static_cast<size_t>(fd) >= fd_vec.size())
-                    fd_vec.resize(static_cast<size_t>(fd) + 1);
-                return &fd_vec[fd];
+                if (vi >= sh.fd_vec.size())
+                    sh.fd_vec.resize(vi + 1);
+                return &sh.fd_vec[vi];
             }
             if (!create) {
-                auto it = fd_map.find(fd);
-                return it != fd_map.end() ? &it->second : nullptr;
+                auto it = sh.fd_map.find(fd);
+                return it != sh.fd_map.end() ? &it->second : nullptr;
             }
-            return &fd_map[fd];
+            return &sh.fd_map[fd];
         }
 
         uint32_t get_epoch_locked(int fd) const noexcept {
             if (fd < 0)
                 return 0;
-            if (static_cast<size_t>(fd) < fast_limit)
-                return static_cast<size_t>(fd) < fd_vec.size() ? fd_vec[fd].epoch : 0;
-            auto it = fd_map.find(fd);
-            return it != fd_map.end() ? it->second.epoch : 0;
+            const auto& sh = shard_for(fd);
+            if (static_cast<size_t>(fd) < fast_limit) {
+                const size_t vi = vec_index(fd);
+                return vi < sh.fd_vec.size() ? sh.fd_vec[vi].epoch : 0;
+            }
+            auto it = sh.fd_map.find(fd);
+            return it != sh.fd_map.end() ? it->second.epoch : 0;
         }
 
         void erase_if_empty(int fd, fd_epoll_slot& slot) noexcept {
             if (fd >= 0 && static_cast<size_t>(fd) >= fast_limit && slot.empty() && slot.pending_epoch_refs == 0)
-                fd_map.erase(fd);
+                shard_for(fd).fd_map.erase(fd);
         }
 
         void detach_locked(int epfd, int fd, detached_fd_slots& out) {
@@ -181,6 +212,18 @@ namespace fast_task::io::detail {
             erase_if_empty(fd, slot);
         }
 
+        static constexpr uint64_t pack_event_data(int fd, uint32_t epoch) noexcept {
+            return (static_cast<uint64_t>(epoch & 0x7FFFFFFFu) << 32) | static_cast<uint32_t>(fd);
+        }
+
+        static constexpr int unpack_event_fd(uint64_t u64) noexcept {
+            return static_cast<int>(static_cast<uint32_t>(u64));
+        }
+
+        static constexpr uint32_t unpack_event_epoch(uint64_t u64) noexcept {
+            return static_cast<uint32_t>(u64 >> 32) & 0x7FFFFFFFu;
+        }
+
         int sync_epoll(int epfd, int fd, fd_epoll_slot& slot) noexcept {
             const uint32_t want = (slot.read_handle ? EPOLLIN : 0u) |
                                   (slot.write_handle ? EPOLLOUT : 0u) |
@@ -198,7 +241,8 @@ namespace fast_task::io::detail {
             const uint32_t target = want | EPOLLONESHOT;
             epoll_event ev{};
             ev.events = target;
-            ev.data.u64 = static_cast<uint64_t>(fd);
+            // Pack (31-bit epoch << 32 | fd) so stale buffered events after fd reuse are discarded (B-06).
+            ev.data.u64 = pack_event_data(fd, slot.epoch);
 
             if (!slot.in_epfd) {
                 if (::epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &ev) == 0) {

@@ -235,7 +235,7 @@ namespace fast_task {
             auto* begin = static_cast<std::byte*>(base) + arena_header_stride;
             auto* end = static_cast<std::byte*>(base) + arena_size;
 
-            auto* a = static_cast<arena*>(base);
+            auto* a = ::new (base) arena{};
             a->base = begin;
             a->size = arena_size - arena_header_stride;
             a->cleanup_current_free = 0;
@@ -255,7 +255,7 @@ namespace fast_task {
             size_t shard_cursor = 0;
 
             for (auto* pos = begin; pos < end; pos += block_size) {
-                auto* node = reinterpret_cast<free_node*>(pos);
+                auto* node = ::new (pos) free_node{};
                 const uintptr_t node_addr = reinterpret_cast<uintptr_t>(node);
                 const uintptr_t page_base = node_addr & page_mask;
                 Traits::init_block(node);
@@ -405,23 +405,6 @@ namespace fast_task {
             if (!any_drained)
                 return;
 
-            for (size_t s = 0; s < num_shards; ++s) {
-                for (free_node* b = drained_heads[s]; b; b = b->next_batch.load(std::memory_order_relaxed)) {
-                    for (free_node* cur = b; cur; cur = cur->next.load(std::memory_order_relaxed))
-                        get_arena(cur)->cleanup_current_free++;
-                }
-            }
-
-            arena* old_head = nullptr;
-            {
-                std::lock_guard<native::spin_lock> arena_guard(arena_lock_);
-                old_head = arena_list_;
-            }
-            for (arena* a = old_head; a; a = a->next) {
-                a->to_release = (a->cleanup_current_free == a->size / block_size);
-                a->cleanup_current_free = 0;
-            }
-
             free_node* keep_chain = nullptr;
             free_node* keep_batch = nullptr;
             uint32_t keep_in_batch = 0;
@@ -431,32 +414,43 @@ namespace fast_task {
                 keep_chain = b;
             };
 
-            for (size_t s = 0; s < num_shards; ++s) {
-                for (free_node* b = drained_heads[s]; b;) {
-                    free_node* b_next = b->next_batch.load(std::memory_order_relaxed);
-                    for (free_node* cur = b; cur;) {
-                        free_node* next = cur->next.load(std::memory_order_relaxed);
-                        arena* a = get_arena(cur);
-                        if (!a->to_release) {
-                            cur->next.store(keep_batch, std::memory_order_relaxed);
-                            keep_batch = cur;
-                            if (++keep_in_batch == init_batch) {
-                                emit_kept(keep_batch, keep_in_batch);
-                                keep_batch = nullptr;
-                                keep_in_batch = 0;
-                            }
-                        }
-                        cur = next;
-                    }
-                    b = b_next;
-                }
-            }
-            if (keep_batch)
-                emit_kept(keep_batch, keep_in_batch);
-
             arena* to_free = nullptr;
             {
                 std::lock_guard<native::spin_lock> arena_guard(arena_lock_);
+                for (size_t s = 0; s < num_shards; ++s) {
+                    for (free_node* b = drained_heads[s]; b; b = b->next_batch.load(std::memory_order_relaxed)) {
+                        for (free_node* cur = b; cur; cur = cur->next.load(std::memory_order_relaxed))
+                            get_arena(cur)->cleanup_current_free++;
+                    }
+                }
+                for (arena* a = arena_list_; a; a = a->next) {
+                    a->to_release = (a->cleanup_current_free == a->size / block_size);
+                    a->cleanup_current_free = 0;
+                }
+
+                for (size_t s = 0; s < num_shards; ++s) {
+                    for (free_node* b = drained_heads[s]; b;) {
+                        free_node* b_next = b->next_batch.load(std::memory_order_relaxed);
+                        for (free_node* cur = b; cur;) {
+                            free_node* next = cur->next.load(std::memory_order_relaxed);
+                            arena* a = get_arena(cur);
+                            if (!a->to_release) {
+                                cur->next.store(keep_batch, std::memory_order_relaxed);
+                                keep_batch = cur;
+                                if (++keep_in_batch == init_batch) {
+                                    emit_kept(keep_batch, keep_in_batch);
+                                    keep_batch = nullptr;
+                                    keep_in_batch = 0;
+                                }
+                            }
+                            cur = next;
+                        }
+                        b = b_next;
+                    }
+                }
+                if (keep_batch)
+                    emit_kept(keep_batch, keep_in_batch);
+
                 arena** prev_next = &arena_list_;
                 arena* cur = arena_list_;
                 while (cur) {
@@ -474,7 +468,7 @@ namespace fast_task {
                     arena* tail = arena_list_;
                     while (tail->next)
                         tail = tail->next;
-                    last_arena_size_ = tail->size;
+                    last_arena_size_ = tail->size + arena_header_stride;
                 } else {
                     last_arena_size_ = 0;
                 }

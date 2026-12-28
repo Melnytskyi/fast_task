@@ -40,9 +40,18 @@ namespace fast_task::io {
         extern std::atomic<bool> g_worker_uring_enabled;
         extern std::atomic<bool> g_dedicated_polling;
         extern std::atomic<uint8_t> g_submit_batch_size;
+        extern std::atomic<bool> g_io_initialized;
 
         inline bool io_is_disabled() noexcept {
             return g_io_disabled.load(std::memory_order_acquire);
+        }
+
+        inline bool io_is_initialized() noexcept {
+            return g_io_initialized.load(std::memory_order_acquire);
+        }
+
+        inline void mark_io_initialized() noexcept {
+            g_io_initialized.store(true, std::memory_order_release);
         }
 
         inline bool worker_uring_enabled() noexcept {

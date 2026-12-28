@@ -49,9 +49,7 @@ namespace fast_task::io {
     static_assert(offsetof(io_request, overlapped) == 0, "OVERLAPPED must be at offset 0 of io_request");
     static_assert(sizeof(io_request) == sizeof(OVERLAPPED) + sizeof(io_callback), "io_request must contain only OVERLAPPED and io_callback");
 
-    inline void on_win_op_started() noexcept {
-        detail::on_io_op_started();
-    }
+    void on_win_op_started() noexcept;
 
     inline void on_win_op_finished() noexcept {
         detail::on_io_op_finished();
@@ -70,6 +68,7 @@ namespace fast_task::io {
 
     bool iocp_skip_completion_on_sync_success() noexcept;
     bool register_handle(HANDLE hFile, void* data);
+    bool ensure_handle_registered(HANDLE hFile, void* data, uint64_t& handle_epoch) noexcept;
     void unregister_handle(HANDLE hFile) noexcept;
     bool post_work(io_request* overlapped, size_t completion_key, DWORD dwBytesTransferred = 0);
 }

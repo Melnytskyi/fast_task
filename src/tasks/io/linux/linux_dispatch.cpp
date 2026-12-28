@@ -7,6 +7,7 @@
 #ifndef _WIN32
 
 #include <cerrno>
+#include <fcntl.h>
 #include <mutex>
 #include <sys/eventfd.h>
 #include <sys/stat.h>
@@ -138,11 +139,6 @@ namespace fast_task::io {
             fast_task::futex::wake_on_address(&flight_state, &release_flight_waiter_bit, SIZE_MAX);
     }
 
-    void io_request::wait_completed() noexcept {
-        while (is_in_flight())
-            fast_task::futex::wait_on_address(&flight_state, &check_not_in_flight, nullptr);
-    }
-
     bool io_request::wait_completed_until(fast_task::time_point deadline) noexcept {
         if (!is_in_flight())
             return true;
@@ -172,6 +168,7 @@ namespace fast_task::io {
                 }
             };
 
+#if FT_HAS_IO_URING
             void complete_cancelled_handle(io_request* handle) noexcept {
                 completing_request_guard guard(handle);
                 auto cb = linux_io_access::callback(handle);
@@ -185,6 +182,7 @@ namespace fast_task::io {
                     handle->mark_completed();
                 }
             }
+#endif
 
             void submit_request(io_request* handle, bool allow_spawn = true, bool is_resubmit = false, bool deferred = false) {
                 if (io_is_disabled())
@@ -244,11 +242,21 @@ namespace fast_task::io {
             }
 
             void post_cancel_impl(io_request* cancel_req, io_request* target, bool allow_spawn) {
-                if (target)
-                    linux_io_access::cancel_requested(target).store(true, std::memory_order_release);
                 auto& req = linux_io_access::data(cancel_req);
                 req.opcode = operations::async_cancel;
                 req.cancel_target = target;
+                req.fd = -1;
+                req.flags = 0;
+                if (target) {
+                    linux_io_access::cancel_requested(target).store(true, std::memory_order_release);
+                    const auto& treq = linux_io_access::data(target);
+                    req.fd = treq.fd;
+                    req.flags = (treq.opcode == operations::read ||
+                                 treq.opcode == operations::write ||
+                                 treq.opcode == operations::fsync)
+                                    ? 1
+                                    : 0;
+                }
                 // Cancel requests targeting Tier 2 go straight to Tier 2 (never onto another worker_uring).
                 auto lease = acquire_backend(reactor_context(), true);
                 if (!lease)
@@ -282,8 +290,19 @@ namespace fast_task::io {
             return (n >= 0) ? n : -errno;
         }
 
-        int32_t fallback_append_write(linux_io_backend& st, int fd, const void* buf, uint32_t len) noexcept {
-            std::lock_guard<std::mutex> alk(st.file_append_mtx);
+        int32_t fallback_append_write(int fd, const void* buf, uint32_t len) noexcept {
+            // Immortal heap mutex so append fallback remains synchronized across all backends
+            // and direct paths even during late static destruction (U-04).
+            static auto* append_mtx = new std::mutex();
+            const int fl = ::fcntl(fd, F_GETFL);
+            if (fl >= 0 && (fl & O_APPEND) != 0) {
+                ssize_t n;
+                do {
+                    n = ::write(fd, buf, len);
+                } while (n < 0 && errno == EINTR);
+                return (n >= 0) ? static_cast<int32_t>(n) : -errno;
+            }
+            std::lock_guard<std::mutex> alk(*append_mtx);
             struct stat sbuf{};
             ssize_t n;
             if (::fstat(fd, &sbuf) == 0 && S_ISREG(sbuf.st_mode)) {
@@ -304,6 +323,8 @@ namespace fast_task::io {
                 return nullptr;
 
             unique_fd wakeup_fd(::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC));
+            if (!wakeup_fd)
+                return new failed_reactor_state(errno ? errno : EMFILE);
             int uring_err = 0;
             int epoll_err = 0;
 
@@ -333,241 +354,105 @@ namespace fast_task::io {
         }
     }
 
-    void post_connect(io_request* handle, int hSocket, const sockaddr* pAddr, socklen_t addrLen) {
+    void post_op(io_request* handle, const io_op_desc& desc) {
         auto& req = detail::linux_io_access::data(handle);
-        req.opcode = detail::operations::connect;
-        req.fd = hSocket;
-        req.addr_target.addr = pAddr;
-        req.addr_target.len = addrLen;
-        detail::submit_request(handle);
-    }
-
-    void post_fast_connect(io_request* handle, int hSocket, const sockaddr* pAddr, socklen_t addrLen, void* buffer, uint32_t buffer_len) {
-        auto& req = detail::linux_io_access::data(handle);
-        req.opcode = detail::operations::fast_connect;
-        req.fd = hSocket;
-        req.addr_target.addr = pAddr;
-        req.addr_target.len = addrLen;
-        req.b.buf = buffer;
-        req.b.len = buffer_len;
-        detail::submit_request(handle);
-    }
-
-    void post_recv(io_request* handle, int hSocket, void* pBuffer, uint32_t nBuffer, int32_t flags) {
-        auto& req = detail::linux_io_access::data(handle);
-        req.opcode = detail::operations::recv;
-        req.fd = hSocket;
-        req.b.buf = pBuffer;
-        req.b.len = nBuffer;
-        req.flags = flags;
-        req.addr_recv.addr = nullptr;
-        req.addr_recv.len = nullptr;
-        detail::submit_request(handle);
-    }
-
-    void post_send(io_request* handle, int hSocket, const void* pBuffer, uint32_t nBuffer, int32_t flags) {
-        auto& req = detail::linux_io_access::data(handle);
-        req.opcode = detail::operations::send;
-        req.fd = hSocket;
-        req.b.buf = pBuffer;
-        req.b.len = nBuffer;
-        req.flags = flags;
-        detail::submit_request(handle);
-    }
-
-    void post_close(io_request* handle, int hFile) {
-        auto& req = detail::linux_io_access::data(handle);
-        req.opcode = detail::operations::close;
-        req.fd = hFile;
-        detail::submit_request(handle);
-    }
-
-    void post_close_no_spawn(io_request* handle, int hFile) {
-        auto& req = detail::linux_io_access::data(handle);
-        req.opcode = detail::operations::close;
-        req.fd = hFile;
-        detail::submit_request(handle, /*allow_spawn=*/false);
-    }
-
-    void post_accept(io_request* handle, int hSocket, sockaddr* pAddr, socklen_t* pAddrLen, int32_t flags) {
-        auto& req = detail::linux_io_access::data(handle);
-        req.opcode = detail::operations::accept;
-        req.fd = hSocket;
-        req.addr_recv.addr = pAddr;
-        req.addr_recv.len = pAddrLen;
-        req.flags = flags;
-        detail::submit_request(handle);
-    }
-
-    void post_recvmsg(io_request* handle, int hSocket, msghdr* pMsg, int32_t flags) {
-        auto& req = detail::linux_io_access::data(handle);
-        req.opcode = detail::operations::recvmsg;
-        req.fd = hSocket;
-        req.pMsg = pMsg;
-        req.flags = flags;
-        detail::submit_request(handle);
-    }
-
-    void post_sendmsg(io_request* handle, int hSocket, const msghdr* pMsg, int32_t flags) {
-        auto& req = detail::linux_io_access::data(handle);
-        req.opcode = detail::operations::sendmsg;
-        req.fd = hSocket;
-        req.pMsg = const_cast<msghdr*>(pMsg);
-        req.flags = flags;
-        detail::submit_request(handle);
-    }
-
-    void post_sendfile(io_request* handle, int hSocket, int file_fd, int pipe_rfd, int pipe_wfd, uint32_t data_len, uint64_t offset) {
-        auto& req = detail::linux_io_access::data(handle);
-        req.opcode = detail::operations::sendfile;
-        req.fd = hSocket;
-        req.offset = offset;
-        req.splice_fds.file_fd = file_fd;
-        req.splice_fds.pipe_rfd = pipe_rfd;
-        req.splice_fds.pipe_wfd = pipe_wfd;
-        req.splice_fds.len = data_len;
-        req.send_file_v.prefix = nullptr;
-        req.send_file_v.prefix_len = 0;
-        req.send_file_v.pipe_buffered = 0;
-        req.send_file_v.postfix = nullptr;
-        req.send_file_v.postfix_len = 0;
-        req.send_file_v.splice_stage = static_cast<uint8_t>(detail::splice_stage_t::file_to_pipe);
-        req.splice_total = 0;
-        req.linked_error = 0;
-        detail::submit_request(handle);
-    }
-
-    void post_sendv_file(io_request* handle, int hSocket, int file_fd, int pipe_rfd, int pipe_wfd, uint32_t data_len, uint64_t offset, const void* prefix, uint32_t prefix_len, const void* postfix, uint32_t postfix_len) {
-        auto& req = detail::linux_io_access::data(handle);
-        req.opcode = detail::operations::sendv_file;
-        req.fd = hSocket;
-        req.offset = offset;
-        req.splice_fds.file_fd = file_fd;
-        req.splice_fds.pipe_rfd = pipe_rfd;
-        req.splice_fds.pipe_wfd = pipe_wfd;
-        req.splice_fds.len = data_len;
-        req.send_file_v.prefix = prefix;
-        req.send_file_v.prefix_len = prefix_len;
-        req.send_file_v.pipe_buffered = 0;
-        req.send_file_v.postfix = postfix;
-        req.send_file_v.postfix_len = postfix_len;
-        if (prefix_len > 0)
-            req.send_file_v.splice_stage = static_cast<uint8_t>(detail::splice_stage_t::prefix);
-        else if (data_len > 0)
-            req.send_file_v.splice_stage = static_cast<uint8_t>(detail::splice_stage_t::file_to_pipe);
-        else if (postfix_len > 0)
-            req.send_file_v.splice_stage = static_cast<uint8_t>(detail::splice_stage_t::postfix);
+        req.fd = desc.fd;
+        switch (desc.op) {
+        case io_op::connect:
+            req.opcode = detail::operations::connect;
+            req.addr_target = detail::addr_target_args{desc.target_addr, desc.target_len};
+            break;
+        case io_op::fast_connect:
+            req.opcode = detail::operations::fast_connect;
+            req.addr_target = detail::addr_target_args{desc.target_addr, desc.target_len};
+            req.b = detail::buf_args{desc.buf, desc.len};
+            break;
+        case io_op::accept:
+            req.opcode = detail::operations::accept;
+            req.addr_recv = detail::addr_recv_args{desc.peer_addr, desc.peer_len};
+            req.flags = desc.flags;
+            break;
+        case io_op::recv:
+            req.opcode = detail::operations::recv;
+            req.b = detail::buf_args{desc.buf, desc.len};
+            req.flags = desc.flags;
+            req.addr_recv = detail::addr_recv_args{nullptr, nullptr};
+            break;
+        case io_op::send:
+            req.opcode = detail::operations::send;
+            req.b = detail::buf_args{desc.cbuf ? desc.cbuf : desc.buf, desc.len};
+            req.flags = desc.flags;
+            break;
+        case io_op::readv:
+            req.opcode = detail::operations::readv;
+            req.offset = 0;
+            req.vector = detail::vector_args{desc.iovs, desc.len};
+            req.flags = desc.flags;
+            break;
+        case io_op::recvmsg:
+        case io_op::sendmsg:
+            req.opcode = (desc.op == io_op::recvmsg) ? detail::operations::recvmsg : detail::operations::sendmsg;
+            req.pMsg = desc.msg;
+            req.flags = desc.flags;
+            break;
+        case io_op::read:
+        case io_op::write:
+            req.opcode = (desc.op == io_op::read) ? detail::operations::read : detail::operations::write;
+            req.b = detail::buf_args{(desc.op == io_op::read || desc.buf) ? desc.buf : desc.cbuf, desc.len};
+            req.offset = desc.offset;
+            break;
+        case io_op::fsync:
+            req.opcode = detail::operations::fsync;
+            req.flags = desc.flags;
+            break;
+        case io_op::close:
+            req.opcode = detail::operations::close;
+            break;
+        case io_op::poll_add:
+            req.opcode = detail::operations::poll_add;
+            req.mask = desc.events;
+            break;
+        case io_op::sendfile:
+            req.opcode = detail::operations::sendfile;
+            req.offset = desc.offset;
+            req.splice_fds = detail::splice_args{desc.file_fd, desc.pipe_rfd, desc.pipe_wfd, desc.len};
+            req.send_file_v = detail::send_file_v_args{
+                nullptr, 0, 0, nullptr, 0, static_cast<uint8_t>(detail::splice_stage_t::file_to_pipe)
+            };
+            req.splice_total = 0;
+            req.linked_error = 0;
+            break;
+        case io_op::sendv_file: {
+            req.opcode = detail::operations::sendv_file;
+            req.offset = desc.offset;
+            req.splice_fds = detail::splice_args{desc.file_fd, desc.pipe_rfd, desc.pipe_wfd, desc.len};
+            const uint8_t stage = (desc.flags > 0)
+                                      ? static_cast<uint8_t>(detail::splice_stage_t::prefix)
+                                      : ((desc.len > 0)
+                                             ? static_cast<uint8_t>(detail::splice_stage_t::file_to_pipe)
+                                             : ((desc.postfix_len > 0)
+                                                    ? static_cast<uint8_t>(detail::splice_stage_t::postfix)
+                                                    : static_cast<uint8_t>(detail::splice_stage_t::file_to_pipe)));
+            req.send_file_v = detail::send_file_v_args{
+                desc.cbuf, static_cast<uint32_t>(desc.flags), 0, desc.postfix, desc.postfix_len, stage
+            };
+            req.splice_total = 0;
+            req.linked_error = 0;
+            break;
+        }
+        }
+        if (desc.mode == post_mode::batched)
+            detail::submit_batched_or_local(handle);
         else
-            req.send_file_v.splice_stage = static_cast<uint8_t>(detail::splice_stage_t::file_to_pipe);
-        req.splice_total = 0;
-        req.linked_error = 0;
-        detail::submit_request(handle);
+            detail::submit_request(
+                handle,
+                /*allow_spawn=*/desc.mode != post_mode::no_spawn,
+                /*is_resubmit=*/desc.mode == post_mode::resubmit
+            );
     }
 
-    void post_read(io_request* handle, int hFile, void* pBuffer, uint32_t nBuffer, uint64_t offset) {
-        auto& req = detail::linux_io_access::data(handle);
-        req.opcode = detail::operations::read;
-        req.fd = hFile;
-        req.b.buf = pBuffer;
-        req.b.len = nBuffer;
-        req.offset = offset;
-        detail::submit_request(handle);
-    }
-
-    void post_read_batched(io_request* handle, int hFile, void* pBuffer, uint32_t nBuffer, uint64_t offset) {
-        auto& req = detail::linux_io_access::data(handle);
-        req.opcode = detail::operations::read;
-        req.fd = hFile;
-        req.b.buf = pBuffer;
-        req.b.len = nBuffer;
-        req.offset = offset;
-        detail::submit_batched_or_local(handle);
-    }
-
-    void post_read_resubmit(io_request* handle, int hFile, void* pBuffer, uint32_t nBuffer, uint64_t offset) {
-        auto& req = detail::linux_io_access::data(handle);
-        req.opcode = detail::operations::read;
-        req.fd = hFile;
-        req.b.buf = pBuffer;
-        req.b.len = nBuffer;
-        req.offset = offset;
-        detail::submit_request(handle, /*allow_spawn=*/true, /*is_resubmit=*/true);
-    }
-
-    void post_write(io_request* handle, int hFile, const void* pBuffer, uint32_t nBuffer, uint64_t offset) {
-        auto& req = detail::linux_io_access::data(handle);
-        req.opcode = detail::operations::write;
-        req.fd = hFile;
-        req.b.buf = pBuffer;
-        req.b.len = nBuffer;
-        req.offset = offset;
-        detail::submit_request(handle);
-    }
-
-    void post_write_batched(io_request* handle, int hFile, const void* pBuffer, uint32_t nBuffer, uint64_t offset) {
-        auto& req = detail::linux_io_access::data(handle);
-        req.opcode = detail::operations::write;
-        req.fd = hFile;
-        req.b.buf = pBuffer;
-        req.b.len = nBuffer;
-        req.offset = offset;
-        detail::submit_batched_or_local(handle);
-    }
-
-    void post_write_resubmit(io_request* handle, int hFile, const void* pBuffer, uint32_t nBuffer, uint64_t offset) {
-        auto& req = detail::linux_io_access::data(handle);
-        req.opcode = detail::operations::write;
-        req.fd = hFile;
-        req.b.buf = pBuffer;
-        req.b.len = nBuffer;
-        req.offset = offset;
-        detail::submit_request(handle, /*allow_spawn=*/true, /*is_resubmit=*/true);
-    }
-
-    void post_fsync(io_request* handle, int hFile, bool datasync) {
-        auto& req = detail::linux_io_access::data(handle);
-        req.opcode = detail::operations::fsync;
-        req.fd = hFile;
-        req.flags = datasync ? 1 : 0;
-        detail::submit_request(handle);
-    }
-
-    void post_readv(io_request* handle, int hSocket, struct iovec* iovs, uint32_t iovcnt, int32_t flags) {
-        auto& req = detail::linux_io_access::data(handle);
-        req.opcode = detail::operations::readv;
-        req.fd = hSocket;
-        req.offset = 0;
-        req.vector.iovs = iovs;
-        req.vector.iovcnt = iovcnt;
-        req.flags = flags;
-        detail::submit_request(handle);
-    }
-
-    void post_writev(io_request* handle, int hSocket, struct iovec* iovs, uint32_t iovcnt, int32_t flags) {
-        auto& req = detail::linux_io_access::data(handle);
-        req.opcode = detail::operations::writev;
-        req.fd = hSocket;
-        req.offset = 0;
-        req.vector.iovs = iovs;
-        req.vector.iovcnt = iovcnt;
-        req.flags = flags;
-        detail::submit_request(handle);
-    }
-
-    void post_poll_add(io_request* handle, int fd, short events) {
-        auto& req = detail::linux_io_access::data(handle);
-        req.opcode = detail::operations::poll_add;
-        req.fd = fd;
-        req.mask = events;
-        detail::submit_request(handle);
-    }
-
-    void post_cancel_handle(io_request* cancel_req, io_request* target) {
-        detail::post_cancel_impl(cancel_req, target, /*allow_spawn=*/true);
-    }
-
-    void post_cancel_handle_no_spawn(io_request* cancel_req, io_request* target) {
-        detail::post_cancel_impl(cancel_req, target, /*allow_spawn=*/false);
+    void post_cancel_handle(io_request* cancel_req, io_request* target, bool allow_spawn) {
+        detail::post_cancel_impl(cancel_req, target, allow_spawn);
     }
 
     void cleanup_fd(int fd) {

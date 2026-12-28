@@ -31,6 +31,7 @@ endif()
 
 add_library(fast_task_module STATIC)
 add_library(fast_task::module ALIAS fast_task_module)
+add_library(fast_task::fast_task_module ALIAS fast_task_module)
 
 target_sources(fast_task_module
   PUBLIC
@@ -41,6 +42,7 @@ target_sources(fast_task_module
 
 set_target_properties(fast_task_module
   PROPERTIES
+  EXPORT_NAME module
   CXX_STANDARD 20
   CXX_STANDARD_REQUIRED ON
   CXX_EXTENSIONS OFF

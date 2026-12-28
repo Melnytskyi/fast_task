@@ -23,15 +23,17 @@ set(FT_TESTS_ROOT ${CMAKE_CURRENT_SOURCE_DIR})
 # test_scheduler_event, which unit-tests the S1 eventcount directly).
 function(add_ft_test TARGET_NAME SOURCE_FILE)
     add_executable(${TARGET_NAME} ${SOURCE_FILE} ${FT_TESTS_ROOT}/main.cpp)
-    target_link_libraries(${TARGET_NAME} PRIVATE GTest::gtest_main fast_task)
+    target_link_libraries(${TARGET_NAME} PRIVATE GTest::gtest_main fast_task fast_task_sanitizers)
     target_include_directories(${TARGET_NAME} PRIVATE
         ${FT_TESTS_ROOT}              # for helpers.hpp
         ${PROJECT_SOURCE_DIR}/include # library public headers
         ${ARGN}
     )
     if(NOT FAST_TASK_SANITIZERS AND NOT (MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang"))
-        set_property(TARGET ${TARGET_NAME} PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
-        set_property(TARGET ${TARGET_NAME} PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELWITHDEBINFO TRUE)
+        if(NOT FAST_TASK_STATIC OR FAST_TASK_ENABLE_IPO)
+            set_property(TARGET ${TARGET_NAME} PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+            set_property(TARGET ${TARGET_NAME} PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELWITHDEBINFO TRUE)
+        endif()
     endif()
     set_target_properties(${TARGET_NAME} PROPERTIES
         CXX_STANDARD 20

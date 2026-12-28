@@ -15,17 +15,13 @@
 #include <tasks/core/runtime/thread_identity.hpp>
 #include <tasks/util/cpu_relax.hpp>
 
-#if defined(__x86_64__) || defined(__i386__) || defined(_M_IX86) || defined(_M_X64)
-    #define __IS_X86_OR_X64
-#endif
-
 namespace fast_task {
     static_assert(sizeof(task_object) == 128, "task_object must match global_task_allocator::block_size");
     static_assert(alignof(task_object) == 64, "task_object must be cache-line aligned");
     static_assert(offsetof(task_object, exdata) == 0);
     static_assert(offsetof(task_object, control) == 8);
     static_assert(offsetof(task_object, tls_data) == 16);
-    static_assert(offsetof(task_object, unused) == 24);
+    static_assert(offsetof(task_object, active_timer_node) == 24);
     static_assert(offsetof(task_object, vtable) == 32);
     static_assert(offsetof(task_object, on_start_override) == 40);
     static_assert(offsetof(task_object, link_counter) == 48);
@@ -62,19 +58,6 @@ namespace fast_task {
         return extract_pool_index(control.load(std::memory_order_acquire));
     }
 
-    void task_object::set_pool_slot(uint32_t slot_state) noexcept {
-        uint64_t cur = control.load(std::memory_order_acquire);
-        for (;;) {
-            uint64_t next = with_pool_slot(cur, slot_state);
-            if (next == cur || control.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire))
-                break;
-        }
-    }
-
-    void task_object::set_pool_slot(uint8_t index, uint32_t gen) noexcept {
-        set_pool_slot(make_pool_slot(index, gen));
-    }
-
     bool task_object::get_is_restartable() const noexcept {
         return (control.load(std::memory_order_relaxed) & static_cast<uint64_t>(state_f::is_restartable)) != 0;
     }
@@ -101,10 +84,6 @@ namespace fast_task {
 
     bool task_object::get_completed() const noexcept {
         return (control.load(std::memory_order_acquire) & static_cast<uint64_t>(state_f::completed)) != 0;
-    }
-
-    bool task_object::get_resume_requested() const noexcept {
-        return (control.load(std::memory_order_acquire) & static_cast<uint64_t>(state_f::resume_requested)) != 0;
     }
 
     bool task_object::get_exec_accounted() const noexcept {
@@ -134,33 +113,8 @@ namespace fast_task {
         );
     }
 
-    void task_object::set_pool_assigned(bool on) noexcept {
-        uint64_t cur = control.load(std::memory_order_acquire);
-        for (;;) {
-            if (!on) {
-                uint64_t next = cur & ~ctrl_pool_fields_mask;
-                if (next == cur || control.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire))
-                    break;
-            } else {
-                if ((cur & ctrl_pool_assigned_bit) != 0)
-                    break;
-                uint64_t next = with_pool_slot(cur, make_pool_slot(global_pool_index, 0));
-                if (control.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire))
-                    break;
-            }
-        }
-    }
-
     void task_object::set_is_restartable(bool on) noexcept {
         set_flag<state_f::is_restartable>(control, on);
-    }
-
-    void task_object::set_is_on_scheduler(bool on) noexcept {
-        set_flag<state_f::is_on_scheduler>(control, on);
-    }
-
-    void task_object::set_is_sbo(bool on) noexcept {
-        set_flag<state_f::is_sbo>(control, on);
     }
 
     void task_object::set_cancellation_requested(bool on) noexcept {
@@ -169,18 +123,6 @@ namespace fast_task {
 
     void task_object::set_invalid_switch_caught(bool on) noexcept {
         set_flag<state_f::invalid_switch_caught>(control, on);
-    }
-
-    void task_object::set_completed(bool on) noexcept {
-        set_flag<state_f::completed>(control, on);
-    }
-
-    void task_object::set_resume_requested(bool on) noexcept {
-        set_flag<state_f::resume_requested>(control, on);
-    }
-
-    void task_object::set_exec_accounted(bool on) noexcept {
-        set_flag<state_f::exec_accounted>(control, on);
     }
 
     task_object::execution_mode task_object::get_execution_mode() const noexcept {
@@ -213,15 +155,6 @@ namespace fast_task {
         return extract_status(control.load(std::memory_order_acquire));
     }
 
-    void task_object::set_status(status_e s) noexcept {
-        uint64_t cur = control.load(std::memory_order_acquire);
-        for (;;) {
-            uint64_t next = with_status(cur, s);
-            if (next == cur || control.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire))
-                break;
-        }
-    }
-
     bool task_object::is_scheduled() const noexcept {
         return get_status() != status_e::created;
     }
@@ -232,10 +165,6 @@ namespace fast_task {
 
     bool task_object::is_running() const noexcept {
         return get_status() == status_e::running;
-    }
-
-    bool task_object::is_suspended() const noexcept {
-        return get_status() == status_e::suspended;
     }
 
     bool task_object::is_ended() const noexcept {
@@ -290,7 +219,7 @@ namespace fast_task {
         }
     }
 
-    void task_object::publish_ended_and_notify(bool clear_resume_requested, bool clear_restartable) noexcept {
+    bool task_object::publish_ended_status(bool clear_resume_requested, bool clear_restartable) noexcept {
         uint64_t cur = control.load(std::memory_order_acquire);
         for (;;) {
             uint64_t next = with_status(cur, status_e::ended);
@@ -299,13 +228,19 @@ namespace fast_task {
             if (clear_restartable)
                 next &= ~static_cast<uint64_t>(state_f::is_restartable);
             if (next == cur)
-                break;
-            if (control.compare_exchange_weak(cur, next, std::memory_order_seq_cst, std::memory_order_acquire)) {
-                if (extract_status(cur) != status_e::ended && (cur & ctrl_waiter_hint_bit) != 0)
-                    futex::wake_on_address(this, SIZE_MAX);
-                break;
-            }
+                return false;
+            if (control.compare_exchange_weak(cur, next, std::memory_order_seq_cst, std::memory_order_acquire))
+                return extract_status(cur) != status_e::ended && (cur & ctrl_waiter_hint_bit) != 0;
         }
+    }
+
+    void task_object::wake_ended_waiters() noexcept {
+        futex::wake_on_address(this, SIZE_MAX);
+    }
+
+    void task_object::publish_ended_and_notify(bool clear_resume_requested, bool clear_restartable) noexcept {
+        if (publish_ended_status(clear_resume_requested, clear_restartable))
+            wake_ended_waiters();
     }
 
     bool task_object::mark_completed_on_ended(uint32_t* out_pool_slot) noexcept {
@@ -389,7 +324,7 @@ namespace fast_task {
         obj->exdata.store(nullptr, std::memory_order_relaxed);
         obj->control.store(ctrl, std::memory_order_relaxed);
         obj->tls_data.store(nullptr, std::memory_order_relaxed);
-        obj->unused.store(nullptr, std::memory_order_relaxed);
+        obj->active_timer_node.store(nullptr, std::memory_order_relaxed);
         obj->vtable = vtable;
         obj->on_start_override.store(nullptr, std::memory_order_relaxed);
         obj->link_counter.store(1, std::memory_order_relaxed);
@@ -421,7 +356,7 @@ namespace fast_task {
         if (!obj)
             return;
         if (obj->link_counter.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-            if (obj->unused.load(std::memory_order_relaxed) != nullptr)
+            if (obj->active_timer_node.load(std::memory_order_relaxed) != nullptr)
                 cancel_and_free_task_timer(*obj);
 
             uint64_t ctrl = obj->control.load(std::memory_order_acquire);

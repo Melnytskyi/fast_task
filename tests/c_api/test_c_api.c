@@ -59,6 +59,14 @@ static void task_add_fn(void* ud) {
     atomic_fetch_add(ctx->counter, ctx->delta);
 }
 
+static void current_pool_check_fn(void* ud) {
+    atomic_int* ok = (atomic_int*)ud;
+    ft_worker_pool_t* cur = ft_this_task_current_pool();
+    FT_CHECK(cur != NULL);
+    ft_worker_pool_destroy(cur);
+    atomic_fetch_add(ok, 1);
+}
+
 static void task_ctx_destroy(void* ud) {
     struct task_sum_ctx* ctx = (struct task_sum_ctx*)ud;
     if (ctx->destroyed)
@@ -446,6 +454,75 @@ int main(void) {
     ft_task_set_priority(empty_t, (ft_task_priority_t)99);
     FT_CHECK(ft_task_get_priority(empty_t) == FT_PRIORITY_SEMI_REALTIME);
     ft_task_release(empty_t);
+
+    /* G-11 regression: ft_tcp_configuration_t defaults, invalid enum validation,
+     * and non-owning ft_this_task_current_pool() wrapper destroy without leak/UAF. */
+    ft_tcp_configuration_t def_tcfg;
+    ft_tcp_configuration_init(&def_tcfg);
+    FT_CHECK(def_tcfg.buffer_size == 0);
+    FT_CHECK(def_tcfg.recv_timeout_ms == 0);
+    FT_CHECK(def_tcfg.send_timeout_ms == 0);
+    FT_CHECK(def_tcfg.use_fast_open == true);
+
+    ft_status_t bad_enum_st = FT_STATUS_OK;
+    ft_ticker_t* bad_ticker = ft_ticker_create(1000000, (ft_missed_tick_policy_t)99, &bad_enum_st);
+    FT_CHECK(bad_ticker == NULL && bad_enum_st == FT_STATUS_INVALID_ARGUMENT);
+
+    atomic_int cur_pool_ok = 0;
+    ft_task_t* cur_pool_t = ft_task_create(current_pool_check_fn, &cur_pool_ok, NULL, NULL, FT_NO_DEADLINE, FT_PRIORITY_HIGH, false);
+    FT_CHECK(cur_pool_t != NULL);
+    FT_CHECK(ft_worker_pool_post(pool, cur_pool_t) == FT_STATUS_OK);
+    FT_CHECK(ft_task_await(cur_pool_t) == FT_STATUS_OK);
+    FT_CHECK(atomic_load(&cur_pool_ok) == 1);
+    ft_task_release(cur_pool_t);
+
+    /* Phase 5 C API helpers: simple task creation, FT_MISSED_TICK_DELAY, file shortcuts, disable_delay, IO config */
+    FT_CHECK(def_tcfg.disable_delay == true);
+    atomic_int simple_hits = 0;
+    ft_task_t* simple_created = ft_task_create_simple(current_pool_check_fn, &simple_hits);
+    FT_CHECK(simple_created != NULL);
+    FT_CHECK(ft_scheduler_start(simple_created) == FT_STATUS_OK);
+    FT_CHECK(ft_task_await(simple_created) == FT_STATUS_OK);
+    ft_task_release(simple_created);
+    ft_task_t* simple_ran = ft_task_run_simple(current_pool_check_fn, &simple_hits);
+    FT_CHECK(simple_ran != NULL);
+    FT_CHECK(ft_task_await(simple_ran) == FT_STATUS_OK);
+    ft_task_release(simple_ran);
+    FT_CHECK(atomic_load(&simple_hits) == 2);
+
+    ft_ticker_t* delay_ticker = ft_ticker_create(1000000, FT_MISSED_TICK_DELAY, &st);
+    FT_CHECK(delay_ticker != NULL && st == FT_STATUS_OK);
+    FT_CHECK(ft_ticker_policy(delay_ticker) == FT_MISSED_TICK_DELAY);
+    ft_ticker_destroy(delay_ticker);
+
+#if defined(FT_TEST_ENABLE_IO)
+    ft_file_t* wf = ft_file_open_write("/tmp/fast_task_c_api_simple.bin", FT_FILE_ACTION_ALWAYS_NEW, &st);
+    FT_CHECK(st == FT_STATUS_OK && wf != NULL);
+    FT_CHECK(ft_file_write(wf, (const uint8_t*)"simple", 6) == FT_STATUS_OK);
+    ft_file_close(wf);
+    ft_file_destroy(wf);
+
+    ft_file_t* rf = ft_file_open_read("/tmp/fast_task_c_api_simple.bin", &st);
+    FT_CHECK(st == FT_STATUS_OK && rf != NULL);
+    uint8_t sbuf[8] = {0};
+    uint32_t sread = 0;
+    FT_CHECK(ft_file_read(rf, sbuf, 6, &sread) == FT_STATUS_OK && sread == 6);
+    FT_CHECK(memcmp(sbuf, "simple", 6) == 0);
+    ft_file_close(rf);
+    ft_file_destroy(rf);
+
+    ft_io_uring_config_t ucfg;
+    ft_io_uring_config_init(&ucfg);
+    FT_CHECK(ucfg.worker_entries == 512);
+    ft_io_epoll_config_t ecfg;
+    ft_io_epoll_config_init(&ecfg);
+    FT_CHECK(ecfg.fast_fd_table_limit == 4096);
+    ft_io_iocp_config_t icfg;
+    ft_io_iocp_config_init(&icfg);
+    FT_CHECK(icfg.dequeue_batch_size == 64);
+    FT_CHECK(ft_scheduler_io_configure_disabled() == FT_IO_CONFIG_ALREADY_IN_USE);
+    FT_CHECK(ft_scheduler_io_current_backend() != FT_IO_BACKEND_DISABLED);
+#endif
 
     ft_worker_pool_destroy(ft_worker_pool_global());
     ft_scheduler_clean_up();

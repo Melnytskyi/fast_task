@@ -1,6 +1,7 @@
 #ifndef INCLUDE_SHARED_PRIMITIVES
 #define INCLUDE_SHARED_PRIMITIVES
 #include "../clock.hpp"
+#include "../internal/contract.hpp"
 #include <stdexcept>
 #include <utility>
 
@@ -75,37 +76,48 @@ namespace fast_task {
         }
 
         void lock() {
+#if FT_HARDENING_LEVEL >= FT_HARDENING_FAST
             if (!_mtx)
                 throw std::logic_error("Program tried to lock null mutex");
-            if (!_locked) {
-                _mtx->lock();
-                _locked = true;
-            } else
+            if (_locked)
                 throw std::logic_error("Program tried lock locked mutex");
+#endif
+            _mtx->lock();
+            _locked = true;
         }
 
         bool try_lock() {
+#if FT_HARDENING_LEVEL >= FT_HARDENING_FAST
             if (!_mtx)
                 throw std::logic_error("Program tried to lock null mutex");
-            if (!_locked)
-                return _locked = _mtx->try_lock();
-            else
+            if (_locked)
                 throw std::logic_error("Program tried lock locked mutex");
+#endif
+            return _locked = _mtx->try_lock();
         }
 
         void unlock() {
+#if FT_HARDENING_LEVEL >= FT_HARDENING_FAST
             if (!_mtx)
                 throw std::logic_error("Program tried to unlock null mutex");
-            if (_locked) {
-                _mtx->unlock();
-                _locked = false;
-            } else
-                throw std::logic_error("Program tried lock locked mutex");
+            if (!_locked)
+                throw std::logic_error("Program tried to unlock unlocked mutex");
+#endif
+            _mtx->unlock();
+            _locked = false;
         }
 
         ~unique_lock() {
             if (_locked && _mtx)
                 _mtx->unlock();
+        }
+
+        bool owns_lock() const noexcept {
+            return _locked;
+        }
+
+        explicit operator bool() const noexcept {
+            return _locked;
         }
 
         Mutex* mutex() {
@@ -174,33 +186,44 @@ namespace fast_task {
             return tmp;
         }
 
+        bool owns_lock() const noexcept {
+            return _locked;
+        }
+
+        explicit operator bool() const noexcept {
+            return _locked;
+        }
+
         void lock() {
+#if FT_HARDENING_LEVEL >= FT_HARDENING_FAST
             if (!_mtx)
                 throw std::logic_error("Program tried to lock null mutex");
-            if (!_locked) {
-                _mtx->lock_shared();
-                _locked = true;
-            } else
+            if (_locked)
                 throw std::logic_error("Program tried lock locked mutex");
+#endif
+            _mtx->lock_shared();
+            _locked = true;
         }
 
         bool try_lock() {
+#if FT_HARDENING_LEVEL >= FT_HARDENING_FAST
             if (!_mtx)
                 throw std::logic_error("Program tried to lock null mutex");
-            if (!_locked)
-                return _locked = _mtx->try_lock_shared();
-            else
+            if (_locked)
                 throw std::logic_error("Program tried lock locked mutex");
+#endif
+            return _locked = _mtx->try_lock_shared();
         }
 
         void unlock() {
+#if FT_HARDENING_LEVEL >= FT_HARDENING_FAST
             if (!_mtx)
                 throw std::logic_error("Program tried to unlock null mutex");
-            if (_locked) {
-                _mtx->unlock_shared();
-                _locked = false;
-            } else
-                throw std::logic_error("Program tried lock locked mutex");
+            if (!_locked)
+                throw std::logic_error("Program tried to unlock unlocked mutex");
+#endif
+            _mtx->unlock_shared();
+            _locked = false;
         }
 
         shared_lock& swap(shared_lock& other) noexcept {

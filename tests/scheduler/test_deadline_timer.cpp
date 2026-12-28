@@ -12,7 +12,7 @@ class DeadlineTimerTest : public SchedulerFixture {};
 TEST_F(DeadlineTimerTest, WaitTimesOut) {
     fast_task::deadline_timer timer(std::chrono::milliseconds(50));
     auto status = timer.wait();
-    EXPECT_EQ(status, fast_task::deadline_timer::status::timeouted);
+    EXPECT_EQ(status, fast_task::deadline_timer::status::timed_out);
 }
 
 TEST_F(DeadlineTimerTest, CancelBeforeTimeout) {
@@ -43,7 +43,7 @@ TEST_F(DeadlineTimerTest, ExpiresFromNow) {
     fast_task::deadline_timer timer(std::chrono::milliseconds(500));
     timer.expires_from_now(std::chrono::milliseconds(30));
     auto status = timer.wait();
-    EXPECT_EQ(status, fast_task::deadline_timer::status::timeouted);
+    EXPECT_EQ(status, fast_task::deadline_timer::status::timed_out);
 }
 
 TEST_F(DeadlineTimerTest, ExpiresAt) {
@@ -51,7 +51,7 @@ TEST_F(DeadlineTimerTest, ExpiresAt) {
     auto tp = fast_task::clock::now() + std::chrono::milliseconds(30);
     timer.expires_at(tp);
     auto status = timer.wait();
-    EXPECT_EQ(status, fast_task::deadline_timer::status::timeouted);
+    EXPECT_EQ(status, fast_task::deadline_timer::status::timed_out);
 }
 
 TEST_F(DeadlineTimerTest, AsyncWaitCallback) {
@@ -68,7 +68,7 @@ TEST_F(DeadlineTimerTest, AsyncWaitCallback) {
     }
 
     EXPECT_TRUE(called.load());
-    EXPECT_EQ(received_status, fast_task::deadline_timer::status::timeouted);
+    EXPECT_EQ(received_status, fast_task::deadline_timer::status::timed_out);
 }
 
 TEST_F(DeadlineTimerTest, AsyncWaitTask) {
@@ -99,7 +99,7 @@ TEST_F(DeadlineTimerTest, WaitAndCancelNativeAndTask) {
 
     {
         fast_task::deadline_timer timer(std::chrono::seconds(5));
-        fast_task::deadline_timer::status st = fast_task::deadline_timer::status::timeouted;
+        fast_task::deadline_timer::status st = fast_task::deadline_timer::status::timed_out;
         auto waiter = fast_task::task::run([&] {
             st = timer.wait();
         });
@@ -144,7 +144,7 @@ TEST_F(DeadlineTimerTest, CancelOneWakesExactlyOneWaiter) {
         auto st = timer.wait();
         if (st == fast_task::deadline_timer::status::canceled)
             canceled_count.fetch_add(1, std::memory_order_relaxed);
-        else if (st == fast_task::deadline_timer::status::timeouted)
+        else if (st == fast_task::deadline_timer::status::timed_out)
             timeout_count.fetch_add(1, std::memory_order_relaxed);
     });
     auto w2 = fast_task::task::run([&] {
@@ -152,7 +152,7 @@ TEST_F(DeadlineTimerTest, CancelOneWakesExactlyOneWaiter) {
         auto st = timer.wait();
         if (st == fast_task::deadline_timer::status::canceled)
             canceled_count.fetch_add(1, std::memory_order_relaxed);
-        else if (st == fast_task::deadline_timer::status::timeouted)
+        else if (st == fast_task::deadline_timer::status::timed_out)
             timeout_count.fetch_add(1, std::memory_order_relaxed);
     });
 

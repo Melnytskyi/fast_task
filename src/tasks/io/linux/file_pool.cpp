@@ -13,6 +13,7 @@
 #include <system_error>
 #include <unistd.h>
 
+#include <tasks/io/io_reactor_ops.hpp>
 #include <tasks/io/linux/linux_state.hpp>
 
 namespace fast_task::io::detail {
@@ -46,7 +47,7 @@ namespace fast_task::io::detail {
         if (off == UINT64_MAX) {
             ssize_t n = raw_pwrite_append(fd, buf, len);
             if (n < 0 && (-n == ENOTSUP || -n == EOPNOTSUPP || -n == ENOSYS || -n == EINVAL))
-                return fallback_append_write(base, fd, buf, len);
+                return fallback_append_write(fd, buf, len);
             return static_cast<int32_t>(n);
         }
         ssize_t n;
@@ -78,6 +79,7 @@ namespace fast_task::io::detail {
                 const int32_t res = file_pool_execute_inline(base, h);
                 auto& req = linux_io_access::data(h);
 
+                completing_batch_guard comp_guard(/*is_tier1_local=*/false);
                 req.file_comp.next = nullptr;
                 req.file_comp.res = res;
                 {

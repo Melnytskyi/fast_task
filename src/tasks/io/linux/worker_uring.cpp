@@ -12,10 +12,12 @@
 
 #include <cerrno>
 #include <chrono>
+#include <csignal>
 #include <limits>
 #include <mutex>
 #include <optional>
 #include <sys/eventfd.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <fast_task/interrupt.hpp>
@@ -42,6 +44,7 @@ namespace fast_task::io {
         uint32_t local_callback_depth = 0;
         bool ring_active_token_held = false;
         bool sq_error_logged = false;
+        bool sq_fatal = false;
         bool tier2_poll_armed = false;
         bool tier2_poll_fired = false;
         worker_uring* reg_prev = nullptr;
@@ -74,7 +77,6 @@ namespace fast_task::io {
     namespace {
         std::mutex g_worker_rings_mtx;
         worker_uring* g_worker_rings_head = nullptr;
-        std::atomic<uint32_t> g_config_epoch{1};
         thread_local worker_uring* tl_worker_ring = nullptr;
 
         void register_worker_ring(worker_uring* r) noexcept {
@@ -107,6 +109,23 @@ namespace fast_task::io {
                     return true;
             }
             return false;
+        }
+
+        inline bool try_acquire_ring_active_token(worker_uring* r) noexcept {
+            if (r->ring_active_token_held)
+                return true;
+            auto& ctx = detail::reactor_context();
+            if ((ctx.lifecycle.load(std::memory_order_acquire) & io_reactor_context::stopping_bit) != 0)
+                return false;
+            r->ring_active_token_held = true;
+            detail::on_worker_ring_activated();
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if ((ctx.lifecycle.load(std::memory_order_acquire) & io_reactor_context::stopping_bit) != 0) {
+                r->ring_active_token_held = false;
+                detail::on_worker_ring_deactivated();
+                return false;
+            }
+            return true;
         }
 
         inline void acquire_ring_active_token(worker_uring* r) noexcept {
@@ -161,8 +180,7 @@ namespace fast_task::io {
             detail::linux_io_access::owner_engine(h).store(nullptr, std::memory_order_release);
             local_in_flight_dec(r, 1);
             auto cb = detail::linux_io_access::callback(h);
-            const auto op = detail::linux_io_access::data(h).opcode;
-            if (op == detail::operations::async_cancel || !cb) {
+            if (!cb) {
                 h->mark_completed();
             } else {
                 try {
@@ -181,9 +199,10 @@ namespace fast_task::io {
             if (io_uring_sq_ready(&r->core.ring) == 0 && r->pending_sq == 0)
                 return true;
             r->pending_sq = 0;
-            const int ret = io_uring_submit(&r->core.ring);
+            const int ret = r->core.submit_ring();
             if (ret >= 0 || ret == -EINTR || ret == -EAGAIN || ret == -EBUSY)
                 return true;
+            r->sq_fatal = true;
             if (!r->sq_error_logged) {
                 r->sq_error_logged = true;
                 fast_task::detail::log_printf(
@@ -201,9 +220,11 @@ namespace fast_task::io {
             if (!head)
                 return;
             bool need_flush = false;
+            uint32_t drained = 0;
             while (head) {
                 io_request* next = detail::linux_io_access::ring_next(head);
                 detail::linux_io_access::ring_next(head) = nullptr;
+                ++drained;
                 bool submitted = false;
                 {
                     interrupt_unsafe_region ir;
@@ -227,9 +248,26 @@ namespace fast_task::io {
                 }
                 if (!submitted) {
                     detail::linux_io_access::owner_engine(head).store(nullptr, std::memory_order_release);
-                    head->mark_completed();
+                    auto cb = detail::linux_io_access::callback(head);
+                    if (cb) {
+                        detail::completing_request_guard guard(head);
+                        try {
+                            cb(head, -ECANCELED, 0);
+                        } catch (...) {
+                            head->mark_completed();
+                        }
+                    } else {
+                        head->mark_completed();
+                    }
                 }
                 head = next;
+            }
+            if (drained > 0) {
+                if (glob.io.pending_remote_cancels.fetch_sub(drained, std::memory_order_acq_rel) == drained) {
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                    if (!io_reactor::has_active_or_pending_io() && !io_reactor::has_active_callbacks())
+                        notify_quiescence_waiters();
+                }
             }
             if (need_flush) {
                 interrupt_unsafe_region ir;
@@ -268,16 +306,9 @@ namespace fast_task::io {
                 bool need_rearm_wake = false;
                 {
                     interrupt_unsafe_region ir;
-                    io_uring_cqe* cqes[MAX_CQE_BATCH];
-                    n = io_uring_peek_batch_cqe(&r->core.ring, cqes, MAX_CQE_BATCH);
+                    n = r->core.peek_raw_cqes(batch, MAX_CQE_BATCH);
                     if (n == 0)
                         break;
-                    for (unsigned i = 0; i < n; ++i) {
-                        batch[i].user_data = reinterpret_cast<uintptr_t>(io_uring_cqe_get_data(cqes[i]));
-                        batch[i].res = cqes[i]->res;
-                        batch[i].flags = cqes[i]->flags;
-                    }
-                    io_uring_cq_advance(&r->core.ring, n);
 
                     for (unsigned i = 0; i < n; ++i) {
                         ready[i] = false;
@@ -332,6 +363,11 @@ namespace fast_task::io {
                         continue;
                     }
 
+                    // Normalize linked_error BEFORE draining_for_exit so failed fast-connect is not
+                    // misclassified as cancel and migrated (A-03).
+                    if (res == -ECANCELED && req.linked_error < 0)
+                        res = req.linked_error;
+
                     if (draining_for_exit) {
                         const bool user_cancelled = detail::linux_io_access::cancel_requested(handle).load(std::memory_order_acquire);
                         const bool runtime_stopping = detail::reactor_context().stopped.load(std::memory_order_acquire) ||
@@ -339,6 +375,30 @@ namespace fast_task::io {
                         if (req.opcode == detail::operations::close) {
                             if (res == -ECANCELED && req.fd >= 0)
                                 batch[i].res = (::close(req.fd) == 0) ? 0 : -errno;
+                            to_complete[to_complete_count++] = i;
+                            continue;
+                        }
+                        if (req.opcode == detail::operations::sendfile ||
+                            req.opcode == detail::operations::sendv_file ||
+                            req.opcode == detail::operations::sendv_file_postfix) {
+                            if (runtime_stopping || user_cancelled) {
+                                batch[i].res = -ECANCELED;
+                                to_complete[to_complete_count++] = i;
+                                continue;
+                            }
+                            if (res == -ECANCELED) {
+                                if (migrate_op_to_tier2(r, handle))
+                                    continue;
+                                batch[i].res = -ECANCELED;
+                                to_complete[to_complete_count++] = i;
+                                continue;
+                            }
+                            if (detail::advance_uring_splice_cqe(handle, req, res)) {
+                                if (migrate_op_to_tier2(r, handle))
+                                    continue;
+                                res = -ECANCELED;
+                            }
+                            batch[i].res = res;
                             to_complete[to_complete_count++] = i;
                             continue;
                         }
@@ -351,14 +411,10 @@ namespace fast_task::io {
                         continue;
                     }
 
-                    if (res == -ECANCELED && req.linked_error < 0)
-                        res = req.linked_error;
-
                     if (req.opcode == detail::operations::write &&
                         req.offset == UINT64_MAX &&
                         (res == -EOPNOTSUPP || res == -ENOTSUP || res == -EINVAL || res == -ENOSYS)) {
-                        if (auto lease = detail::acquire_backend(detail::reactor_context(), true))
-                            res = detail::fallback_append_write(*static_cast<detail::linux_io_backend*>(lease.get()), req.fd, req.b.buf, req.b.len);
+                        res = detail::fallback_append_write(req.fd, req.b.buf, req.b.len);
                     }
 
                     if (req.opcode == detail::operations::sendfile ||
@@ -399,8 +455,7 @@ namespace fast_task::io {
                         batch_guard.set_request(handle);
                         detail::linux_io_access::owner_engine(handle).store(nullptr, std::memory_order_release);
                         auto cb = detail::linux_io_access::callback(handle);
-                        const auto op = detail::linux_io_access::data(handle).opcode;
-                        if (op == detail::operations::async_cancel || !cb) {
+                        if (!cb) {
                             handle->mark_completed();
                             continue;
                         }
@@ -423,7 +478,6 @@ namespace fast_task::io {
             if (!loc->local_io) {
                 try {
                     loc->local_io = new worker_io_state{};
-                    loc->local_io->observed_epoch = worker_io::current_config_epoch();
                 } catch (...) {
                     return nullptr;
                 }
@@ -436,7 +490,9 @@ namespace fast_task::io {
                 return;
             worker_uring* r = st->ring;
             st->ring = nullptr;
-            tl_worker_ring = nullptr;
+            // Keep tl_worker_ring = r across teardown drain and straggler callbacks so nested
+            // cancel_and_drain_linux() from a callback can drive/drain this ring (A-08).
+            tl_worker_ring = r;
 
             {
                 std::lock_guard<std::mutex> lk(g_worker_rings_mtx);
@@ -461,63 +517,28 @@ namespace fast_task::io {
             if (same_pid && r->core.ring_initialized) {
                 bool wake_cancel_pending = r->core.wake_armed;
                 bool tier2_cancel_pending = r->tier2_poll_armed;
-                for (;;) {
+                for (int stall_retries = 0; stall_retries < 16;) {
                     void* cancel_batch[64]{};
+                    io_request* cancel_reqs[64]{};
                     size_t cancel_count = 0;
+                    bool stalled = false;
                     {
                         interrupt_unsafe_region ir;
-                        if (wake_cancel_pending) {
-                            cancel_batch[cancel_count++] = reinterpret_cast<void*>(detail::uring_core::WAKEUP_USER_DATA);
-                            wake_cancel_pending = false;
-                        }
-                        if (tier2_cancel_pending) {
-                            cancel_batch[cancel_count++] = reinterpret_cast<void*>(detail::uring_core::TIER2_POLL_USER_DATA);
-                            tier2_cancel_pending = false;
-                        }
-                        for (io_request* req = r->core.in_ring_head; req; req = detail::linux_io_access::ring_next(req)) {
-                            uint8_t& uflags = detail::linux_io_access::uring_flags(req);
-                            if ((uflags & detail::uring_core::URING_CANCEL_SENT) != 0)
-                                continue;
-                            const bool need_prereq_cancel = (uflags & detail::uring_core::URING_NEED_PREREQ_CANCEL) != 0;
-                            const bool is_close = (uflags & detail::uring_core::URING_IS_CLOSE) != 0;
-                            const size_t needed_keys = (need_prereq_cancel ? 1u : 0u) + (is_close ? 0u : 1u);
-                            if (needed_keys == 0) {
-                                uflags |= detail::uring_core::URING_CANCEL_SENT;
-                                continue;
-                            }
-                            if (cancel_count + needed_keys > 64)
-                                break;
-                            uflags |= detail::uring_core::URING_CANCEL_SENT;
-                            if (need_prereq_cancel)
-                                cancel_batch[cancel_count++] = detail::uring_core::linked_prereq_data(req);
-                            if (!is_close)
-                                cancel_batch[cancel_count++] = req;
+                        cancel_count = r->core.collect_cancel_batch(
+                            cancel_batch, cancel_reqs, 64, wake_cancel_pending, tier2_cancel_pending);
+                        if (cancel_count > 0) {
+                            const size_t sent = r->core.submit_cancel_batch_sqes(cancel_batch, cancel_count, stalled);
+                            // Only mark URING_CANCEL_SENT for requests whose cancel SQEs actually allocated (A-04).
+                            r->core.mark_cancel_batch_sent(cancel_reqs, cancel_count, sent);
+                            if (io_uring_sq_ready(&r->core.ring) > 0)
+                                io_uring_submit(&r->core.ring);
                         }
                     }
                     if (cancel_count == 0)
                         break;
-                    bool stalled = false;
-                    {
-                        interrupt_unsafe_region ir;
-                        for (size_t i = 0; i < cancel_count; ++i) {
-                            io_uring_sqe* sqe = io_uring_get_sqe(&r->core.ring);
-                            if (!sqe) {
-                                io_uring_submit(&r->core.ring);
-                                sqe = io_uring_get_sqe(&r->core.ring);
-                            }
-                            if (!sqe) {
-                                stalled = true;
-                                break;
-                            }
-                            io_uring_prep_cancel(sqe, cancel_batch[i], 0);
-                            io_uring_sqe_set_data(sqe, nullptr);
-                        }
-                        if (io_uring_sq_ready(&r->core.ring) > 0)
-                            io_uring_submit(&r->core.ring);
-                    }
                     if (stalled) {
                         drain_cqes(r, /*draining_for_exit=*/true);
-                        continue;
+                        ++stall_retries;
                     }
                 }
 
@@ -546,27 +567,15 @@ namespace fast_task::io {
                 }
             }
 
-            // Close ring before migrating/completing any stragglers that timed out.
+            // Exit kernel ring BEFORE completing timed-out leftovers (never migrate or manually
+            // close fds whose kernel SQE might still have raced) (A-02).
             const int wfd = r->core.wakeup_eventfd;
             r->core.wakeup_eventfd = -1;
-            io_request* leftover = nullptr;
-            while ((leftover = r->core.pop_in_ring_head()) != nullptr) {
-                const uint8_t uflags = detail::linux_io_access::uring_flags(leftover);
-                const bool is_close = (uflags & detail::uring_core::URING_IS_CLOSE) != 0;
-                const bool user_cancelled = detail::linux_io_access::cancel_requested(leftover).load(std::memory_order_acquire);
-                const bool runtime_stopping = detail::reactor_context().stopped.load(std::memory_order_acquire) ||
-                                              glob.shutdown.executors_down.load(std::memory_order_acquire);
-                if (is_close) {
-                    const int fd = detail::linux_io_access::data(leftover).fd;
-                    const int32_t close_res = (fd >= 0) ? ((::close(fd) == 0) ? 0 : -errno) : 0;
-                    complete_local_handle_noexcept(r, leftover, close_res, 0);
-                } else if (!runtime_stopping && !user_cancelled && migrate_op_to_tier2(r, leftover)) {
-                    continue;
-                } else {
-                    complete_local_handle_noexcept(r, leftover, -ECANCELED, 0);
-                }
-            }
             r->core.exit();
+            io_request* leftover = nullptr;
+            while ((leftover = r->core.pop_in_ring_head()) != nullptr)
+                complete_local_handle_noexcept(r, leftover, -ECANCELED, 0);
+            tl_worker_ring = nullptr;
             if (wfd >= 0)
                 ::close(wfd);
             delete r;
@@ -577,26 +586,27 @@ namespace fast_task::io {
                 return nullptr;
             if (!detail::worker_uring_enabled() || detail::io_is_disabled())
                 return nullptr;
-            if (detail::reactor_context().stopped.load(std::memory_order_acquire))
+            auto& ctx = detail::reactor_context();
+            if (ctx.stopped.load(std::memory_order_acquire) ||
+                (ctx.lifecycle.load(std::memory_order_acquire) & io_reactor_context::stopping_bit) != 0)
                 return nullptr;
             worker_io_state* st = ensure_worker_io_state(loc);
             if (!st || !st->serving)
                 return nullptr;
 
-            const uint32_t cur_epoch = worker_io::current_config_epoch();
-            if (st->observed_epoch != cur_epoch) {
-                if (st->ring) {
-                    if (st->ring->in_flight_count.load(std::memory_order_acquire) != 0)
-                        return nullptr; // Stale ring still draining: route new ops to Tier 2 (A-04).
-                    teardown_worker_ring(st);
-                }
-                st->observed_epoch = cur_epoch;
-                st->local_io_failed = false;
-            }
-            if (st->ring)
+            if (st->ring) {
+                if (st->ring->sq_fatal)
+                    return nullptr;
+                detail::mark_io_initialized();
                 return st->ring;
+            }
             if (st->local_io_failed)
                 return nullptr;
+
+            std::lock_guard<std::mutex> init_lk(ctx.init_mtx);
+            if (!detail::worker_uring_enabled() || detail::io_is_disabled() || ctx.stopped.load(std::memory_order_acquire))
+                return nullptr;
+            detail::mark_io_initialized();
 
             const int wfd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
             if (wfd < 0) {
@@ -654,6 +664,8 @@ namespace fast_task::io {
             worker_uring* r = get_or_init_worker_ring(loc);
             if (!r)
                 return local_submit_result::fallback_tier2;
+            if (!try_acquire_ring_active_token(r))
+                return local_submit_result::fallback_tier2;
 
             auto& req = linux_io_access::data(handle);
             if (!is_resubmit && req.opcode != operations::async_cancel)
@@ -678,8 +690,10 @@ namespace fast_task::io {
                         need_flush = true;
                 }
             }
-            if (status == uring_core::prep_status::cancelled)
+            if (status == uring_core::prep_status::cancelled) {
+                maybe_release_ring_active_token(r);
                 return local_submit_result::cancelled;
+            }
             if (status == uring_core::prep_status::sq_full) {
                 drain_cqes(r, /*draining_for_exit=*/false);
                 {
@@ -694,10 +708,14 @@ namespace fast_task::io {
                             need_flush = true;
                     }
                 }
-                if (status == uring_core::prep_status::cancelled)
+                if (status == uring_core::prep_status::cancelled) {
+                    maybe_release_ring_active_token(r);
                     return local_submit_result::cancelled;
-                if (status == uring_core::prep_status::sq_full)
+                }
+                if (status == uring_core::prep_status::sq_full) {
+                    maybe_release_ring_active_token(r);
                     return local_submit_result::fallback_tier2;
+                }
             }
             if (need_flush) {
                 interrupt_unsafe_region ir;
@@ -723,6 +741,17 @@ namespace fast_task::io {
 
             if (tl_worker_ring && static_cast<linux_io_engine*>(tl_worker_ring) == raw_owner) {
                 worker_uring* r = tl_worker_ring;
+                // Handle nested cancel during post-core.exit() straggler completion on this thread (A-08).
+                if (!r->core.ring_initialized) {
+                    if (target && (linux_io_access::uring_flags(target) & uring_core::URING_IN_LIST) != 0) {
+                        r->core.in_ring_remove(target);
+                        complete_local_handle_noexcept(r, target, -ECANCELED, 0);
+                    }
+                    if (auto cb = linux_io_access::callback(cancel_req))
+                        cb(cancel_req, 0, 0);
+                    out_submitted_local = true;
+                    return true;
+                }
                 uring_core::prep_status status;
                 {
                     interrupt_unsafe_region ir;
@@ -757,6 +786,7 @@ namespace fast_task::io {
             if (target->owner_engine() != owner)
                 return false;
 
+            glob.io.pending_remote_cancels.fetch_add(1, std::memory_order_acq_rel);
             linux_io_access::owner_engine(cancel_req).store(linux_io_access::tag_worker_engine(r), std::memory_order_release);
             linux_io_access::mark_in_flight(cancel_req);
             io_request* cur = r->remote_cancel_head.load(std::memory_order_relaxed);
@@ -780,16 +810,19 @@ namespace fast_task::io {
     }
 
     namespace worker_io {
+        bool prefer_batched_submission() noexcept {
+            worker_uring* r = tl_worker_ring;
+            if (!r || r->sq_fatal || !detail::worker_uring_enabled() || detail::io_is_disabled())
+                return false;
+            auto* loc = get_loc();
+            return loc && !loc->local_tasks.empty();
+        }
         bool has_local_active_io(const executors_local* loc) noexcept {
             if (!loc || !loc->local_io || !loc->local_io->ring)
                 return false;
             worker_uring* r = loc->local_io->ring;
             return r->in_flight_count.load(std::memory_order_acquire) != 0 ||
                    r->remote_cancel_head.load(std::memory_order_acquire) != nullptr;
-        }
-
-        bool is_serving_worker(const executors_local* loc) noexcept {
-            return loc && loc->local_io && loc->local_io->serving;
         }
 
         bool set_serving(executors_local* loc, bool serving) noexcept {
@@ -824,6 +857,10 @@ namespace fast_task::io {
             if (!loc || !loc->local_io || !loc->local_io->ring)
                 return;
             worker_uring* r = loc->local_io->ring;
+            if (r->core.fixed_files.has_stale.load(std::memory_order_acquire)) {
+                interrupt_unsafe_region ir;
+                r->core.fixed_files.sweep_stale(&r->core.ring);
+            }
             if (r->remote_cancel_head.load(std::memory_order_acquire) != nullptr)
                 drain_remote_cancels(r);
             const bool local_empty = loc->local_tasks.empty();
@@ -850,9 +887,10 @@ namespace fast_task::io {
         }
 
         bool reap_local_io(executors_local* loc) noexcept {
-            if (!loc || !loc->local_io || !loc->local_io->ring)
+            worker_uring* r = (loc && loc->local_io && loc->local_io->ring) ? loc->local_io->ring : tl_worker_ring;
+            if (!r || !r->core.ring_initialized)
                 return false;
-            worker_uring* r = loc->local_io->ring;
+            const bool exiting = r->exiting.load(std::memory_order_acquire);
             drain_remote_cancels(r);
             {
                 interrupt_unsafe_region ir;
@@ -860,13 +898,13 @@ namespace fast_task::io {
                 (void)flush_sq_locked(r);
             }
             reaping_local_scope rs(loc);
-            bool progressed = drain_cqes(r, /*draining_for_exit=*/false);
+            bool progressed = drain_cqes(r, /*draining_for_exit=*/exiting);
             if (r->in_flight_count.load(std::memory_order_acquire) != 0) {
                 // DEFER_TASKRUN requires GETEVENTS to flush completed kernel task_work.
                 __kernel_timespec ts{0, progressed ? 0LL : 1000000LL};
                 io_uring_cqe* cqe = nullptr;
-                io_uring_submit_and_wait_timeout(&r->core.ring, &cqe, 1, &ts, nullptr);
-                if (drain_cqes(r, /*draining_for_exit=*/false))
+                (void)r->core.submit_and_wait_one(cqe, &ts);
+                if (drain_cqes(r, /*draining_for_exit=*/exiting))
                     progressed = true;
             }
             return progressed;
@@ -914,41 +952,55 @@ namespace fast_task::io {
 
             __kernel_timespec ts{};
             __kernel_timespec* ts_ptr = nullptr;
+            auto deadline = fast_task::time_point::max();
+            if (loc->local_timers && loc->local_timers->has_live()) {
+                const auto local_dl = loc->local_timers->next_deadline();
+                if (local_dl < deadline)
+                    deadline = local_dl;
+            }
             if (owns_driver) {
                 const bool timers_live = glob.timing.enabled.load(std::memory_order_acquire);
-                auto deadline = fast_task::time_point::max();
                 glob.driver.armed_deadline_ticks.store(UINT64_MAX, std::memory_order_seq_cst);
                 if (timers_live) {
                     const auto next_dl = glob.timing.wheel.next_deadline();
                     if (next_dl < deadline)
                         deadline = next_dl;
+                    const auto locals_dl = glob.timing.locals.earliest_deadline();
+                    if (locals_dl < deadline)
+                        deadline = locals_dl;
                 }
-                if (deadline != fast_task::time_point::max()) {
-                    const auto now = fast_task::clock::now();
-                    if (deadline <= now) {
-                        pool.io_park.remove(&waiter);
+            }
+            if (deadline != fast_task::time_point::max()) {
+                const auto now = fast_task::clock::now();
+                if (deadline <= now) {
+                    pool.io_park.remove(&waiter);
+                    if (loc->local_timers && loc->local_timers->has_live())
+                        (void)poll_local_timers(*loc);
+                    if (owns_driver) {
                         glob.driver.poll(loc);
                         driver_guard->unlock();
                         if (glob.driver.driver_needed())
                             glob.driver.handoff();
-                        return;
                     }
-                    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now).count();
-                    ts.tv_sec = ns / 1000000000LL;
-                    ts.tv_nsec = ns % 1000000000LL;
-                    ts_ptr = &ts;
-                    glob.driver.parked_deadline_ticks.store(glob.timing.wheel.to_ticks(deadline), std::memory_order_relaxed);
-                } else {
-                    glob.driver.parked_deadline_ticks.store(UINT64_MAX, std::memory_order_relaxed);
+                    return;
                 }
-
+                const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now).count();
+                ts.tv_sec = ns / 1000000000LL;
+                ts.tv_nsec = ns % 1000000000LL;
+                ts_ptr = &ts;
+                if (owns_driver)
+                    glob.driver.parked_deadline_ticks.store(glob.timing.wheel.to_ticks(deadline), std::memory_order_relaxed);
+            } else if (owns_driver) {
+                glob.driver.parked_deadline_ticks.store(UINT64_MAX, std::memory_order_relaxed);
+            }
+            if (owns_driver) {
                 if (io_reactor::has_shared_active_io() && !r->tier2_poll_armed) {
                     if (auto lease = detail::acquire_backend(detail::reactor_context(), false)) {
                         const int t2_fd = lease->pollable_fd();
                         if (t2_fd >= 0) {
                             interrupt_unsafe_region ir;
-                            r->core.arm_poll_fd_oneshot(t2_fd, detail::uring_core::TIER2_POLL_USER_DATA);
-                            r->tier2_poll_armed = true;
+                            if (r->core.arm_poll_fd_oneshot(t2_fd, detail::uring_core::TIER2_POLL_USER_DATA))
+                                r->tier2_poll_armed = true;
                         }
                     }
                 }
@@ -956,6 +1008,15 @@ namespace fast_task::io {
                 glob.driver.parked_wakeup_fd.store(r->core.wakeup_eventfd, std::memory_order_release);
                 glob.driver.parked_pool.store(loc->pool_index, std::memory_order_release);
                 glob.driver.parked.store(true, std::memory_order_release);
+            }
+
+            // Never sleep indefinitely if wake eventfd or Tier-2 poll failed to arm (A-13).
+            if (!r->core.wake_armed || (owns_driver && io_reactor::has_shared_active_io() && !r->tier2_poll_armed)) {
+                if (!ts_ptr || ts.tv_sec > 0 || ts.tv_nsec > 1000000LL) {
+                    ts.tv_sec = 0;
+                    ts.tv_nsec = 1000000LL;
+                    ts_ptr = &ts;
+                }
             }
 
             std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -971,7 +1032,7 @@ namespace fast_task::io {
             if (!abort_park) {
                 guard.release();
                 io_uring_cqe* cqe = nullptr;
-                (void)io_uring_submit_and_wait_timeout(&r->core.ring, &cqe, 1, ts_ptr, nullptr);
+                (void)r->core.submit_and_wait_one(cqe, ts_ptr);
                 guard.reacquire();
             }
 
@@ -988,13 +1049,16 @@ namespace fast_task::io {
                 reaping_local_scope rs(loc);
                 drain_cqes(r, /*draining_for_exit=*/false);
             }
+            if (loc->local_timers && loc->local_timers->has_live())
+                (void)poll_local_timers(*loc);
 
             if (owns_driver) {
                 const bool t2_fired = r->tier2_poll_fired;
                 r->tier2_poll_fired = false;
                 const bool timers_due = glob.timing.enabled.load(std::memory_order_acquire) &&
-                                        !glob.timing.wheel.empty() &&
-                                        glob.timing.wheel.next_deadline() <= fast_task::clock::now();
+                                        (!all_timing_wheels_empty()) &&
+                                        ((!glob.timing.wheel.empty() && glob.timing.wheel.next_deadline() <= fast_task::clock::now()) ||
+                                         glob.timing.locals.has_any_due(glob.timing.wheel.to_ticks(fast_task::clock::now())));
                 if (t2_fired || timers_due || io_reactor::has_ready_work())
                     glob.driver.poll(loc);
                 driver_guard->unlock();
@@ -1030,30 +1094,6 @@ namespace fast_task::io {
                     return true;
             }
             return false;
-        }
-
-        void bump_config_epoch() noexcept {
-            g_config_epoch.fetch_add(1, std::memory_order_acq_rel);
-        }
-
-        uint32_t current_config_epoch() noexcept {
-            return g_config_epoch.load(std::memory_order_acquire);
-        }
-
-        void teardown_if_stale(executors_local* loc) noexcept {
-            if (!loc || !loc->local_io)
-                return;
-            worker_io_state* st = loc->local_io;
-            const uint32_t cur = current_config_epoch();
-            if (st->observed_epoch != cur) {
-                if (st->ring) {
-                    if (st->ring->in_flight_count.load(std::memory_order_acquire) != 0)
-                        return; // Keep observed_epoch stale until ring drains (A-04).
-                    teardown_worker_ring(st);
-                }
-                st->observed_epoch = cur;
-                st->local_io_failed = false;
-            }
         }
     }
 }

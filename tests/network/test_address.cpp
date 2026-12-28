@@ -166,3 +166,13 @@ TEST_F(DnsTest, ResolveMultipleFromInsideTask) {
             EXPECT_TRUE(a.is_loopback());
     });
 }
+
+TEST_F(DnsTest, ResolveHostPortShortOverload) {
+    address single = address::resolve("127.0.0.1", 9191);
+    EXPECT_EQ(single.get_family(), address::family::ipv4);
+    EXPECT_EQ(single.port(), 9191u);
+
+    auto multi = address::resolve_multiple("127.0.0.1", 9192);
+    ASSERT_FALSE(multi.empty());
+    EXPECT_EQ(multi[0].port(), 9192u);
+}

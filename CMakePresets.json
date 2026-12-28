@@ -118,7 +118,10 @@
         {
             "name": "Win-Release",
             "displayName": "Win-Release",
-            "inherits": [ "Win-Basic", "Release" ]
+            "inherits": [ "Win-Basic", "Release" ],
+            "cacheVariables": {
+                "FAST_TASK_ENABLE_IPO": "ON"
+            }
         },
         {
             "name": "Win-RelWithDebInfo",
@@ -138,7 +141,10 @@
         {
             "name": "Linux-Release",
             "displayName": "Linux-Release",
-            "inherits": [ "Linux-Basic", "Release" ]
+            "inherits": [ "Linux-Basic", "Release" ],
+            "cacheVariables": {
+                "FAST_TASK_ENABLE_IPO": "ON"
+            }
         },
         {
             "name": "Win-Test",

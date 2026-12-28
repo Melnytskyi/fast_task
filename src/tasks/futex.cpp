@@ -420,6 +420,23 @@ namespace fast_task::futex {
         return false;
     }
 
+    inline bool is_stale_awake_node(const wait_node_t& item, uint64_t cur) noexcept {
+        return task_object::extract_awake_check(cur) != item.awake_check ||
+               (cur & static_cast<uint64_t>(task_object::state_f::awaked)) != 0 ||
+               (item.is_timed_wait && (cur & static_cast<uint64_t>(task_object::state_f::time_end)) != 0);
+    }
+
+    inline bool is_wait_node_cancelled(const task_object& wd, uint64_t cur) noexcept {
+        return (cur & static_cast<uint64_t>(task_object::state_f::cancellation_requested)) != 0 ||
+               task_object::extract_status(cur) == task_object::status_e::ended ||
+               is_task_timeout_expired(wd);
+    }
+
+    inline void notify_wait_node_native(wait_node_t* item, uint32_t wake_val) noexcept {
+        if ((item->native_wake.exchange(wake_val, std::memory_order_acq_rel) & 0x100u) != 0)
+            native_futex_wake(&item->native_wake, 1);
+    }
+
     wake_result wake_item_and_lock(wait_node_t* item) {
         if (item->waiter) {
             while (true) {
@@ -431,16 +448,11 @@ namespace fast_task::futex {
                     bool pre_claimed = false;
                     uint64_t cur = wd.control.load(std::memory_order_acquire);
                     for (;;) {
-                        if (task_object::extract_awake_check(cur) != item->awake_check ||
-                            (cur & static_cast<uint64_t>(task_object::state_f::awaked)) != 0 ||
-                            (item->is_timed_wait && (cur & static_cast<uint64_t>(task_object::state_f::time_end)) != 0)) {
+                        if (is_stale_awake_node(*item, cur)) {
                             skipped = true;
                             break;
                         }
-                        const bool cancelled = (cur & static_cast<uint64_t>(task_object::state_f::cancellation_requested)) != 0 ||
-                                               task_object::extract_status(cur) == task_object::status_e::ended ||
-                                               is_task_timeout_expired(wd);
-                        if (cancelled) {
+                        if (is_wait_node_cancelled(wd, cur)) {
                             if (task_object::extract_status(cur) == task_object::status_e::ended) {
                                 skipped = true;
                                 should_transfer = false;
@@ -503,10 +515,7 @@ namespace fast_task::futex {
                     }
                 } else {
                     const uint64_t cur = wd.control.load(std::memory_order_acquire);
-                    const bool cancelled = (cur & static_cast<uint64_t>(task_object::state_f::cancellation_requested)) != 0 ||
-                                           task_object::extract_status(cur) == task_object::status_e::ended ||
-                                           is_task_timeout_expired(wd);
-                    if (cancelled) {
+                    if (is_wait_node_cancelled(wd, cur)) {
                         if (task_object::extract_status(cur) != task_object::status_e::ended)
                             should_transfer = true;
                         skipped = true;
@@ -516,8 +525,7 @@ namespace fast_task::futex {
                     }
                 }
                 if (should_transfer || skipped) {
-                    if ((item->native_wake.exchange(1, std::memory_order_acq_rel) & 0x100u) != 0)
-                        native_futex_wake(&item->native_wake, 1);
+                    notify_wait_node_native(item, 1);
                     if (should_transfer)
                         transfer_task(std::move(waiter));
                     return skipped ? wake_result::skipped : wake_result::woken;
@@ -527,8 +535,7 @@ namespace fast_task::futex {
                 std::unique_lock guard(bucket.lock);
                 if (!item->check_callback || !item->check_callback(item->wait_address, item->check_data)) {
                     make_wait(bucket, item);
-                    if ((item->native_wake.exchange(2, std::memory_order_acq_rel) & 0x100u) != 0)
-                        native_futex_wake(&item->native_wake, 1);
+                    notify_wait_node_native(item, 2);
                     return wake_result::requeued;
                 }
             }
@@ -538,8 +545,7 @@ namespace fast_task::futex {
                 std::unique_lock guard(bucket.lock);
                 if (!item->check_callback || !item->check_callback(item->wait_address, item->check_data)) {
                     make_wait(bucket, item);
-                    if ((item->native_wake.exchange(2, std::memory_order_acq_rel) & 0x100u) != 0)
-                        native_futex_wake(&item->native_wake, 1);
+                    notify_wait_node_native(item, 2);
                     return wake_result::requeued;
                 }
             }
@@ -561,9 +567,7 @@ namespace fast_task::futex {
             if (item->needs_awake_check) {
                 uint64_t cur = wd.control.load(std::memory_order_acquire);
                 for (;;) {
-                    if (task_object::extract_awake_check(cur) != item->awake_check ||
-                        (cur & static_cast<uint64_t>(task_object::state_f::awaked)) != 0 ||
-                        (item->is_timed_wait && (cur & static_cast<uint64_t>(task_object::state_f::time_end)) != 0)) {
+                    if (is_stale_awake_node(*item, cur)) {
                         skipped = true;
                         break;
                     }
@@ -576,8 +580,7 @@ namespace fast_task::futex {
             } else {
                 should_transfer = true;
             }
-            if ((item->native_wake.exchange(1, std::memory_order_acq_rel) & 0x100u) != 0)
-                native_futex_wake(&item->native_wake, 1);
+            notify_wait_node_native(item, 1);
             if (should_transfer)
                 transfer_task(std::move(waiter));
             return skipped ? wake_result::skipped : wake_result::woken;

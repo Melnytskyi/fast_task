@@ -13,6 +13,7 @@
 #include <tasks/core/runtime/debug_objects.hpp>
 #include <tasks/core/runtime/runtime.hpp>
 #include <tasks/core/runtime/thread_identity.hpp>
+#include <tasks/util/cpu_relax.hpp>
 #include <tasks/util/hashed_timing_wheel.hpp>
 
 namespace fast_task::this_task {
@@ -93,7 +94,16 @@ namespace fast_task::this_task {
         {
             bool was_created = false;
             uint64_t cur = target_data.control.load(std::memory_order_acquire);
+            unsigned mig_spins = 0;
             for (;;) {
+                if ((cur & task_object::ctrl_pool_migrating_bit) != 0) {
+                    spin_backoff(mig_spins);
+                    cur = target_data.control.load(std::memory_order_acquire);
+                    continue;
+                }
+                if ((cur & task_object::ctrl_pool_assigned_bit) != 0 &&
+                    task_object::extract_pool_slot(cur) != loc->owner_pool->slot_token())
+                    return false;
                 const auto st = task_object::extract_status(cur);
                 const bool restartable = (cur & static_cast<uint64_t>(task_object::state_f::is_restartable)) != 0;
                 if (!(st == task_object::status_e::created || (st == task_object::status_e::suspended && restartable)))
