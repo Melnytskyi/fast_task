@@ -220,6 +220,9 @@
             "name": "Win-Test",
             "configurePreset": "Win-Test",
             "configuration": "Debug",
+            "execution": {
+                "timeout": 30
+            },
             "output": {
                 "outputOnFailure": true
             }
@@ -228,6 +231,9 @@
             "name": "Linux-Test",
             "configurePreset": "Linux-Test",
             "configuration": "Debug",
+            "execution": {
+                "timeout": 30
+            },
             "output": {
                 "outputOnFailure": true
             }
@@ -236,6 +242,9 @@
             "name": "Win-Test-Rel",
             "configurePreset": "Win-Test-Rel",
             "configuration": "RelWithDebInfo",
+            "execution": {
+                "timeout": 30
+            },
             "output": {
                 "outputOnFailure": true
             }
@@ -244,6 +253,9 @@
             "name": "Linux-Test-Rel",
             "configurePreset": "Linux-Test-Rel",
             "configuration": "RelWithDebInfo",
+            "execution": {
+                "timeout": 30
+            },
             "output": {
                 "outputOnFailure": true
             }

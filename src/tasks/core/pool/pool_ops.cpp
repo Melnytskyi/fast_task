@@ -1577,7 +1577,6 @@ namespace fast_task {
                 if (io::worker_io::has_local_active_io(loc)) {
                     const bool claim_driver = (D == driver_mode::enabled) && loc && loc->driver_polling_enabled && glob.driver.driver_needed();
                     io::worker_io::park_local_io(pool, loc, guard, claim_driver);
-                    check_stw();
                     continue;
                 }
                 if constexpr (D == driver_mode::enabled) {
@@ -1609,7 +1608,6 @@ namespace fast_task {
                             driver_guard.unlock();
                             std::atomic_thread_fence(std::memory_order_seq_cst);
                         }
-                        check_stw();
                         continue;
                     }
                 } else {
@@ -1634,7 +1632,6 @@ namespace fast_task {
                     fast_task::time_point::max()
                 );
                 guard.reacquire();
-                check_stw();
             }
         }
 
@@ -1745,7 +1742,6 @@ namespace fast_task {
             auto& pool = storage_as<storage_t>(base);
 
             stw_active_guard guard(glob.stw, loc.stw);
-            check_stw();
 
             struct serving_scope_guard {
                 executors_local& loc;
@@ -2141,12 +2137,10 @@ namespace fast_task {
     }
 
     FT_API_LOCAL worker_pool_storage* construct_pool_storage(void* buffer, const scheduler::worker_pool_options& options) {
-        validate_options(options);
         return make_pool_storage_for<false>(buffer, options);
     }
 
     FT_API_LOCAL worker_pool_storage* construct_global_pool_storage(void* buffer, const scheduler::worker_pool_options& options) {
-        validate_options(options);
         return make_pool_storage_for<true>(buffer, options);
     }
 

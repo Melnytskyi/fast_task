@@ -4,14 +4,13 @@
 // (See accompanying file LICENSE or copy at
 // http://www.boost.org/LICENSE_1_0.txt)
 
-#include <cassert>
-#include <fast_task/internal/contract.hpp>
+#include "sync_destroy_check.hpp"
 #include <fast_task/internal/futex.hpp>
+#include <fast_task/interrupt.hpp>
 #include <fast_task/task.hpp>
 #include <tasks/core/execution/task_access.hpp>
 #include <tasks/core/runtime/debug_objects.hpp>
 #include <tasks/core/runtime/thread_identity.hpp>
-#include <tasks/util/log.hpp>
 
 namespace fast_task {
     constexpr size_t LIM_COUNT_MASK = ~native_thread_data;
@@ -60,25 +59,23 @@ namespace fast_task {
 
     limiter::~limiter() {
         FT_DEBUG_ONLY(unregister_object(this));
+        sync_detail::check_destroyed_waited(
+            values.state,
+            (values.state.load(std::memory_order_relaxed) & LIM_HAS_WAITER) != 0,
+            "fast_task::limiter destroyed while waited",
+            "Tried to destroy waited limiter"
+        );
 #if FT_HARDENING_LEVEL >= FT_HARDENING_FAST
-    #if FT_HARDENING_LEVEL >= FT_HARDENING_DEBUG
-        if (futex::has_waiters(&values.state)) {
-    #else
-        if ((values.state.load(std::memory_order_relaxed) & LIM_HAS_WAITER) != 0 && futex::has_waiters(&values.state)) {
-    #endif
-            fast_task::detail::log_emit(fast_task::log_level::error, "sync", "fast_task::limiter destroyed while waited");
-            assert(false && "Tried to destroy waited limiter");
-            std::terminate();
-        }
         bool has_holders = false;
         {
             fast_task::lock_guard guard(values.lock_check_lock);
             has_holders = values.lock_check.count > 0;
         }
-        if (has_holders || (values.state.load(std::memory_order_relaxed) & LIM_COUNT_MASK) < values.max_threshold.load(std::memory_order_relaxed)) {
-            fast_task::detail::log_emit(fast_task::log_level::error, "sync", "fast_task::limiter destroyed while locked");
-            assert(false && "Tried to destroy locked limiter");
-        }
+        sync_detail::check_destroyed_locked(
+            has_holders || (values.state.load(std::memory_order_relaxed) & LIM_COUNT_MASK) < values.max_threshold.load(std::memory_order_relaxed),
+            "fast_task::limiter destroyed while locked",
+            "Tried to destroy locked limiter"
+        );
 #endif
     }
 

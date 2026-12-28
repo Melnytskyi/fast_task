@@ -22,7 +22,6 @@ namespace fast_task::io {
         std::atomic<io_backend*> backend{nullptr};
         // Tier-2 (shared ring / epoll / IOCP / file_pool) ops.
         std::atomic<uint64_t> active_ops{0};
-        std::atomic<uint64_t> shared_active_ops{0};
         // Tier-2 active completion callbacks (checked by driver_needed()).
         std::atomic<uint32_t> active_callbacks{0};
         // Tier-1 (worker_uring) active-ring token count: incremented on 0->1, decremented on 1->0.

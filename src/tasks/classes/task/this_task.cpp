@@ -18,14 +18,16 @@
 
 namespace fast_task::this_task {
     size_t get_id() noexcept {
-        if (get_loc() && get_loc()->is_task_thread)
-            return get_loc()->curr_task.get_id();
+        auto* loc = get_loc();
+        if (loc && loc->is_task_thread)
+            return loc->curr_task.get_id();
         else
             return ((size_t)_thread_id() & native_thread_mask) | native_thread_flag;
     }
 
     bool is_task() noexcept {
-        return get_loc() && get_loc()->is_task_thread;
+        auto* loc = get_loc();
+        return loc && loc->is_task_thread;
     }
 
     void check_cancellation() {

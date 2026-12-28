@@ -19,12 +19,4 @@
     #define FT_HARDENING_LEVEL FT_HARDENING_FAST
 #endif
 
-#define FT_CONTRACT_CHECK(cond, msg) \
-    do {                             \
-        if (!(cond)) [[unlikely]] {  \
-            assert(false && (msg));  \
-            std::abort();            \
-        }                            \
-    } while (0)
-
 #endif /* FAST_TASK_INTERNAL_CONTRACT */

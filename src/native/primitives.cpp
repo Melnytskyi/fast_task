@@ -13,6 +13,44 @@
 #include <errno.h>
 #include <exception>
 
+namespace fast_task::native {
+    struct condition_variable::recursive_cv_wait_guard {
+        recursive_mutex& m;
+        unsigned long self;
+        recursive_mutex::relock_state state;
+
+        explicit recursive_cv_wait_guard(recursive_mutex& rm)
+            : m(rm), self(this_thread::get_id()._id), state(rm.relock_begin()) {
+            m.count = 0;
+            m.owner.store(0, std::memory_order_release);
+        }
+
+        ~recursive_cv_wait_guard() {
+            m.owner.store(self, std::memory_order_release);
+            m.relock_end(state);
+        }
+    };
+
+    namespace {
+#ifndef _WIN32
+        inline bool check_pthread_destroy_error(int res, const char* type_name) noexcept {
+            if (res == EBUSY || res == EINVAL) {
+                fast_task::detail::log_printf(
+                    fast_task::log_level::error,
+                    "native",
+                    "native::%s destroyed in invalid state (err=%d); leaking handle to avoid UAF",
+                    type_name,
+                    res
+                );
+                assert(false && "Thread tried to destroy locked or invalid native primitive");
+                return true;
+            }
+            return false;
+        }
+#endif
+    }
+}
+
 #ifdef _WIN32
     #ifndef NOMINMAX
         #define NOMINMAX
@@ -107,6 +145,7 @@ static bool condvar_monotonic() noexcept {
 #endif
 
 namespace fast_task::native {
+
 #ifdef _WIN32
     static cv_status win32_wait_until_srw(void* cond_ptr, void* srw_ptr, fast_task::time_point time) {
         if (fast_task::is_no_deadline(time))
@@ -294,23 +333,6 @@ namespace fast_task::native {
     }
 
     void condition_variable::wait(recursive_mutex& mtx) {
-        struct FT_API_LOCAL recursive_cv_wait_guard {
-            recursive_mutex& m;
-            unsigned long self;
-            recursive_mutex::relock_state state;
-
-            explicit recursive_cv_wait_guard(recursive_mutex& rm)
-                : m(rm), self(this_thread::get_id()._id), state(rm.relock_begin()) {
-                m.count = 0;
-                m.owner.store(0, std::memory_order_release);
-            }
-
-            ~recursive_cv_wait_guard() {
-                m.owner.store(self, std::memory_order_release);
-                m.relock_end(state);
-            }
-        };
-
         interrupt_unsafe_region region;
         recursive_cv_wait_guard guard(mtx);
         // SleepConditionVariableSRW atomically releases and reacquires actual_mutex._mutex.
@@ -323,23 +345,6 @@ namespace fast_task::native {
     }
 
     cv_status condition_variable::wait_until(recursive_mutex& mtx, fast_task::time_point time) {
-        struct FT_API_LOCAL recursive_cv_wait_guard {
-            recursive_mutex& m;
-            unsigned long self;
-            recursive_mutex::relock_state state;
-
-            explicit recursive_cv_wait_guard(recursive_mutex& rm)
-                : m(rm), self(this_thread::get_id()._id), state(rm.relock_begin()) {
-                m.count = 0;
-                m.owner.store(0, std::memory_order_release);
-            }
-
-            ~recursive_cv_wait_guard() {
-                m.owner.store(self, std::memory_order_release);
-                m.relock_end(state);
-            }
-        };
-
         recursive_cv_wait_guard guard(mtx);
         return win32_wait_until_srw(&_cond, &mtx.actual_mutex._mutex, time);
     }
@@ -352,17 +357,8 @@ namespace fast_task::native {
 
     mutex::~mutex() noexcept {
         interrupt_unsafe_region region;
-        int res = pthread_mutex_destroy(_mutex);
-        if (res == EBUSY || res == EINVAL) {
-            fast_task::detail::log_printf(
-                fast_task::log_level::error,
-                "native",
-                "native::mutex destroyed in invalid state (err=%d); leaking handle to avoid UAF",
-                res
-            );
-            assert(false && "Thread tried to destroy locked or invalid mutex");
+        if (check_pthread_destroy_error(pthread_mutex_destroy(_mutex), "mutex"))
             return;
-        }
         delete _mutex;
     }
 
@@ -405,17 +401,8 @@ namespace fast_task::native {
 
     rw_mutex::~rw_mutex() noexcept {
         interrupt_unsafe_region region;
-        int res = pthread_rwlock_destroy(_mutex);
-        if (res == EBUSY || res == EINVAL) {
-            fast_task::detail::log_printf(
-                fast_task::log_level::error,
-                "native",
-                "native::rw_mutex destroyed in invalid state (err=%d); leaking handle to avoid UAF",
-                res
-            );
-            assert(false && "Thread tried to destroy locked or invalid rw_mutex");
+        if (check_pthread_destroy_error(pthread_rwlock_destroy(_mutex), "rw_mutex"))
             return;
-        }
         delete _mutex;
     }
 
@@ -493,17 +480,8 @@ namespace fast_task::native {
 
     timed_mutex::~timed_mutex() noexcept {
         interrupt_unsafe_region region;
-        int res = pthread_mutex_destroy(_mutex);
-        if (res == EBUSY || res == EINVAL) {
-            fast_task::detail::log_printf(
-                fast_task::log_level::error,
-                "native",
-                "native::timed_mutex destroyed in invalid state (err=%d); leaking handle to avoid UAF",
-                res
-            );
-            assert(false && "Thread tried to destroy locked or invalid timed_mutex");
+        if (check_pthread_destroy_error(pthread_mutex_destroy(_mutex), "timed_mutex"))
             return;
-        }
         delete _mutex;
     }
 
@@ -593,17 +571,8 @@ namespace fast_task::native {
 
     condition_variable::~condition_variable() noexcept {
         interrupt_unsafe_region region;
-        int res = pthread_cond_destroy(_cond);
-        if (res == EBUSY || res == EINVAL) {
-            fast_task::detail::log_printf(
-                fast_task::log_level::error,
-                "native",
-                "native::condition_variable destroyed in invalid state (err=%d); leaking handle to avoid UAF",
-                res
-            );
-            assert(false && "Thread tried to destroy waited or invalid condition_variable");
+        if (check_pthread_destroy_error(pthread_cond_destroy(_cond), "condition_variable"))
             return;
-        }
         delete _cond;
     }
 
@@ -660,23 +629,6 @@ namespace fast_task::native {
     }
 
     void condition_variable::wait(recursive_mutex& mtx) {
-        struct FT_API_LOCAL recursive_cv_wait_guard {
-            recursive_mutex& m;
-            unsigned long self;
-            recursive_mutex::relock_state state;
-
-            explicit recursive_cv_wait_guard(recursive_mutex& rm)
-                : m(rm), self(this_thread::get_id()._id), state(rm.relock_begin()) {
-                m.count = 0;
-                m.owner.store(0, std::memory_order_release);
-            }
-
-            ~recursive_cv_wait_guard() {
-                m.owner.store(self, std::memory_order_release);
-                m.relock_end(state);
-            }
-        };
-
         interrupt_unsafe_region region;
         recursive_cv_wait_guard guard(mtx);
         int err = pthread_cond_wait(_cond, mtx.actual_mutex._mutex);
@@ -689,23 +641,6 @@ namespace fast_task::native {
     }
 
     cv_status condition_variable::wait_until(recursive_mutex& mtx, fast_task::time_point time) {
-        struct FT_API_LOCAL recursive_cv_wait_guard {
-            recursive_mutex& m;
-            unsigned long self;
-            recursive_mutex::relock_state state;
-
-            explicit recursive_cv_wait_guard(recursive_mutex& rm)
-                : m(rm), self(this_thread::get_id()._id), state(rm.relock_begin()) {
-                m.count = 0;
-                m.owner.store(0, std::memory_order_release);
-            }
-
-            ~recursive_cv_wait_guard() {
-                m.owner.store(self, std::memory_order_release);
-                m.relock_end(state);
-            }
-        };
-
         interrupt_unsafe_region region;
         recursive_cv_wait_guard guard(mtx);
         if (fast_task::is_no_deadline(time))

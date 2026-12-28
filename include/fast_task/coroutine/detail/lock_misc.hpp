@@ -7,7 +7,6 @@
 #ifndef FAST_TASK_INCLUDE_COROUTINE_DETAIL_LOCK_MISC
 #define FAST_TASK_INCLUDE_COROUTINE_DETAIL_LOCK_MISC
 #include "../../task/scheduler.hpp"
-#include <chrono>
 
 namespace fast_task::detail {
     template <class T>

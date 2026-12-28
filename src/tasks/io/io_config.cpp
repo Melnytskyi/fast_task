@@ -252,27 +252,6 @@ namespace fast_task::io {
                 publish_config_atomics(next, dedicated, worker_uring_on, submit_batch, /*mark_initialized=*/true);
                 return configure_result::ok;
             }
-
-#if FT_HAS_IO_URING
-            bool probe_io_uring(const scheduler::io::backend::io_uring& cfg) noexcept {
-                struct io_uring ring{};
-                struct io_uring_params params{};
-                unsigned int sqpoll_flag = 0;
-    #ifdef IORING_SETUP_SQPOLL
-                if (cfg.enable_sqpoll) {
-                    sqpoll_flag = IORING_SETUP_SQPOLL;
-                    params.sq_thread_idle = cfg.sqpoll_idle_ms;
-                }
-    #endif
-                params.flags = sqpoll_flag;
-                const uint32_t entries = cfg.adaptive_ring_sizing ? 32u : cfg.shared_entries;
-                const int ret = io_uring_queue_init_params(entries, &ring, &params);
-                if (ret < 0)
-                    return false;
-                io_uring_queue_exit(&ring);
-                return true;
-            }
-#endif
         }
 
         io_runtime_config snapshot_io_config() noexcept {
@@ -351,9 +330,6 @@ namespace fast_task::scheduler::io {
     #if !FT_HAS_IO_URING
         return configure_result::unsupported_backend;
     #else
-        if (!fast_task::io::detail::probe_io_uring(config))
-            return configure_result::unsupported_backend;
-
         fast_task::io::io_runtime_config next{};
         next.kind = fast_task::io::active_backend_kind::io_uring;
         next.uring = config;

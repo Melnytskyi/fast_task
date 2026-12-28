@@ -51,7 +51,6 @@ namespace fast_task::io {
                 delete b;
             }
             ctx.active_ops.store(0, std::memory_order_release);
-            ctx.shared_active_ops.store(0, std::memory_order_release);
             ctx.active_worker_rings.store(0, std::memory_order_release);
             ctx.pending_tl_batches.store(0, std::memory_order_release);
             ctx.pending_remote_cancels.store(0, std::memory_order_release);
@@ -197,19 +196,15 @@ namespace fast_task::io {
         }
 
         void on_io_op_started() noexcept {
-            glob.io.shared_active_ops.fetch_add(1, std::memory_order_acq_rel);
             glob.io.active_ops.fetch_add(1, std::memory_order_acq_rel);
         }
 
         void on_io_op_started_batch(uint64_t count) noexcept {
-            if (count != 0) {
-                glob.io.shared_active_ops.fetch_add(count, std::memory_order_acq_rel);
+            if (count != 0)
                 glob.io.active_ops.fetch_add(count, std::memory_order_acq_rel);
-            }
         }
 
         void on_io_op_finished() noexcept {
-            glob.io.shared_active_ops.fetch_sub(1, std::memory_order_acq_rel);
             if (glob.io.active_ops.fetch_sub(1, std::memory_order_acq_rel) == 1) {
                 std::atomic_thread_fence(std::memory_order_seq_cst);
                 if (!io_reactor::has_active_or_pending_io() && !io_reactor::has_active_callbacks())
@@ -220,7 +215,6 @@ namespace fast_task::io {
         void on_io_op_finished_batch(uint64_t count) noexcept {
             if (count == 0)
                 return;
-            glob.io.shared_active_ops.fetch_sub(count, std::memory_order_acq_rel);
             if (glob.io.active_ops.fetch_sub(count, std::memory_order_acq_rel) == count) {
                 std::atomic_thread_fence(std::memory_order_seq_cst);
                 if (!io_reactor::has_active_or_pending_io() && !io_reactor::has_active_callbacks())
@@ -321,7 +315,7 @@ namespace fast_task::io {
     bool io_reactor::has_shared_active_io() noexcept {
         if (glob.io.stopped.load(std::memory_order_acquire))
             return false;
-        return glob.io.shared_active_ops.load(std::memory_order_acquire) != 0;
+        return glob.io.active_ops.load(std::memory_order_acquire) != 0;
     }
 
     bool io_reactor::has_active_callbacks() noexcept {

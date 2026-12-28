@@ -86,11 +86,7 @@ namespace fast_task {
             if (!loc->local_timers)
                 loc->local_timers = glob.timing.locals.acquire(glob.timing.wheel.epoch());
             if (loc->local_timers && loc->local_timers->try_arm(node, tick, payload)) {
-                if (glob.driver.parked.load(std::memory_order_acquire)) {
-                    const uint64_t parked_ticks = glob.driver.parked_deadline_ticks.load(std::memory_order_relaxed);
-                    if (tick < parked_ticks)
-                        notify_driver_of_timer(tick);
-                }
+                notify_driver_of_timer(tick);
                 return true;
             }
         }

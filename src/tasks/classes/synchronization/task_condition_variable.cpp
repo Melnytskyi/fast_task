@@ -4,7 +4,7 @@
 // (See accompanying file LICENSE or copy at
 // http://www.boost.org/LICENSE_1_0.txt)
 
-#include <fast_task/internal/contract.hpp>
+#include "sync_destroy_check.hpp"
 #include <fast_task/internal/futex.hpp>
 #include <fast_task/internal/task_object.hpp>
 #include <fast_task/task.hpp>
@@ -27,17 +27,12 @@ namespace fast_task {
 
     condition_variable::~condition_variable() {
         FT_DEBUG_ONLY(unregister_object(this));
-#if FT_HARDENING_LEVEL >= FT_HARDENING_FAST
-    #if FT_HARDENING_LEVEL >= FT_HARDENING_DEBUG
-        if (futex::has_waiters(&address)) {
-    #else
-        if (address.load(std::memory_order_relaxed) && futex::has_waiters(&address)) {
-    #endif
-            fast_task::detail::log_emit(fast_task::log_level::error, "sync", "fast_task::condition_variable destroyed while waited");
-            assert(false && "Condition_variable destroyed while waited");
-            std::terminate();
-        }
-#endif
+        sync_detail::check_destroyed_waited(
+            address,
+            address.load(std::memory_order_relaxed) != 0,
+            "fast_task::condition_variable destroyed while waited",
+            "Condition_variable destroyed while waited"
+        );
     }
 
     namespace {
@@ -141,12 +136,12 @@ namespace fast_task {
                 cb->on_start_override.store(nullptr, std::memory_order_release);
                 auto* on_start = cb->vtable->on_start;
                 void* user_data = cb->user_data();
-                delete this;
+                pool_delete_medium(this);
                 on_start(user_data);
             }
 
             virtual void on_destruct(to_start_override* self) override {
-                delete self;
+                pool_delete_medium(static_cast<cv_start_callback*>(self));
             }
 
             virtual ~cv_start_callback() = default;
@@ -154,23 +149,13 @@ namespace fast_task {
 
         void register_cv_callback(std::atomic_uint8_t& address, const task& task) {
             auto& td = get_data(task);
-            {
-                const uint64_t cur = td.control.load(std::memory_order_acquire);
-                const auto st = task_object::extract_status(cur);
-                if (st == task_object::status_e::running ||
-                    st == task_object::status_e::ended ||
-                    st == task_object::status_e::cancelling)
-                    throw std::runtime_error("Task is running or completed and cannot be registered");
-                if (st == task_object::status_e::scheduled)
-                    throw std::runtime_error("Task is already in the scheduler queue");
-                if (!td.vtable || !td.vtable->on_start)
-                    throw std::logic_error("condition_variable::callback requires the on_start callback to be set");
-            }
+            if (!td.vtable || !td.vtable->on_start)
+                throw std::logic_error("condition_variable::callback requires the on_start callback to be set");
 
-            auto* res = new cv_start_callback();
+            auto* res = pool_new_medium<cv_start_callback>();
             to_start_override* expected_ov = nullptr;
             if (!td.on_start_override.compare_exchange_strong(expected_ov, res, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                delete res;
+                pool_delete_medium(res);
                 throw std::logic_error("condition_variable::callback requires the on_start_override variable to be unset");
             }
 
@@ -178,11 +163,11 @@ namespace fast_task {
             switch (task_schedule_for_wait(td, was_created)) {
             case task_schedule_state::running_or_ended:
                 td.on_start_override.store(nullptr, std::memory_order_release);
-                delete res;
+                pool_delete_medium(res);
                 throw std::runtime_error("Task is running or completed and cannot be registered");
             case task_schedule_state::already_scheduled:
                 td.on_start_override.store(nullptr, std::memory_order_release);
-                delete res;
+                pool_delete_medium(res);
                 throw std::runtime_error("Task is already in the scheduler queue");
             case task_schedule_state::scheduled:
             case task_schedule_state::cancelled:
@@ -191,7 +176,7 @@ namespace fast_task {
             futex::enter_wait_on_address(
                 task,
                 &address,
-                [](void* addr, void*) { reinterpret_cast<std::atomic_uint8_t*>(addr)->store(HAS_WAITERS, std::memory_order_release); return false; },
+                &cv_never_ready,
                 res->state
             );
         }
@@ -261,16 +246,11 @@ namespace fast_task {
         futex::enter_unlock_and_wait(
             task,
             &address,
-            [](void* address) { reinterpret_cast<std::atomic_uint8_t*>(address)->store(HAS_WAITERS, std::memory_order_release); },
-            [](void*, void*) { return false; },
+            &cv_mark_waiters,
+            &cv_never_ready,
             &mut,
-            [](void* mut_, bool more_present) { reinterpret_cast<fast_task::mutex*>(mut_)->set_unlocked(more_present); return true; },
-            [](void* mut_, bool mark_request) {
-                auto* m = reinterpret_cast<fast_task::mutex*>(mut_);
-                if (mark_request)
-                    m->mark_has_wait();
-                return !m->is_locked();
-            },
+            &unlock_mutex_cb,
+            &recheck_mutex_cb,
             st
         );
         return false;
@@ -292,16 +272,11 @@ namespace fast_task {
         bool immediate = futex::enter_unlock_and_wait_until(
             task,
             &address,
-            [](void* address) { reinterpret_cast<std::atomic_uint8_t*>(address)->store(HAS_WAITERS, std::memory_order_release); },
-            [](void*, void*) { return false; },
+            &cv_mark_waiters,
+            &cv_never_ready,
             &mut,
-            [](void* mut_, bool more_present) { reinterpret_cast<fast_task::mutex*>(mut_)->set_unlocked(more_present); return true; },
-            [](void* mut_, bool mark_request) {
-                auto* m = reinterpret_cast<fast_task::mutex*>(mut_);
-                if (mark_request)
-                    m->mark_has_wait();
-                return !m->is_locked();
-            },
+            &unlock_mutex_cb,
+            &recheck_mutex_cb,
             st,
             time_point
         );

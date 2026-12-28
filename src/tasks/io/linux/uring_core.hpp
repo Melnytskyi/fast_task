@@ -141,11 +141,8 @@ namespace fast_task::io::detail {
         size_t submit_cancel_batch_sqes(void* const* cancel_batch, size_t cancel_count, bool& out_stalled) noexcept;
         void mark_cancel_batch_sent(io_request* const* cancel_reqs, size_t cancel_count, size_t sent) noexcept;
 
-        void prep_cancel_sqe(void* target_user_data) noexcept;
         io_request* pop_in_ring_head() noexcept;
     };
-
-    bool is_regular_file_opcode(operations op) noexcept;
 }
 
 #endif /* FT_ENABLE_IO_URING */

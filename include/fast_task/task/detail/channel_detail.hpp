@@ -11,7 +11,6 @@
 #include "../../clock.hpp"
 #include "../../internal/futex.hpp"
 #include "../../native/spin_lock.hpp"
-#include "../condition_variable.hpp"
 #include "../enter_state.hpp"
 #include "../task.hpp"
 namespace fast_task {
@@ -971,8 +970,9 @@ namespace fast_task {
         };
 
         // =========================================================================
-        // Unbounded channel: Chunked 64-slot block queue (spin_lock fast path for
-        // nothrow-movable types, fast_task::mutex fallback for potentially-throwing types)
+        // Unbounded channel: Chunked 64-slot block queue using native::spin_lock
+        // (fast_task::mutex cannot be locked from stackless task_coro or under a
+        // futex bucket lock without risking deadlock/illegal swapCtx).
         // + futex parking on empty + enter_recv for foreign coroutines.
         // =========================================================================
         template <class T, bool FastSpin>

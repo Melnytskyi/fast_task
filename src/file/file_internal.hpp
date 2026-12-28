@@ -23,26 +23,6 @@ namespace fast_task::file {
     namespace internal {
         [[noreturn]] void io_error_to_exception(io_errors error);
 
-        // --- File_ (pooled eager async op) platform bridge ---
-        void file_op_add_ref(File_* f) noexcept;
-        void file_op_release_ref(File_* f) noexcept;
-        void file_op_cancel(File_* f) noexcept;
-        void file_op_cancel_and_drain(File_* f) noexcept;
-        bool file_op_owns_buffer(const File_* f) noexcept;
-        bool file_op_is_done(const File_* f) noexcept;
-        io_errors file_op_get_error_raw(const File_* f) noexcept;
-        uint32_t file_op_bytes_transferred(const File_* f) noexcept;
-        std::vector<uint8_t> file_op_take_buffer(File_* f);
-        std::vector<uint8_t> file_op_copy_buffer(const File_* f);
-        bool file_op_enter_wait(File_* f, const task& t, enter_state& state) noexcept;
-        bool file_op_enter_wait_until(File_* f, const task& t, enter_state& state, fast_task::time_point tp) noexcept;
-        bool file_op_enter_cancel(File_* f, const task& t, enter_state& state) noexcept;
-
-        using file_done_fn = void (*)(File_*, void*) noexcept;
-        void file_op_set_on_done(File_* f, file_done_fn cb, void* ctx) noexcept;
-        void* file_op_take_on_done_ctx(File_* f) noexcept;
-        void file_op_start(File_* f, bool allow_batch = true, bool already_begun = false);
-
         // --- Pooled direct-completion future helpers ---
         template <typename T>
         struct file_future_slot {

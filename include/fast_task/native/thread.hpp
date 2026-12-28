@@ -98,6 +98,11 @@ namespace fast_task::native {
         }
 
         template <class F, class... Args>
+        thread(cpu_affinity affinity, stack_size size, F&& f, Args&&... args) {
+            start(size._size, false, &affinity, std::forward<F>(f), std::forward<Args>(args)...);
+        }
+
+        template <class F, class... Args>
             requires(!std::is_same_v<std::remove_cvref_t<F>, cpu_affinity> && !std::is_same_v<std::remove_cvref_t<F>, stack_size> && !std::is_same_v<std::remove_cvref_t<F>, reserved_stack_size> && !std::is_same_v<std::remove_cvref_t<F>, thread>)
         thread(F&& f, Args&&... args) {
             start(0, false, nullptr, std::forward<F>(f), std::forward<Args>(args)...);

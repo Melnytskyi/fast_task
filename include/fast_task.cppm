@@ -119,7 +119,6 @@ export namespace fast_task {
 
     using ::fast_task::interrupt_unsafe_region;
 
-    using ::fast_task::base_coro_handle;
     using ::fast_task::enter_state;
     using ::fast_task::task_promise;
     using ::fast_task::task_promise_base;

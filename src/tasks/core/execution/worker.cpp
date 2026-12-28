@@ -55,16 +55,6 @@ namespace fast_task {
         return current_available_quantum > std::chrono::nanoseconds(0) ? current_available_quantum : std::chrono::nanoseconds(0);
     }
 
-    std::chrono::nanoseconds peek_quantum(task_priority priority, std::chrono::nanoseconds current_available_quantum) {
-        if (priority == task_priority::semi_realtime)
-            return std::chrono::nanoseconds::zero();
-
-        current_available_quantum += priority_quantum_basic[(size_t)priority];
-        if (current_available_quantum > priority_quantum_max[(size_t)priority])
-            current_available_quantum = priority_quantum_max[(size_t)priority];
-        return current_available_quantum > std::chrono::nanoseconds(0) ? current_available_quantum : std::chrono::nanoseconds(0);
-    }
-
     void task_switch(task_priority priority, std::chrono::nanoseconds& current_available_quantum, std::chrono::nanoseconds elapsed) {
         if (priority == task_priority::semi_realtime)
             return;

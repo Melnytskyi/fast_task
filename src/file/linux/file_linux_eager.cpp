@@ -228,18 +228,6 @@ namespace fast_task::file {
         }
     }
 
-    namespace {
-        struct FT_API_LOCAL file_async_cancel_req final : io::io_request {
-            static void cb(io::io_request* ov, int32_t, uint32_t) noexcept {
-                auto* self = static_cast<file_async_cancel_req*>(ov);
-                self->mark_completed();
-                pool_delete_small(self);
-            }
-
-            file_async_cancel_req() noexcept : io::io_request(&cb) {}
-        };
-    }
-
     void File_::cancel() noexcept {
         if (fullifed.load(std::memory_order_acquire))
             return;
@@ -248,29 +236,8 @@ namespace fast_task::file {
         if (fullifed.load(std::memory_order_acquire) || !is_in_flight())
             return;
         // Post a real kernel async cancel so blocked ops abort promptly (C-10).
-        file_async_cancel_req* creq = nullptr;
-        try {
-            creq = pool_new_small<file_async_cancel_req>();
-            bool posted = false;
-#if FT_ENABLE_IO_URING
-            if (auto* owner = owner_engine(); io::detail::linux_io_access::is_worker_engine_ptr(owner)) {
-                bool submitted_local = false;
-                if (io::detail::worker_uring_try_submit_cancel(owner, this, creq, submitted_local))
-                    posted = true;
-            }
-#endif
-            if (!posted) {
-                if (fullifed.load(std::memory_order_acquire) || !is_in_flight()) {
-                    pool_delete_small(creq);
-                    return;
-                }
-                auto* loc = get_loc();
-                io::post_cancel_handle(creq, this, loc && loc->is_task_thread);
-            }
-        } catch (...) {
-            if (creq)
-                pool_delete_small(creq);
-        }
+        auto* loc = get_loc();
+        io::detail::cancel_linux_io_request(this, loc && loc->is_task_thread);
     }
 
     void File_::cancel_and_drain() noexcept {
@@ -339,72 +306,6 @@ namespace fast_task::file {
     bool File_::enter_cancel(const task& t, enter_state& state) noexcept {
         cancel();
         return enter_wait(t, state);
-    }
-
-    namespace internal {
-        void file_op_add_ref(File_* f) noexcept {
-            f->add_ref();
-        }
-
-        void file_op_release_ref(File_* f) noexcept {
-            f->release_ref();
-        }
-
-        void file_op_cancel(File_* f) noexcept {
-            f->cancel();
-        }
-
-        void file_op_cancel_and_drain(File_* f) noexcept {
-            f->cancel_and_drain();
-        }
-
-        bool file_op_owns_buffer(const File_* f) noexcept {
-            return f->owns_buffer();
-        }
-
-        bool file_op_is_done(const File_* f) noexcept {
-            return f->is_done();
-        }
-
-        io_errors file_op_get_error_raw(const File_* f) noexcept {
-            return f->get_error_raw();
-        }
-
-        uint32_t file_op_bytes_transferred(const File_* f) noexcept {
-            return f->bytes_transferred();
-        }
-
-        std::vector<uint8_t> file_op_take_buffer(File_* f) {
-            return f->take_buffer();
-        }
-
-        std::vector<uint8_t> file_op_copy_buffer(const File_* f) {
-            return f->copy_buffer();
-        }
-
-        bool file_op_enter_wait(File_* f, const task& t, enter_state& state) noexcept {
-            return f->enter_wait(t, state);
-        }
-
-        bool file_op_enter_wait_until(File_* f, const task& t, enter_state& state, fast_task::time_point tp) noexcept {
-            return f->enter_wait_until(t, state, tp);
-        }
-
-        bool file_op_enter_cancel(File_* f, const task& t, enter_state& state) noexcept {
-            return f->enter_cancel(t, state);
-        }
-
-        void file_op_set_on_done(File_* f, file_done_fn cb, void* ctx) noexcept {
-            f->set_on_done(cb, ctx);
-        }
-
-        void* file_op_take_on_done_ctx(File_* f) noexcept {
-            return f->take_on_done_ctx();
-        }
-
-        void file_op_start(File_* f, bool allow_batch, bool already_begun) {
-            f->start(allow_batch, already_begun);
-        }
     }
 }
 

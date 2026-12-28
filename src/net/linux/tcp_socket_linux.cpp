@@ -97,104 +97,57 @@ namespace fast_task::net {
     static_assert(sizeof(connect_state) <= sizeof(opaque_network_state::data), "connect_state exceeded opaque_network_state::data");
 
     bool tcp_socket::enter_connect(const task& t, opaque_network_state& state, std::optional<tcp_socket>& res, const address& ip_port, const tcp_configuration& config) {
-        res = std::nullopt;
-        const bool use_ipv6 = ipv6_supported();
-        if (!use_ipv6 && !config.allow_ip4) {
-            store_sync_net_error(state, EAFNOSUPPORT);
-            return true;
-        }
-        sockaddr_storage target_addr{};
-        socklen_t target_len = 0;
-        if (!copy_sockaddr_for_socket(ip_port, use_ipv6, target_addr, target_len)) {
-            store_sync_net_error(state, EAFNOSUPPORT);
-            return true;
-        }
-        SOCKET clientSocket = socket(use_ipv6 ? AF_INET6 : AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, IPPROTO_TCP);
-        if (clientSocket == INVALID_SOCKET) {
-            store_sync_net_error(state, errno);
-            return true;
-        }
-        auto mgr = std::make_unique<manager>(clientSocket, use_ipv6);
-        if (!mgr->set_configuration(config)) {
-            store_sync_net_error(state, errno);
-            return true;
-        }
-
-        tcp_socket pending_sock;
-        pending_sock.handle = std::move(mgr);
-        auto& n_state = *state.use<connect_state>(socket_completion_mgr(), &res, std::move(pending_sock), target_addr, target_len);
-        if (!arm_linux_net_deadline(n_state, config.connection_timeout_ms)) {
-            res = std::nullopt;
-            n_state.pending_sock = tcp_socket{};
-            return true;
-        }
-        n_state.awaiting_task = t;
-        try {
-            io::post_op(&n_state, {
-                .op = io::io_op::connect,
-                .fd = clientSocket,
-                .target_addr = reinterpret_cast<const sockaddr*>(&n_state.dest_addr),
-                .target_len = n_state.dest_len,
-            });
-        } catch (...) {
-            fast_task::io_deadline_node::disarm(n_state.deadline);
-            n_state.pending_sock = tcp_socket{};
-            throw;
-        }
-        return false;
+        int32_t dummy_size = 0;
+        return enter_connect(t, state, res, ip_port, nullptr, dummy_size, config);
     }
 
     bool tcp_socket::enter_connect(const task& t, opaque_network_state& state, std::optional<tcp_socket>& res, const address& ip_port, uint8_t* data, int32_t& size, const tcp_configuration& config) {
         res = std::nullopt;
+        const bool is_fast = (data != nullptr);
         const bool use_ipv6 = ipv6_supported();
-        if (!use_ipv6 && !config.allow_ip4) {
-            size = -1;
-            store_sync_net_error(state, EAFNOSUPPORT);
+        auto fail = [&](int err) {
+            if (is_fast)
+                size = -1;
+            store_sync_net_error(state, err);
             return true;
-        }
+        };
+        if (!use_ipv6 && !config.allow_ip4)
+            return fail(EAFNOSUPPORT);
         sockaddr_storage target_addr{};
         socklen_t target_len = 0;
-        if (!copy_sockaddr_for_socket(ip_port, use_ipv6, target_addr, target_len)) {
-            size = -1;
-            store_sync_net_error(state, EAFNOSUPPORT);
-            return true;
-        }
+        if (!copy_sockaddr_for_socket(ip_port, use_ipv6, target_addr, target_len))
+            return fail(EAFNOSUPPORT);
         SOCKET clientSocket = socket(use_ipv6 ? AF_INET6 : AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, IPPROTO_TCP);
-        if (clientSocket == INVALID_SOCKET) {
-            size = -1;
-            store_sync_net_error(state, errno);
-            return true;
-        }
+        if (clientSocket == INVALID_SOCKET)
+            return fail(errno);
         auto mgr = std::make_unique<manager>(clientSocket, use_ipv6);
-        if (!mgr->set_configuration(config)) {
-            size = -1;
-            store_sync_net_error(state, errno);
-            return true;
-        }
+        if (!mgr->set_configuration(config))
+            return fail(errno);
 #ifdef TCP_FASTOPEN_CONNECT
-        if (config.use_fast_open) {
+        if (is_fast && config.use_fast_open) {
             int enable_tfo = 1;
             (void)::setsockopt(clientSocket, IPPROTO_TCP, TCP_FASTOPEN_CONNECT, &enable_tfo, sizeof(enable_tfo));
         }
 #endif
-
         tcp_socket pending_sock;
         pending_sock.handle = std::move(mgr);
         auto& n_state = *state.use<connect_state>(socket_completion_mgr(), &res, std::move(pending_sock), target_addr, target_len);
-        n_state.out_processed_bytes = &size;
+        if (is_fast)
+            n_state.out_processed_bytes = &size;
         if (!arm_linux_net_deadline(n_state, config.connection_timeout_ms)) {
             res = std::nullopt;
-            size = -1;
+            if (is_fast)
+                size = -1;
             n_state.pending_sock = tcp_socket{};
             return true;
         }
         n_state.awaiting_task = t;
         try {
             io::post_op(&n_state, {
-                .op = io::io_op::fast_connect,
+                .op = is_fast ? io::io_op::fast_connect : io::io_op::connect,
                 .fd = clientSocket,
                 .buf = data,
-                .len = static_cast<uint32_t>(size),
+                .len = is_fast ? static_cast<uint32_t>(size) : 0u,
                 .target_addr = reinterpret_cast<const sockaddr*>(&n_state.dest_addr),
                 .target_len = n_state.dest_len,
             });

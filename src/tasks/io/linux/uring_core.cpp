@@ -196,10 +196,6 @@ namespace fast_task::io::detail {
             g_any_active_fd[word].fetch_and(~bit, std::memory_order_release);
     }
 
-    bool is_regular_file_opcode(operations op) noexcept {
-        return op == operations::read || op == operations::write || op == operations::fsync;
-    }
-
     unsigned uring_core::needed_sqes_for(const io_request* h) noexcept {
         const auto& req = linux_io_access::data(h);
         switch (req.opcode) {
@@ -705,18 +701,6 @@ namespace fast_task::io::detail {
             if (all_keys_sent)
                 linux_io_access::uring_flags(cancel_reqs[i]) |= URING_CANCEL_SENT;
         }
-    }
-
-    void uring_core::prep_cancel_sqe(void* target_user_data) noexcept {
-        io_uring_sqe* sqe = io_uring_get_sqe(&ring);
-        if (!sqe) {
-            io_uring_submit(&ring);
-            sqe = io_uring_get_sqe(&ring);
-        }
-        if (!sqe)
-            return;
-        io_uring_prep_cancel(sqe, target_user_data, 0);
-        io_uring_sqe_set_data(sqe, nullptr);
     }
 
     io_request* uring_core::pop_in_ring_head() noexcept {

@@ -162,6 +162,12 @@ namespace fast_task {
         void release();
     };
 
+} // namespace fast_task
+
+#include <tasks/util/timing_wheel_core.hpp>
+
+namespace fast_task {
+
     class FT_API_LOCAL hashed_timing_wheel {
     public:
         static constexpr size_t LEVELS = 8;
@@ -176,103 +182,17 @@ namespace fast_task {
         hashed_timing_wheel& operator=(const hashed_timing_wheel&) = delete;
 
         bool arm(timer_node& node, uint64_t deadline_tick, timer_payload payload = {}) noexcept;
-        remove_result arm_replacing(timer_node& node, uint64_t deadline_tick, timer_payload payload = {}) noexcept;
         remove_result cancel(timer_node& node) noexcept;
         void adopt_migrated_batch(timer_node* head) noexcept;
 
         template <typename F>
         void collect_expired(fast_task::time_point now, F&& handler) {
-            const uint64_t target = to_ticks(now);
-            if (current_tick_.load(std::memory_order_acquire) >= target)
-                return;
-            if (target < cached_earliest_tick_.load(std::memory_order_acquire))
-                return;
-            std::exception_ptr first_exc;
-            for (;;) {
-                constexpr size_t BATCH = 256;
-                timer_fire batch[BATCH];
-                size_t count = 0;
-                bool done = false;
-                {
-                    std::lock_guard guard(wheel_lock_);
-                    const uint64_t cur = current_tick_.load(std::memory_order_relaxed);
-                    if (cur >= target) {
-                        done = true;
-                    } else if (live_count_.load(std::memory_order_relaxed) == 0) {
-                        current_tick_.store(target, std::memory_order_release);
-                        cached_earliest_tick_.store(UINT64_MAX, std::memory_order_release);
-                        earliest_dirty_.store(false, std::memory_order_release);
-                        done = true;
-                    } else {
-                        count = advance_toward_locked(target, batch, BATCH, done);
-                    }
-                }
-                for (size_t i = 0; i < count; ++i) {
-                    try {
-                        handler(std::move(batch[i]));
-                    } catch (...) {
-                        if (!first_exc)
-                            first_exc = std::current_exception();
-                    }
-                }
-                if (done)
-                    break;
-            }
-            if (first_exc)
-                std::rethrow_exception(first_exc);
+            core_.template collect_expired<256>(wheel_lock_, epoch_, now, std::forward<F>(handler), hooks_);
         }
 
         template <typename F>
         void clear(F&& handler) {
-            std::vector<timer_fire> fired;
-            for (;;) {
-                const size_t est = live_count_.load(std::memory_order_acquire);
-                if (est != 0 && fired.capacity() < est)
-                    fired.reserve(est);
-
-                std::lock_guard guard(wheel_lock_);
-                const size_t actual_live = live_count_.load(std::memory_order_relaxed);
-                if (fired.capacity() < actual_live)
-                    continue;
-
-                const uint64_t cur = current_tick_.load(std::memory_order_relaxed);
-                const uint64_t now_ticks = to_ticks(fast_task::clock::now());
-                const uint64_t new_tick = (now_ticks > cur) ? now_ticks : cur;
-                for (size_t L = 0; L < LEVELS; ++L) {
-                    for (size_t w = 0; w < OCCUPANCY_WORDS; ++w) {
-                        uint64_t bits = level_occupancy_[L][w];
-                        level_occupancy_[L][w] = 0;
-                        while (bits != 0) {
-                            const size_t bit = static_cast<size_t>(std::countr_zero(bits));
-                            bits &= bits - 1;
-                            const size_t slot = w * 64 + bit;
-                            timer_node* n = slots_[L][slot];
-                            slots_[L][slot] = nullptr;
-                            while (n) {
-                                timer_node* nxt = n->next;
-                                detach_and_record_locked(*n, new_tick, fired);
-                                n = nxt;
-                            }
-                        }
-                    }
-                }
-                current_tick_.store(new_tick, std::memory_order_release);
-                cached_earliest_tick_.store(UINT64_MAX, std::memory_order_release);
-                earliest_dirty_.store(false, std::memory_order_release);
-                break;
-            }
-
-            std::exception_ptr first_exc;
-            for (auto& ev : fired) {
-                try {
-                    handler(std::move(ev));
-                } catch (...) {
-                    if (!first_exc)
-                        first_exc = std::current_exception();
-                }
-            }
-            if (first_exc)
-                std::rethrow_exception(first_exc);
+            (void)core_.template clear_impl<false>(wheel_lock_, epoch_, std::forward<F>(handler), hooks_);
         }
 
         // Drain all task-bound timers immediately (used during scheduler shutdown so
@@ -280,60 +200,7 @@ namespace fast_task {
         // (such as active I/O deadline guards) armed until their real deadline or disarm.
         template <typename F>
         void clear_tasks_only(F&& handler) {
-            std::vector<timer_fire> fired;
-            for (;;) {
-                const size_t est = live_count_.load(std::memory_order_acquire);
-                if (est != 0 && fired.capacity() < est)
-                    fired.reserve(est);
-
-                std::lock_guard guard(wheel_lock_);
-                const size_t actual_live = live_count_.load(std::memory_order_relaxed);
-                if (fired.capacity() < actual_live)
-                    continue;
-
-                const uint64_t cur = current_tick_.load(std::memory_order_relaxed);
-                const uint64_t now_ticks = to_ticks(fast_task::clock::now());
-                const uint64_t fire_tick = (now_ticks > cur) ? now_ticks : cur;
-                for (size_t L = 0; L < LEVELS; ++L) {
-                    for (size_t w = 0; w < OCCUPANCY_WORDS; ++w) {
-                        uint64_t bits = level_occupancy_[L][w];
-                        while (bits != 0) {
-                            const size_t bit = static_cast<size_t>(std::countr_zero(bits));
-                            bits &= bits - 1;
-                            const size_t slot = w * 64 + bit;
-                            timer_node* n = slots_[L][slot];
-                            while (n) {
-                                timer_node* nxt = n->next;
-                                if (!n->payload.get_is_callback()) {
-                                    unlink_locked(*n);
-                                    detach_and_record_locked(*n, fire_tick, fired);
-                                }
-                                n = nxt;
-                            }
-                        }
-                    }
-                }
-                if (live_count_.load(std::memory_order_relaxed) == 0) {
-                    current_tick_.store(fire_tick, std::memory_order_release);
-                    cached_earliest_tick_.store(UINT64_MAX, std::memory_order_release);
-                } else {
-                    cached_earliest_tick_.store(scan_earliest_tick_locked(), std::memory_order_release);
-                }
-                earliest_dirty_.store(false, std::memory_order_release);
-                break;
-            }
-
-            std::exception_ptr first_exc;
-            for (auto& ev : fired) {
-                try {
-                    handler(std::move(ev));
-                } catch (...) {
-                    if (!first_exc)
-                        first_exc = std::current_exception();
-                }
-            }
-            if (first_exc)
-                std::rethrow_exception(first_exc);
+            (void)core_.template clear_impl<true>(wheel_lock_, epoch_, std::forward<F>(handler), hooks_);
         }
 
         uint64_t to_ticks(fast_task::time_point tp) const noexcept;
@@ -345,47 +212,33 @@ namespace fast_task {
         }
 
         bool empty() const noexcept {
-            return live_count_.load(std::memory_order_acquire) == 0;
-        }
-
-        bool is_alive() const noexcept {
-            return alive_.load(std::memory_order_acquire);
+            return core_.live_count_.load(std::memory_order_acquire) == 0;
         }
 
         size_t size() const noexcept {
-            return live_count_.load(std::memory_order_acquire);
+            return core_.live_count_.load(std::memory_order_acquire);
         }
 
     private:
+        struct hooks {
+            static void on_node_armed(timer_node& n) noexcept {
+                n.owner_wheel.store(nullptr, std::memory_order_release);
+            }
+            static void on_node_detached(timer_node&) noexcept {}
+            static void on_became_nonempty() noexcept {}
+            static void on_became_empty() noexcept {}
+        };
+        using core_t = timing_wheel_core<LEVELS, SLOT_BITS, hooks>;
+
         alignas(64) mutable fast_task::native::spin_lock wheel_lock_;
-        alignas(64) timer_node* slots_[LEVELS][SLOTS]{};
-        alignas(64) uint64_t level_occupancy_[LEVELS][OCCUPANCY_WORDS]{};
-        alignas(64) std::atomic<uint64_t> current_tick_{0};
-        std::atomic<size_t> live_count_{0};
-        std::atomic<uint64_t> cached_earliest_tick_{UINT64_MAX};
-        std::atomic<bool> earliest_dirty_{false};
+        core_t core_{};
+        hooks hooks_{};
         std::atomic<bool> accepting_{false};
         std::atomic<bool> alive_{false};
         std::atomic<size_t> active_teardown_users_{0};
         const fast_task::time_point epoch_;
 
         friend struct timer_node;
-
-        static size_t slot_of(uint64_t tick, size_t level) noexcept;
-        static size_t choose_level(uint64_t delta) noexcept;
-        static int next_occupied_slot(const uint64_t* occupancy, size_t from) noexcept;
-        static timer_fire make_fire_event_locked(timer_node& n, uint64_t tick) noexcept;
-
-        uint64_t scan_earliest_tick_locked() const noexcept;
-        void set_occupancy_locked(size_t level, size_t slot, bool occupied) noexcept;
-        void link_head_locked(size_t level, size_t slot, timer_node& n) noexcept;
-        void unlink_locked(timer_node& n) noexcept;
-        void detach_and_mark_fired_locked(timer_node& n, uint64_t tick, timer_fire& out) noexcept;
-        void detach_and_record_locked(timer_node& n, uint64_t tick, std::vector<timer_fire>& out);
-        void arm_locked(timer_node& n, uint64_t deadline, const timer_payload& payload) noexcept;
-        remove_result cancel_locked(timer_node& n, task_object*& out_release) noexcept;
-        size_t advance_toward_locked(uint64_t target, timer_fire* out, size_t cap, bool& out_done) noexcept;
-        size_t cascade_boundary_locked(size_t level, size_t slot, uint64_t boundary, uint64_t target, timer_fire* out, size_t& count, size_t cap, bool& out_hit_cap) noexcept;
     };
 
     inline timer_node::~timer_node() noexcept {

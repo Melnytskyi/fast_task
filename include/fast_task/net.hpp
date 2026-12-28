@@ -322,8 +322,11 @@ namespace fast_task::net {
         }
 
         inline auto async_send_file(const std::filesystem::path& file_path, uint32_t data_len, uint64_t offset, uint32_t chunks_size) {
-            const auto path_str = file_path.string();
-            return async_send_file(path_str.data(), path_str.size(), data_len, offset, chunks_size);
+            return detail::make_net_value<int32_t>(
+                [this, path = file_path.string(), data_len, offset, chunks_size](const task& t, opaque_network_state& st, int32_t& r) {
+                    return enter_send_file(t, st, r, path.data(), path.size(), data_len, offset, chunks_size);
+                }
+            );
         }
 
         inline auto async_send_file(file::file_handle& file, uint32_t data_len, uint64_t offset, uint32_t chunks_size) {
@@ -347,8 +350,11 @@ namespace fast_task::net {
         }
 
         inline auto async_sendv_file(std::span<const uint8_t> prefix, std::span<const uint8_t> postfix, const std::filesystem::path& file_path, uint32_t data_len, uint64_t offset, uint32_t chunks_size) {
-            const auto path_str = file_path.string();
-            return async_sendv_file(prefix, postfix, path_str.data(), path_str.size(), data_len, offset, chunks_size);
+            return detail::make_net_value<int32_t>(
+                [this, prefix, postfix, path = file_path.string(), data_len, offset, chunks_size](const task& t, opaque_network_state& st, int32_t& r) {
+                    return enter_sendv_file(t, st, r, prefix, postfix, path.data(), path.size(), data_len, offset, chunks_size);
+                }
+            );
         }
 
         inline auto async_sendv_file(std::span<const uint8_t> prefix, std::span<const uint8_t> postfix, file::file_handle& file, uint32_t data_len, uint64_t offset, uint32_t chunks_size) {

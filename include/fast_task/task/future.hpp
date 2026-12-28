@@ -8,7 +8,6 @@
 #ifndef FAST_TASK_INCLUDE_TASK_FUTURE
     #define FAST_TASK_INCLUDE_TASK_FUTURE
     #include "../shared.hpp"
-    #include "condition_variable.hpp"
     #include "fwd.hpp"
     #include "queue.hpp"
     #include "scheduler.hpp"
@@ -21,6 +20,8 @@
 namespace fast_task {
     namespace detail {
         struct future_access;
+        template <class PrevPtr, class ResT, class CallFn>
+        std::shared_ptr<future<ResT>> make_chained_future(PrevPtr prev_future, CallFn&& call, scheduler::worker_pool* pool);
     }
 
     template <class T>
@@ -28,6 +29,8 @@ namespace fast_task {
         template <class U>
         friend class future;
         friend struct detail::future_access;
+        template <class PrevPtr, class ResT, class CallFn>
+        friend std::shared_ptr<future<ResT>> detail::make_chained_future(PrevPtr, CallFn&&, scheduler::worker_pool*);
 
         task task_;
         std::optional<T> result;
@@ -226,6 +229,8 @@ namespace fast_task {
         template <class U>
         friend class future;
         friend struct detail::future_access;
+        template <class PrevPtr, class ResT, class CallFn>
+        friend std::shared_ptr<future<ResT>> detail::make_chained_future(PrevPtr, CallFn&&, scheduler::worker_pool*);
 
         task task_;
         std::exception_ptr ex_ptr;
@@ -341,116 +346,71 @@ namespace fast_task {
     template <class T>
     using future_ptr = std::shared_ptr<future<T>>;
 
+    namespace detail {
+        template <class PrevPtr, class ResT, class CallFn>
+        inline std::shared_ptr<future<ResT>> make_chained_future(PrevPtr prev_future, CallFn&& call, scheduler::worker_pool* pool) {
+            auto next = std::make_shared<future<ResT>>();
+            next->task_ = task::create(
+                [call = std::forward<CallFn>(call), weak_future = std::weak_ptr<future<ResT>>(next), prev = std::move(prev_future)]() mutable {
+                    if constexpr (std::is_void_v<ResT>) {
+                        call(prev);
+                        if (auto self = weak_future.lock())
+                            self->has_result = true;
+                    } else {
+                        auto result = std::make_optional<ResT>(call(prev));
+                        if (auto self = weak_future.lock())
+                            self->result.emplace(std::move(*result));
+                    }
+                },
+                [weak_future = std::weak_ptr<future<ResT>>(next)](const std::exception_ptr& ex) {
+                    if (auto self = weak_future.lock())
+                        self->ex_ptr = ex;
+                }
+            );
+            if (pool)
+                pool->bind(next->task_);
+            return next;
+        }
+    }
+
     template <class T>
     template <class FN>
     future_ptr<std::invoke_result_t<FN, T>> future<T>::chain(FN&& fn, scheduler::worker_pool* pool) & {
-        using ResT = std::invoke_result_t<FN, T>;
-        std::shared_ptr<future<ResT>> future_ = std::make_shared<future<ResT>>();
-        future_->task_ = task::create(
-            [fn = std::forward<FN>(fn), weak_future = std::weak_ptr<future<ResT>>(future_), prev_future = this->shared_from_this()]() mutable {
-                if constexpr (std::is_same_v<ResT, void>) {
-                    fn(prev_future->get());
-                    if (auto self = weak_future.lock())
-                        self->has_result = true;
-                } else {
-                    auto result = std::make_optional<ResT>(fn(prev_future->get()));
-                    if (auto self = weak_future.lock())
-                        self->result.emplace(std::move(*result));
-                }
-            },
-            [weak_future = std::weak_ptr<future<ResT>>(future_)](const std::exception_ptr& ex) {
-                if (auto self = weak_future.lock())
-                    self->ex_ptr = ex;
-            }
+        auto next = detail::make_chained_future<std::shared_ptr<future<T>>, std::invoke_result_t<FN, T>>(
+            this->shared_from_this(),
+            [fn = std::forward<FN>(fn)](auto& prev) mutable { return fn(prev->get()); },
+            pool
         );
-        if (pool)
-            pool->bind(future_->task_);
-        callback(future_->task_);
-        return future_;
+        callback(next->task_);
+        return next;
     }
 
     template <class T>
     template <class FN>
     future_ptr<std::invoke_result_t<FN, T>> future<T>::chain(FN&& fn, scheduler::worker_pool* pool) && {
-        using ResT = std::invoke_result_t<FN, T>;
-        std::shared_ptr<future<ResT>> future_ = std::make_shared<future<ResT>>();
-        future_->task_ = task::create(
-            [fn = std::forward<FN>(fn), weak_future = std::weak_ptr<future<ResT>>(future_), prev_future = this->shared_from_this()]() mutable {
-                if constexpr (std::is_same_v<ResT, void>) {
-                    fn(prev_future->take());
-                    if (auto self = weak_future.lock())
-                        self->has_result = true;
-                } else {
-                    auto result = std::make_optional<ResT>(fn(prev_future->take()));
-                    if (auto self = weak_future.lock())
-                        self->result.emplace(std::move(*result));
-                }
-            },
-            [weak_future = std::weak_ptr<future<ResT>>(future_)](const std::exception_ptr& ex) {
-                if (auto self = weak_future.lock())
-                    self->ex_ptr = ex;
-            }
+        auto next = detail::make_chained_future<std::shared_ptr<future<T>>, std::invoke_result_t<FN, T>>(
+            this->shared_from_this(),
+            [fn = std::forward<FN>(fn)](auto& prev) mutable { return fn(prev->take()); },
+            pool
         );
-        if (pool)
-            pool->bind(future_->task_);
-        callback(future_->task_);
-        return future_;
+        callback(next->task_);
+        return next;
     }
 
     template <class FN>
     future_ptr<std::invoke_result_t<FN>> future<void>::chain(FN&& fn, scheduler::worker_pool* pool) & {
-        using ResT = std::invoke_result_t<FN>;
-        std::shared_ptr<future<ResT>> future_ = std::make_shared<future<ResT>>();
-        future_->task_ = task::create(
-            [fn = std::forward<FN>(fn), weak_future = std::weak_ptr<future<ResT>>(future_), prev_future = this->shared_from_this()]() mutable {
-                prev_future->get();
-                if constexpr (std::is_same_v<ResT, void>) {
-                    fn();
-                    if (auto self = weak_future.lock())
-                        self->has_result = true;
-                } else {
-                    auto result = std::make_optional<ResT>(fn());
-                    if (auto self = weak_future.lock())
-                        self->result.emplace(std::move(*result));
-                }
-            },
-            [weak_future = std::weak_ptr<future<ResT>>(future_)](const std::exception_ptr& ex) {
-                if (auto self = weak_future.lock())
-                    self->ex_ptr = ex;
-            }
+        auto next = detail::make_chained_future<std::shared_ptr<future<void>>, std::invoke_result_t<FN>>(
+            this->shared_from_this(),
+            [fn = std::forward<FN>(fn)](auto& prev) mutable { prev->get(); return fn(); },
+            pool
         );
-        if (pool)
-            pool->bind(future_->task_);
-        callback(future_->task_);
-        return future_;
+        callback(next->task_);
+        return next;
     }
 
     template <class FN>
     future_ptr<std::invoke_result_t<FN>> future<void>::chain(FN&& fn, scheduler::worker_pool* pool) && {
-        using ResT = std::invoke_result_t<FN>;
-        std::shared_ptr<future<ResT>> future_ = std::make_shared<future<ResT>>();
-        future_->task_ = task::create(
-            [fn = std::forward<FN>(fn), weak_future = std::weak_ptr<future<ResT>>(future_), prev_future = this->shared_from_this()]() mutable {
-                prev_future->get();
-                if constexpr (std::is_same_v<ResT, void>) {
-                    fn();
-                    if (auto self = weak_future.lock())
-                        self->has_result = true;
-                } else {
-                    auto result = std::make_optional<ResT>(fn());
-                    if (auto self = weak_future.lock())
-                        self->result.emplace(std::move(*result));
-                }
-            },
-            [weak_future = std::weak_ptr<future<ResT>>(future_)](const std::exception_ptr& ex) {
-                if (auto self = weak_future.lock())
-                    self->ex_ptr = ex;
-            }
-        );
-        if (pool)
-            pool->bind(future_->task_);
-        callback(future_->task_);
-        return future_;
+        return static_cast<future<void>&>(*this).chain(std::forward<FN>(fn), pool);
     }
 
     namespace future_tool {
@@ -871,6 +831,11 @@ namespace fast_task {
 
         // Internal direct-completion hook used by I/O futures to avoid spawning a helper stackful task.
         struct future_access {
+            template <class T>
+            static task get_task(const std::shared_ptr<future<T>>& fut) noexcept {
+                return fut->task_;
+            }
+
             template <class T>
             static std::shared_ptr<future<T>> make_manual() {
                 auto fut = std::make_shared<future<T>>();

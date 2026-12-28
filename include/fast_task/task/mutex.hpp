@@ -6,10 +6,8 @@
 
 #ifndef FAST_TASK_INCLUDE_TASK_MUTEX
 #define FAST_TASK_INCLUDE_TASK_MUTEX
-#include "../native/spin_lock.hpp"
 #include "enter_state.hpp"
 #include "fwd.hpp"
-#include <list>
 
 
 #if __cplusplus >= 202002

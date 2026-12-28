@@ -63,6 +63,7 @@ namespace fast_task::native {
     }
 
     class FT_API condition_variable {
+        struct recursive_cv_wait_guard;
 #ifdef _WIN32
         void* _cond;
 #else

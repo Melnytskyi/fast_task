@@ -78,6 +78,24 @@ namespace fast_task {
     template <class T>
     class [[nodiscard]] task_coro;
 
+    namespace detail {
+        template <class DerivedPromise>
+        inline task make_coro_task(std::coroutine_handle<DerivedPromise> h_promise) {
+            std::coroutine_handle<> h_frame = h_promise;
+            static task_vtable vt = {
+                nullptr,
+                nullptr,
+                &coro_resume_thunk<DerivedPromise>,
+                nullptr,
+                [](void* handle_addr) {
+                    std::coroutine_handle<>::from_address(handle_addr).destroy();
+                },
+                false
+            };
+            return task(h_frame.address(), &vt, true, true);
+        }
+    }
+
     template <class T>
     struct task_promise : public task_promise_base {
         task_promise() noexcept {}
@@ -86,25 +104,7 @@ namespace fast_task {
 
         template <class DerivedPromise>
         static task create_task_for(std::coroutine_handle<DerivedPromise> h_promise) {
-            std::coroutine_handle<> h_frame = h_promise;
-
-            static task_vtable vt = {
-                nullptr, //no special treatment for the on_await
-                nullptr, //no special treatment for the on_cancel, the flag set automatically
-                &detail::coro_resume_thunk<DerivedPromise>,
-                nullptr,
-                [](void* handle_addr) {
-                    std::coroutine_handle<>::from_address(handle_addr).destroy();
-                },
-                false
-            };
-
-            return task(
-                h_frame.address(),
-                &vt,
-                true, //coroutines could yield
-                true  //the coroutine is stackless
-            );
+            return detail::make_coro_task(h_promise);
         }
 
         task_coro<T> get_return_object();
@@ -151,25 +151,7 @@ namespace fast_task {
 
         template <class DerivedPromise>
         static task create_task_for(std::coroutine_handle<DerivedPromise> h_promise) {
-            std::coroutine_handle<> h_frame = h_promise;
-
-            static task_vtable vt = {
-                nullptr, //no special treatment for the on_await
-                nullptr, //no special treatment for the on_cancel, the flag set automatically
-                &detail::coro_resume_thunk<DerivedPromise>,
-                nullptr,
-                [](void* handle_addr) {
-                    std::coroutine_handle<>::from_address(handle_addr).destroy();
-                },
-                false
-            };
-
-            return task(
-                h_frame.address(),
-                &vt,
-                true, //coroutines could yield
-                true  //the coroutine is stackless
-            );
+            return detail::make_coro_task(h_promise);
         }
 
         task_coro<T&> get_return_object();
@@ -204,25 +186,7 @@ namespace fast_task {
 
         template <class DerivedPromise>
         static task create_task_for(std::coroutine_handle<DerivedPromise> h_promise) {
-            std::coroutine_handle<> h_frame = h_promise;
-
-            static task_vtable vt = {
-                nullptr, //no special treatment for the on_await
-                nullptr, //no special treatment for the on_cancel, the flag set automatically
-                &detail::coro_resume_thunk<DerivedPromise>,
-                nullptr,
-                [](void* handle_addr) {
-                    std::coroutine_handle<>::from_address(handle_addr).destroy();
-                },
-                false
-            };
-
-            return task(
-                h_frame.address(),
-                &vt,
-                true, //coroutines could yield
-                true  //the coroutine is stackless
-            );
+            return detail::make_coro_task(h_promise);
         }
 
         task_coro<void> get_return_object();

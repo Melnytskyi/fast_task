@@ -53,9 +53,11 @@ namespace fast_task::file {
             free_pool_64(s);
         }
 
+        using file_done_fn = void (*)(File_*, void*) noexcept;
+
         void complete_file_future_vec(File_* f, void* ctx) noexcept {
             auto* slot = static_cast<file_future_slot<std::vector<uint8_t>>*>(ctx);
-            const auto err = file_op_get_error_raw(f);
+            const auto err = f->get_error_raw();
             if (err != io_errors::no_error) {
                 try {
                     io_error_to_exception(err);
@@ -64,7 +66,7 @@ namespace fast_task::file {
                 }
             } else {
                 try {
-                    fast_task::detail::future_access::resolve_value(slot->fut, file_op_take_buffer(f));
+                    fast_task::detail::future_access::resolve_value(slot->fut, f->take_buffer());
                 } catch (...) {
                     fast_task::detail::future_access::resolve_exception(slot->fut, std::current_exception());
                 }
@@ -74,7 +76,7 @@ namespace fast_task::file {
 
         void complete_file_future_u32(File_* f, void* ctx) noexcept {
             auto* slot = static_cast<file_future_slot<uint32_t>*>(ctx);
-            const auto err = file_op_get_error_raw(f);
+            const auto err = f->get_error_raw();
             if (err != io_errors::no_error) {
                 try {
                     io_error_to_exception(err);
@@ -82,14 +84,14 @@ namespace fast_task::file {
                     fast_task::detail::future_access::resolve_exception(slot->fut, std::current_exception());
                 }
             } else {
-                fast_task::detail::future_access::resolve_value(slot->fut, file_op_bytes_transferred(f));
+                fast_task::detail::future_access::resolve_value(slot->fut, f->bytes_transferred());
             }
             file_future_slot<uint32_t>::destroy(slot);
         }
 
         void complete_file_future_void(File_* f, void* ctx) noexcept {
             auto* slot = static_cast<file_future_slot<void>*>(ctx);
-            const auto err = file_op_get_error_raw(f);
+            const auto err = f->get_error_raw();
             if (err != io_errors::no_error) {
                 try {
                     io_error_to_exception(err);
@@ -110,19 +112,23 @@ namespace fast_task::file {
                 fut = fast_task::detail::future_access::make_manual<T>();
                 slot = file_future_slot<T>::create(fut);
             } catch (...) {
-                file_op_release_ref(file);
+                file->release_ref();
                 throw;
             }
-            file_op_set_on_done(file, cb, slot);
+            file->set_on_done(cb, slot);
             try {
-                file_op_start(file, /*allow_batch=*/false, already_begun);
+#ifndef _WIN32
+                file->start(/*allow_batch=*/false, already_begun);
+#else
+                file->start(already_begun);
+#endif
             } catch (...) {
-                if (auto* pending_slot = static_cast<file_future_slot<T>*>(file_op_take_on_done_ctx(file)))
+                if (auto* pending_slot = static_cast<file_future_slot<T>*>(file->take_on_done_ctx()))
                     file_future_slot<T>::destroy(pending_slot);
-                file_op_release_ref(file);
+                file->release_ref();
                 throw;
             }
-            file_op_release_ref(file);
+            file->release_ref();
             return fut;
         }
 
@@ -151,176 +157,80 @@ namespace fast_task::file {
         void io_operation_release(void* slot) noexcept {
             if (slot) {
                 auto* f = static_cast<File_*>(slot);
-                if (!internal::file_op_owns_buffer(f) && !internal::file_op_is_done(f))
-                    internal::file_op_cancel_and_drain(f);
-                internal::file_op_release_ref(f);
+                if (!f->owns_buffer() && !f->is_done())
+                    f->cancel_and_drain();
+                f->release_ref();
             }
         }
 
         void io_operation_cancel(void* slot) noexcept {
             if (slot)
-                internal::file_op_cancel(static_cast<File_*>(slot));
+                static_cast<File_*>(slot)->cancel();
+        }
+    }
+
+    namespace {
+        inline File_* require_done_file(void* slot) {
+            auto* f = static_cast<File_*>(slot);
+            if (!f || !f->is_done())
+                throw std::runtime_error("The operations is not complete");
+            const auto err = f->get_error_raw();
+            if (err != io_errors::no_error)
+                internal::io_error_to_exception(err);
+            return f;
+        }
+
+        inline std::optional<io_errors> file_error_if_done(void* slot) noexcept {
+            auto* f = static_cast<File_*>(slot);
+            if (!f || !f->is_done())
+                return std::nullopt;
+            const auto err = f->get_error_raw();
+            return err != io_errors::no_error ? std::optional<io_errors>(err) : std::nullopt;
+        }
+
+        inline File_* start_eager_file(File_* file) {
+            try {
+                file->start();
+            } catch (...) {
+                file->release_ref();
+                throw;
+            }
+            return file;
         }
     }
 
     // --- io_operation<std::vector<uint8_t>> ---
-    template <>
-    bool io_operation<std::vector<uint8_t>>::is_done() const noexcept {
-        return !slot_ || internal::file_op_is_done(static_cast<const File_*>(slot_));
-    }
-
-    template <>
-    std::optional<io_errors> io_operation<std::vector<uint8_t>>::get_error() {
-        if (!slot_)
-            return std::nullopt;
+    template <> bool io_operation<std::vector<uint8_t>>::is_done() const noexcept { return !slot_ || static_cast<const File_*>(slot_)->is_done(); }
+    template <> std::optional<io_errors> io_operation<std::vector<uint8_t>>::get_error() { return file_error_if_done(slot_); }
+    template <> std::optional<std::vector<uint8_t>> io_operation<std::vector<uint8_t>>::try_get() {
         auto* f = static_cast<File_*>(slot_);
-        if (!internal::file_op_is_done(f))
-            return std::nullopt;
-        const auto err = internal::file_op_get_error_raw(f);
-        return err != io_errors::no_error ? std::optional<io_errors>(err) : std::nullopt;
+        return (f && f->is_done() && f->get_error_raw() == io_errors::no_error) ? std::optional<std::vector<uint8_t>>(f->copy_buffer()) : std::nullopt;
     }
-
-    template <>
-    std::optional<std::vector<uint8_t>> io_operation<std::vector<uint8_t>>::try_get() {
-        if (!slot_)
-            return std::nullopt;
-        auto* f = static_cast<File_*>(slot_);
-        if (!internal::file_op_is_done(f))
-            return std::nullopt;
-        const auto err = internal::file_op_get_error_raw(f);
-        if (err == io_errors::no_error)
-            return internal::file_op_copy_buffer(f);
-        return std::nullopt;
-    }
-
-    template <>
-    std::vector<uint8_t> io_operation<std::vector<uint8_t>>::get() {
-        if (!slot_ || !internal::file_op_is_done(static_cast<File_*>(slot_)))
-            throw std::runtime_error("The operations is not complete");
-        auto* f = static_cast<File_*>(slot_);
-        const auto err = internal::file_op_get_error_raw(f);
-        if (err != io_errors::no_error)
-            internal::io_error_to_exception(err);
-        return internal::file_op_take_buffer(f);
-    }
-
-    template <>
-    bool io_operation<std::vector<uint8_t>>::enter_wait(const task& t, enter_state& state) {
-        return slot_ ? internal::file_op_enter_wait(static_cast<File_*>(slot_), t, state) : true;
-    }
-
-    template <>
-    bool io_operation<std::vector<uint8_t>>::enter_wait_until(const task& t, enter_state& state, fast_task::time_point tp) {
-        return slot_ ? internal::file_op_enter_wait_until(static_cast<File_*>(slot_), t, state, tp) : true;
-    }
-
-    template <>
-    bool io_operation<std::vector<uint8_t>>::enter_cancel(const task& t, enter_state& state) {
-        return slot_ ? internal::file_op_enter_cancel(static_cast<File_*>(slot_), t, state) : true;
-    }
+    template <> std::vector<uint8_t> io_operation<std::vector<uint8_t>>::get() { return require_done_file(slot_)->take_buffer(); }
+    template <> bool io_operation<std::vector<uint8_t>>::enter_wait(const task& t, enter_state& state) { return slot_ ? static_cast<File_*>(slot_)->enter_wait(t, state) : true; }
+    template <> bool io_operation<std::vector<uint8_t>>::enter_wait_until(const task& t, enter_state& state, fast_task::time_point tp) { return slot_ ? static_cast<File_*>(slot_)->enter_wait_until(t, state, tp) : true; }
+    template <> bool io_operation<std::vector<uint8_t>>::enter_cancel(const task& t, enter_state& state) { return slot_ ? static_cast<File_*>(slot_)->enter_cancel(t, state) : true; }
 
     // --- io_operation<uint32_t> ---
-    template <>
-    bool io_operation<uint32_t>::is_done() const noexcept {
-        return !slot_ || internal::file_op_is_done(static_cast<const File_*>(slot_));
-    }
-
-    template <>
-    std::optional<io_errors> io_operation<uint32_t>::get_error() {
-        if (!slot_)
-            return std::nullopt;
+    template <> bool io_operation<uint32_t>::is_done() const noexcept { return !slot_ || static_cast<const File_*>(slot_)->is_done(); }
+    template <> std::optional<io_errors> io_operation<uint32_t>::get_error() { return file_error_if_done(slot_); }
+    template <> std::optional<uint32_t> io_operation<uint32_t>::try_get() {
         auto* f = static_cast<File_*>(slot_);
-        if (!internal::file_op_is_done(f))
-            return std::nullopt;
-        const auto err = internal::file_op_get_error_raw(f);
-        return err != io_errors::no_error ? std::optional<io_errors>(err) : std::nullopt;
+        return (f && f->is_done() && f->get_error_raw() == io_errors::no_error) ? std::optional<uint32_t>(f->bytes_transferred()) : std::nullopt;
     }
-
-    template <>
-    std::optional<uint32_t> io_operation<uint32_t>::try_get() {
-        if (!slot_)
-            return std::nullopt;
-        auto* f = static_cast<File_*>(slot_);
-        if (!internal::file_op_is_done(f))
-            return std::nullopt;
-        const auto err = internal::file_op_get_error_raw(f);
-        if (err == io_errors::no_error)
-            return internal::file_op_bytes_transferred(f);
-        return std::nullopt;
-    }
-
-    template <>
-    uint32_t io_operation<uint32_t>::get() {
-        if (!slot_ || !internal::file_op_is_done(static_cast<File_*>(slot_)))
-            throw std::runtime_error("The operations is not complete");
-        auto* f = static_cast<File_*>(slot_);
-        const auto err = internal::file_op_get_error_raw(f);
-        if (err != io_errors::no_error)
-            internal::io_error_to_exception(err);
-        return internal::file_op_bytes_transferred(f);
-    }
-
-    template <>
-    bool io_operation<uint32_t>::enter_wait(const task& t, enter_state& state) {
-        return slot_ ? internal::file_op_enter_wait(static_cast<File_*>(slot_), t, state) : true;
-    }
-
-    template <>
-    bool io_operation<uint32_t>::enter_wait_until(const task& t, enter_state& state, fast_task::time_point tp) {
-        return slot_ ? internal::file_op_enter_wait_until(static_cast<File_*>(slot_), t, state, tp) : true;
-    }
-
-    template <>
-    bool io_operation<uint32_t>::enter_cancel(const task& t, enter_state& state) {
-        return slot_ ? internal::file_op_enter_cancel(static_cast<File_*>(slot_), t, state) : true;
-    }
+    template <> uint32_t io_operation<uint32_t>::get() { return require_done_file(slot_)->bytes_transferred(); }
+    template <> bool io_operation<uint32_t>::enter_wait(const task& t, enter_state& state) { return slot_ ? static_cast<File_*>(slot_)->enter_wait(t, state) : true; }
+    template <> bool io_operation<uint32_t>::enter_wait_until(const task& t, enter_state& state, fast_task::time_point tp) { return slot_ ? static_cast<File_*>(slot_)->enter_wait_until(t, state, tp) : true; }
+    template <> bool io_operation<uint32_t>::enter_cancel(const task& t, enter_state& state) { return slot_ ? static_cast<File_*>(slot_)->enter_cancel(t, state) : true; }
 
     // --- io_operation<void> ---
-    template <>
-    bool io_operation<void>::is_done() const noexcept {
-        return !slot_ || internal::file_op_is_done(static_cast<const File_*>(slot_));
-    }
-
-    template <>
-    std::optional<io_errors> io_operation<void>::get_error() {
-        if (!slot_)
-            return std::nullopt;
-        auto* f = static_cast<File_*>(slot_);
-        if (!internal::file_op_is_done(f))
-            return std::nullopt;
-        const auto err = internal::file_op_get_error_raw(f);
-        return err != io_errors::no_error ? std::optional<io_errors>(err) : std::nullopt;
-    }
-
-    template <>
-    bool io_operation<void>::try_get() {
-        return slot_ && internal::file_op_is_done(static_cast<File_*>(slot_));
-    }
-
-    template <>
-    void io_operation<void>::get() {
-        if (!slot_ || !internal::file_op_is_done(static_cast<File_*>(slot_)))
-            throw std::runtime_error("The operations is not complete");
-        auto* f = static_cast<File_*>(slot_);
-        const auto err = internal::file_op_get_error_raw(f);
-        if (err != io_errors::no_error)
-            internal::io_error_to_exception(err);
-    }
-
-    template <>
-    bool io_operation<void>::enter_wait(const task& t, enter_state& state) {
-        return slot_ ? internal::file_op_enter_wait(static_cast<File_*>(slot_), t, state) : true;
-    }
-
-    template <>
-    bool io_operation<void>::enter_wait_until(const task& t, enter_state& state, fast_task::time_point tp) {
-        return slot_ ? internal::file_op_enter_wait_until(static_cast<File_*>(slot_), t, state, tp) : true;
-    }
-
-    template <>
-    bool io_operation<void>::enter_cancel(const task& t, enter_state& state) {
-        return slot_ ? internal::file_op_enter_cancel(static_cast<File_*>(slot_), t, state) : true;
-    }
+    template <> bool io_operation<void>::is_done() const noexcept { return !slot_ || static_cast<const File_*>(slot_)->is_done(); }
+    template <> std::optional<io_errors> io_operation<void>::get_error() { return file_error_if_done(slot_); }
+    template <> bool io_operation<void>::try_get() { return slot_ && static_cast<File_*>(slot_)->is_done(); }
+    template <> void io_operation<void>::get() { (void)require_done_file(slot_); }
+    template <> bool io_operation<void>::enter_wait(const task& t, enter_state& state) { return slot_ ? static_cast<File_*>(slot_)->enter_wait(t, state) : true; }
+    template <> bool io_operation<void>::enter_wait_until(const task& t, enter_state& state, fast_task::time_point tp) { return slot_ ? static_cast<File_*>(slot_)->enter_wait_until(t, state, tp) : true; }
+    template <> bool io_operation<void>::enter_cancel(const task& t, enter_state& state) { return slot_ ? static_cast<File_*>(slot_)->enter_cancel(t, state) : true; }
 
     // --- shared file_manager methods ---
     uint32_t file_manager::blocking_read_at(uint64_t offset, uint8_t* data, uint32_t size, bool require_all, bool adv_cursor) {
@@ -419,84 +329,35 @@ namespace fast_task::file {
     }
 
     File_* file_manager::fmake_read(uint32_t size, bool require_all) {
-        File_* file = File_::command_read_owned(this, _handle, size, read_pointer.load(std::memory_order_acquire), require_all, /*adv_cursor=*/true);
-        try {
-            file->start();
-        } catch (...) {
-            file->release_ref();
-            throw;
-        }
-        return file;
+        return start_eager_file(File_::command_read_owned(this, _handle, size, read_pointer.load(std::memory_order_acquire), require_all, /*adv_cursor=*/true));
     }
 
     File_* file_manager::fmake_read_at(uint64_t offset, uint32_t size, bool require_all) {
-        File_* file = File_::command_read_owned(this, _handle, size, offset, require_all, /*adv_cursor=*/false);
-        try {
-            file->start();
-        } catch (...) {
-            file->release_ref();
-            throw;
-        }
-        return file;
+        return start_eager_file(File_::command_read_owned(this, _handle, size, offset, require_all, /*adv_cursor=*/false));
     }
 
     File_* file_manager::fmake_read_borrowed(uint8_t* data, uint32_t size, bool require_all) {
-        File_* file = File_::command_read_borrowed(this, _handle, data, size, read_pointer.load(std::memory_order_acquire), require_all, /*adv_cursor=*/true);
-        try {
-            file->start();
-        } catch (...) {
-            file->release_ref();
-            throw;
-        }
-        return file;
+        return start_eager_file(File_::command_read_borrowed(this, _handle, data, size, read_pointer.load(std::memory_order_acquire), require_all, /*adv_cursor=*/true));
     }
 
     File_* file_manager::fmake_read_at_borrowed(uint64_t offset, uint8_t* data, uint32_t size, bool require_all) {
-        File_* file = File_::command_read_borrowed(this, _handle, data, size, offset, require_all, /*adv_cursor=*/false);
-        try {
-            file->start();
-        } catch (...) {
-            file->release_ref();
-            throw;
-        }
-        return file;
+        return start_eager_file(File_::command_read_borrowed(this, _handle, data, size, offset, require_all, /*adv_cursor=*/false));
     }
 
     File_* file_manager::fmake_write(const uint8_t* data, uint32_t size) {
         if (is_win_append_mode())
             return fmake_append(data, size);
-        File_* file = File_::command_write_borrowed(this, _handle, data, size, write_pointer.load(std::memory_order_acquire), /*adv_cursor=*/true);
-        try {
-            file->start();
-        } catch (...) {
-            file->release_ref();
-            throw;
-        }
-        return file;
+        return start_eager_file(File_::command_write_borrowed(this, _handle, data, size, write_pointer.load(std::memory_order_acquire), /*adv_cursor=*/true));
     }
 
     File_* file_manager::fmake_write_at(uint64_t offset, const uint8_t* data, uint32_t size) {
         if (is_win_append_mode())
             return fmake_append(data, size);
-        File_* file = File_::command_write_borrowed(this, _handle, data, size, offset, /*adv_cursor=*/false);
-        try {
-            file->start();
-        } catch (...) {
-            file->release_ref();
-            throw;
-        }
-        return file;
+        return start_eager_file(File_::command_write_borrowed(this, _handle, data, size, offset, /*adv_cursor=*/false));
     }
 
     File_* file_manager::fmake_append(const uint8_t* data, uint32_t size) {
-        File_* file = File_::command_write_borrowed(this, _handle, data, size, UINT64_MAX, /*adv_cursor=*/is_win_append_mode());
-        try {
-            file->start();
-        } catch (...) {
-            file->release_ref();
-            throw;
-        }
-        return file;
+        return start_eager_file(File_::command_write_borrowed(this, _handle, data, size, UINT64_MAX, /*adv_cursor=*/is_win_append_mode()));
     }
 
     future_ptr<std::vector<uint8_t>> file_manager::fut_read(uint32_t size, bool require_all) {

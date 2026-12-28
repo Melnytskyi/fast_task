@@ -102,11 +102,6 @@ namespace fast_task {
     };
 
     void FT_API_LOCAL unsafe_perform_stop_the_world(const std::function<void()>& work);
-
-    template <class Mut>
-    void FT_API_LOCAL check_stw(Mut&) {}
-
-    inline void FT_API_LOCAL check_stw() {}
 }
 
 #endif /* FAST_TASK_CORE_STW */

@@ -458,7 +458,6 @@ namespace fast_task::io {
     void cleanup_fd(int fd) {
         if (fd < 0)
             return;
-        worker_io::cleanup_fd_local(fd);
         if (auto lease = detail::acquire_backend(detail::reactor_context(), false))
             static_cast<detail::linux_io_backend*>(lease.get())->cleanup_fd(fd);
     }

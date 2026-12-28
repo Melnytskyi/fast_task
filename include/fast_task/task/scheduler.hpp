@@ -14,7 +14,6 @@
 #include <list>
 #include <span>
 #include <string>
-#include <variant>
 #include <vector>
 
 namespace fast_task {

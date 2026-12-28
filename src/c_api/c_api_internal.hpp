@@ -49,6 +49,20 @@
     X(multicast_loopback) \
     X(multicast_ttl)
 
+namespace fast_task::c_api_detail {
+    FT_API_LOCAL ft_status_t translate_exception() noexcept;
+}
+
+template <class Fn>
+inline ft_status_t ft_try_status(Fn&& fn) noexcept {
+    try {
+        fn();
+        return FT_STATUS_OK;
+    } catch (...) {
+        return fast_task::c_api_detail::translate_exception();
+    }
+}
+
 #define FT_TRY_STATUS(...)                                                       \
     do {                                                                         \
         try {                                                                    \

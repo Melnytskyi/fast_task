@@ -10,14 +10,12 @@
 #include "../clock.hpp"
 #include "../internal/futex.hpp"
 #include "../native/spin_lock.hpp"
-#include "condition_variable.hpp"
 #include "enter_state.hpp"
 #include "mutex.hpp"
 #include "task.hpp"
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <memory>
 #include <new>
 #include <optional>

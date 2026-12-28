@@ -11,7 +11,9 @@
 #include "../shared.hpp"
 #include "../shared/primitives.hpp"
 #include <chrono>
-#include <coroutine>
+#if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)
+    #include <coroutine>
+#endif
 #include <memory>
 
 namespace fast_task {

@@ -119,8 +119,8 @@ namespace fast_task {
                 !io::io_reactor::has_active_callbacks() &&
                 (!timers_enabled || all_timing_wheels_empty());
             notify_quiescence_waiters(
-                had_io_at_entry || (had_wheel_at_entry && quiescent_driver),
-                (had_io_at_entry || had_wheel_at_entry) && quiescent_driver
+                had_io_at_entry,
+                had_io_at_entry && quiescent_driver
             );
             (void)loc;
             return;
@@ -301,29 +301,32 @@ namespace fast_task {
             }
             return pool.threads.active() != 0;
         }
+        template <class Fn>
+        bool try_driver_pools_self_first(driver_context& drv, Fn&& fn) noexcept {
+            uint8_t skip_idx = UINT8_MAX;
+            if (auto* loc = get_loc(); loc && loc->owner_pool && !loc->owner_pool->is_global) {
+                const uint8_t idx = loc->pool_index;
+                if (idx < user_pool_count) {
+                    skip_idx = idx;
+                    if (auto pool = acquire_pool_ref(idx)) {
+                        if (fn(*pool))
+                            return true;
+                    }
+                }
+            }
+            return drv.for_each_user_driver_pool(skip_idx, [&](uint8_t idx) noexcept {
+                if (auto pool = acquire_pool_ref(idx))
+                    return fn(*pool);
+                return false;
+            });
+        }
     }
 
     uint64_t driver_context::wake_driver_candidate_with_epoch() {
         claim_handoff.store(true, std::memory_order_seq_cst);
         const uint64_t epoch = handoff_epoch.fetch_add(1, std::memory_order_seq_cst) + 1;
-        uint8_t skip_idx = UINT8_MAX;
-        if (auto* loc = get_loc(); loc && loc->owner_pool && !loc->owner_pool->is_global) {
-            const uint8_t idx = loc->pool_index;
-            if (idx < user_pool_count) {
-                skip_idx = idx;
-                if (auto pool = acquire_pool_ref(idx)) {
-                    if (try_wake_driver_pool(*pool))
-                        return epoch;
-                }
-            }
-        }
-        if (for_each_user_driver_pool(skip_idx, [&](uint8_t idx) noexcept {
-                if (auto pool = acquire_pool_ref(idx))
-                    return try_wake_driver_pool(*pool);
-                return false;
-            })) {
+        if (try_driver_pools_self_first(*this, [](worker_pool_storage& pool) noexcept { return try_wake_driver_pool(pool); }))
             return epoch;
-        }
         if (auto* global_pool = glob.pools.slots[global_pool_index].load(std::memory_order_acquire)) {
             if (try_wake_driver_pool(*global_pool))
                 return epoch;
@@ -349,24 +352,8 @@ namespace fast_task {
             return try_wake_driver_pool(pool);
         };
 
-        uint8_t skip_idx = UINT8_MAX;
-        if (auto* loc = get_loc(); loc && loc->owner_pool && !loc->owner_pool->is_global) {
-            const uint8_t idx = loc->pool_index;
-            if (idx < user_pool_count) {
-                skip_idx = idx;
-                if (auto pool = acquire_pool_ref(idx)) {
-                    if (try_pool(*pool))
-                        return true;
-                }
-            }
-        }
-        if (for_each_user_driver_pool(skip_idx, [&](uint8_t idx) noexcept {
-                if (auto pool = acquire_pool_ref(idx))
-                    return try_pool(*pool);
-                return false;
-            })) {
+        if (try_driver_pools_self_first(*this, try_pool))
             return true;
-        }
         if (auto* global_pool = glob.pools.slots[global_pool_index].load(std::memory_order_acquire)) {
             if (try_pool(*global_pool))
                 return true;

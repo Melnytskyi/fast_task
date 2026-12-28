@@ -240,7 +240,6 @@ namespace fast_task::io {
         struct FT_API_LOCAL linux_io_engine {
             virtual ~linux_io_engine() = default;
             virtual void wake() noexcept = 0;
-            virtual void submit_cancel(io_request* cancel_req, io_request* target, bool allow_spawn) noexcept = 0;
         };
         static_assert(alignof(linux_io_engine) >= 2, "linux_io_engine must be at least 2-byte aligned for low-bit tagging");
 
@@ -260,17 +259,6 @@ namespace fast_task::io {
 
             void wake() noexcept override {
                 wake_eventfd(wakeup_eventfd);
-            }
-
-            void submit_cancel(io_request* cancel_req, io_request* target, bool allow_spawn) noexcept override {
-                auto& req = linux_io_access::data(cancel_req);
-                req.opcode = operations::async_cancel;
-                req.cancel_target = target;
-                try {
-                    submit(cancel_req, allow_spawn, false);
-                } catch (...) {
-                    linux_io_access::clear_in_flight(cancel_req);
-                }
             }
 
             void notify_submission_coalesced(bool allow_spawn) noexcept {

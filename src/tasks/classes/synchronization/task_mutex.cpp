@@ -4,16 +4,15 @@
 // (See accompanying file LICENSE or copy at
 // http://www.boost.org/LICENSE_1_0.txt)
 
-#include <fast_task/internal/contract.hpp>
+#include "sync_destroy_check.hpp"
 #include <fast_task/internal/futex.hpp>
 #include <fast_task/internal/task_object.hpp>
+#include <fast_task/interrupt.hpp>
 #include <fast_task/task.hpp>
 #include <tasks/core/execution/task_access.hpp>
 #include <tasks/core/runtime/debug_objects.hpp>
 #include <tasks/core/runtime/thread_identity.hpp>
-#include <tasks/util/log.hpp>
-
-#include <cassert>
+#include <tasks/util/cpu_relax.hpp>
 
 namespace fast_task {
     constexpr size_t UNLOCKED = 0;
@@ -43,16 +42,7 @@ namespace fast_task {
             return false;
         }
 
-        void mutex_enter_rollback_callback(void* addr, size_t task_id, futex::node_data) noexcept {
-            auto& state = *reinterpret_cast<std::atomic_size_t*>(addr);
-            size_t cached = state.load(std::memory_order_relaxed);
-            if ((cached & OWNER_MASK) != task_id)
-                return;
-            if (cached == task_id) {
-                size_t expected = task_id;
-                if (state.compare_exchange_strong(expected, UNLOCKED, std::memory_order_release, std::memory_order_relaxed))
-                    return;
-            }
+        void mutex_wake_waiters(std::atomic_size_t& state) noexcept {
             futex::wake_on_address(
                 &state,
                 [](void* a, size_t, bool has_remaining) {
@@ -63,15 +53,26 @@ namespace fast_task {
                 }
             );
         }
+
+        void mutex_enter_rollback_callback(void* addr, size_t task_id, futex::node_data) noexcept {
+            auto& state = *reinterpret_cast<std::atomic_size_t*>(addr);
+            size_t cached = state.load(std::memory_order_relaxed);
+            if ((cached & OWNER_MASK) != task_id)
+                return;
+            if (cached == task_id) {
+                size_t expected = task_id;
+                if (state.compare_exchange_strong(expected, UNLOCKED, std::memory_order_release, std::memory_order_relaxed))
+                    return;
+            }
+            mutex_wake_waiters(state);
+        }
     }
 
     void mutex::transfer_ownership(size_t to_owner) {
-        if (!is_own())
-            return;
         size_t expected = state.load(std::memory_order_relaxed);
-        while (true) {
-            if (state.compare_exchange_strong(expected, to_owner | (expected & HAS_WAITER), std::memory_order_acq_rel, std::memory_order_relaxed))
-                return;
+        if ((expected & OWNER_MASK) != this_task::get_id())
+            return;
+        while (!state.compare_exchange_strong(expected, to_owner | (expected & HAS_WAITER), std::memory_order_acq_rel, std::memory_order_relaxed)) {
         }
     }
 
@@ -93,21 +94,17 @@ namespace fast_task {
 
     mutex::~mutex() {
         FT_DEBUG_ONLY(unregister_object(this));
-#if FT_HARDENING_LEVEL >= FT_HARDENING_FAST
-    #if FT_HARDENING_LEVEL >= FT_HARDENING_DEBUG
-        if (futex::has_waiters(&state)) {
-    #else
-        if ((state.load(std::memory_order_relaxed) & HAS_WAITER) != 0 && futex::has_waiters(&state)) {
-    #endif
-            fast_task::detail::log_emit(fast_task::log_level::error, "sync", "fast_task::mutex destroyed while waited");
-            assert(false && "Tried to destroy waited mutex");
-            std::terminate();
-        }
-        if (is_locked()) {
-            fast_task::detail::log_emit(fast_task::log_level::error, "sync", "fast_task::mutex destroyed while locked");
-            assert(false && "Tried to destroy locked mutex");
-        }
-#endif
+        sync_detail::check_destroyed_waited(
+            state,
+            (state.load(std::memory_order_relaxed) & HAS_WAITER) != 0,
+            "fast_task::mutex destroyed while waited",
+            "Tried to destroy waited mutex"
+        );
+        sync_detail::check_destroyed_locked(
+            is_locked(),
+            "fast_task::mutex destroyed while locked",
+            "Tried to destroy locked mutex"
+        );
     }
 
     void mutex::lock() {
@@ -119,16 +116,7 @@ namespace fast_task {
         if ((expected & OWNER_MASK) == self_id)
             throw std::logic_error("Tried lock mutex twice");
         while (true) {
-            futex::wait_on_address(&state, [](void* addr, void*) {
-                auto& state = *reinterpret_cast<std::atomic_size_t*>(addr);
-                size_t cur = state.load(std::memory_order_relaxed);
-                while (true) {
-                    if ((cur & OWNER_MASK) == UNLOCKED)
-                        return true;
-                    if (state.compare_exchange_weak(cur, cur | HAS_WAITER, std::memory_order_release, std::memory_order_relaxed))
-                        return false;
-                }
-            });
+            futex::wait_on_address(&state, &mutex_enter_check_callback);
             expected = state.load(std::memory_order_relaxed);
             while ((expected & OWNER_MASK) == UNLOCKED)
                 if (state.compare_exchange_weak(expected, self_id | (expected & HAS_WAITER), std::memory_order_acquire, std::memory_order_relaxed))
@@ -157,20 +145,7 @@ namespace fast_task {
         if ((expected & OWNER_MASK) == self_id)
             return false;
         while (true) {
-            if (!futex::wait_on_address_until(
-                    &state,
-                    [](void* addr, void*) {
-                        auto& state = *reinterpret_cast<std::atomic_size_t*>(addr);
-                        size_t cur = state.load(std::memory_order_relaxed);
-                        while (true) {
-                            if ((cur & OWNER_MASK) == UNLOCKED)
-                                return true;
-                            if (state.compare_exchange_weak(cur, cur | HAS_WAITER, std::memory_order_release, std::memory_order_relaxed))
-                                return false;
-                        }
-                    },
-                    time_point
-                ))
+            if (!futex::wait_on_address_until(&state, &mutex_enter_check_callback, time_point))
                 return false;
             expected = state.load(std::memory_order_acquire);
             if ((expected & OWNER_MASK) == UNLOCKED)
@@ -190,15 +165,7 @@ namespace fast_task {
             if (state.compare_exchange_strong(self_id, UNLOCKED, std::memory_order_release, std::memory_order_relaxed))
                 return;
 
-        futex::wake_on_address(
-            &state,
-            [](void* addr, size_t, bool has_remaining) {
-                reinterpret_cast<std::atomic_size_t*>(addr)->store(has_remaining ? HAS_WAITER : UNLOCKED, std::memory_order_release);
-            },
-            [](void* addr) {
-                reinterpret_cast<std::atomic_size_t*>(addr)->fetch_and(OWNER_MASK, std::memory_order_release);
-            }
-        );
+        mutex_wake_waiters(state);
     }
 
     bool mutex::is_locked() {
@@ -210,19 +177,7 @@ namespace fast_task {
     }
 
     void mutex::lifecycle_lock(task&& lock_task) {
-        {
-            const auto& ld = get_data(lock_task);
-            const uint64_t cur = ld.control.load(std::memory_order_acquire);
-            const auto st = task_object::extract_status(cur);
-            if (st == task_object::status_e::running ||
-                st == task_object::status_e::ended ||
-                st == task_object::status_e::cancelling)
-                throw std::runtime_error("Task is running or completed and cannot be registered");
-            if (st == task_object::status_e::scheduled)
-                throw std::runtime_error("Task is already in the scheduler queue");
-            if (!ld.vtable || !ld.vtable->on_start)
-                throw std::logic_error("mutex::lifecycle_lock requires the on_start callback to be set");
-        }
+        sync_detail::validate_lifecycle_task(lock_task, "mutex::lifecycle_lock requires the on_start callback to be set");
         task::run([lock_task, this]() {
             fast_task::lock_guard guard(*this);
             task::await_task(lock_task, true);
@@ -309,27 +264,33 @@ namespace fast_task {
     } // namespace
 
     slim_mutex::~slim_mutex() {
-#if FT_HARDENING_LEVEL >= FT_HARDENING_FAST
-    #if FT_HARDENING_LEVEL >= FT_HARDENING_DEBUG
-        if (futex::has_waiters(&state)) {
-    #else
-        if (state.load(std::memory_order_relaxed) == SLIM_CONTENDED && futex::has_waiters(&state)) {
-    #endif
-            fast_task::detail::log_emit(fast_task::log_level::error, "sync", "fast_task::slim_mutex destroyed while waited");
-            assert(false && "Tried to destroy waited slim_mutex");
-            std::terminate();
-        }
-        if (is_locked()) {
-            fast_task::detail::log_emit(fast_task::log_level::error, "sync", "fast_task::slim_mutex destroyed while locked");
-            assert(false && "Tried to destroy locked slim_mutex");
-        }
-#endif
+        sync_detail::check_destroyed_waited(
+            state,
+            state.load(std::memory_order_relaxed) == SLIM_CONTENDED,
+            "fast_task::slim_mutex destroyed while waited",
+            "Tried to destroy waited slim_mutex"
+        );
+        sync_detail::check_destroyed_locked(
+            is_locked(),
+            "fast_task::slim_mutex destroyed while locked",
+            "Tried to destroy locked slim_mutex"
+        );
     }
 
     void slim_mutex::lock() {
         uint8_t expected = SLIM_UNLOCKED;
         if (state.compare_exchange_strong(expected, SLIM_LOCKED, std::memory_order_acquire, std::memory_order_relaxed))
             return;
+        if (expected == SLIM_LOCKED) {
+            for (int i = 0; i < 4; ++i) {
+                cpu_relax();
+                expected = SLIM_UNLOCKED;
+                if (state.compare_exchange_weak(expected, SLIM_LOCKED, std::memory_order_acquire, std::memory_order_relaxed))
+                    return;
+                if (expected == SLIM_CONTENDED)
+                    break;
+            }
+        }
         while (state.exchange(SLIM_CONTENDED, std::memory_order_acquire) != SLIM_UNLOCKED)
             futex::wait_on_address(&state, &slim_check_callback);
     }
@@ -351,6 +312,9 @@ namespace fast_task {
     }
 
     void slim_mutex::unlock() noexcept {
+        uint8_t expected = SLIM_LOCKED;
+        if (state.compare_exchange_strong(expected, SLIM_UNLOCKED, std::memory_order_release, std::memory_order_relaxed))
+            return;
         if (state.exchange(SLIM_UNLOCKED, std::memory_order_release) == SLIM_CONTENDED)
             futex::wake_on_address(&state, 1);
     }

@@ -167,16 +167,6 @@ namespace fast_task::futex {
             }
         }
 
-        void lock_0() {
-            first.lock.lock();
-            is_first_locked = true;
-        }
-
-        void lock_1() {
-            second.lock.lock();
-            is_second_locked = true;
-        }
-
         auto release_0() {
             is_first_locked = false;
             return &first.lock;
@@ -203,64 +193,36 @@ namespace fast_task::futex {
                 unlock_0();
         }
 
-        void lock_b0() {
-            if (is_the_same || order)
-                lock_0();
-            else
-                lock_1();
-        }
-
-        void lock_b1() {
-            if (is_the_same)
-                return;
-            if (order)
-                lock_1();
-            else
-                lock_0();
-        }
-
         auto release_b0() {
             if (is_the_same || order)
                 return release_0();
             else
                 return release_1();
         }
-
-        auto release_b1() {
-            if (is_the_same)
-                return release_0();
-            if (order)
-                return release_1();
-            else
-                return release_0();
-        }
     };
 
-    size_t extract_waiters(bucket_t& bucket, wait_node_t*& curr, size_t count, wait_node_t*& out_head, wait_node_t*& out_tail) {
-        size_t extracted = 0;
-        out_head = nullptr;
-        out_tail = nullptr;
+    wait_node_t* find_addr_head(bucket_t& bucket, void* address) noexcept {
+        wait_node_t* curr = bucket.head_for(address);
+        while (curr && curr->wait_address != address)
+            curr = curr->next_addr;
+        return curr;
+    }
 
-        while (curr && extracted < count) {
-            wait_node_t* w = curr;
-            wait_node_t* next_w = w->next_waiter;
-            w->in_bucket = false;
-            w->native_wake.store(0, std::memory_order_release);
-
+    // Unlink `w` from its address bucket list (and waiter chain) without modifying `in_bucket` or `native_wake`.
+    void unlink_wait_node(bucket_t& bucket, wait_node_t* w) noexcept {
+        wait_node_t* next_w = w->next_waiter;
+        if (!w->prev_waiter) {
             if (next_w) {
                 next_w->next_addr = w->next_addr;
                 next_w->prev_addr = w->prev_addr;
-
                 if (w->next_addr)
                     w->next_addr->prev_addr = next_w;
                 if (w->prev_addr)
                     w->prev_addr->next_addr = next_w;
                 else
                     bucket.head_for(w->wait_address) = next_w;
-
                 next_w->tail_waiter = (w->tail_waiter == w) ? next_w : w->tail_waiter;
                 next_w->prev_waiter = nullptr;
-                curr = next_w;
             } else {
                 if (w->next_addr)
                     w->next_addr->prev_addr = w->prev_addr;
@@ -268,21 +230,46 @@ namespace fast_task::futex {
                     w->prev_addr->next_addr = w->next_addr;
                 else
                     bucket.head_for(w->wait_address) = w->next_addr;
-                curr = nullptr;
             }
-
-            w->next_addr = nullptr;
-            w->prev_addr = nullptr;
-            w->next_waiter = nullptr;
-            w->prev_waiter = nullptr;
-
-            if (!out_head)
-                out_head = w;
-            else {
-                out_tail->next_waiter = w;
-                w->prev_waiter = out_tail;
+        } else {
+            wait_node_t* p = w->prev_waiter;
+            p->next_waiter = next_w;
+            if (next_w) {
+                next_w->prev_waiter = p;
+            } else {
+                wait_node_t* head = p;
+                while (head->prev_waiter)
+                    head = head->prev_waiter;
+                head->tail_waiter = p;
             }
-            out_tail = w;
+        }
+        w->next_addr = nullptr;
+        w->prev_addr = nullptr;
+        w->next_waiter = nullptr;
+        w->prev_waiter = nullptr;
+    }
+
+    void append_extracted_waiter(wait_node_t* w, wait_node_t*& out_head, wait_node_t*& out_tail) noexcept {
+        if (!out_head)
+            out_head = w;
+        else {
+            out_tail->next_waiter = w;
+            w->prev_waiter = out_tail;
+        }
+        out_tail = w;
+    }
+
+    size_t extract_waiters(bucket_t& bucket, wait_node_t*& curr, size_t count, wait_node_t*& out_head, wait_node_t*& out_tail) {
+        size_t extracted = 0;
+        out_head = nullptr;
+        out_tail = nullptr;
+        while (curr && extracted < count) {
+            wait_node_t* w = curr;
+            curr = w->next_waiter;
+            w->in_bucket = false;
+            w->native_wake.store(0, std::memory_order_release);
+            unlink_wait_node(bucket, w);
+            append_extracted_waiter(w, out_head, out_tail);
             extracted++;
         }
         return extracted;
@@ -293,69 +280,16 @@ namespace fast_task::futex {
         out_head = nullptr;
         out_tail = nullptr;
         bool first = true;
-
         while (curr && extracted < max_count) {
             wait_node_t* w = curr;
-            wait_node_t* next_w = w->next_waiter;
-
-            if (!select_callback(w->wait_address, {w->node_data}, first)) {
-                curr = next_w;
+            curr = w->next_waiter;
+            if (!select_callback(w->wait_address, {w->node_data}, first))
                 continue;
-            }
-
             first = false;
             w->in_bucket = false;
             w->native_wake.store(0, std::memory_order_release);
-
-            if (!w->prev_waiter) {
-                if (next_w) {
-                    next_w->next_addr = w->next_addr;
-                    next_w->prev_addr = w->prev_addr;
-
-                    if (w->next_addr)
-                        w->next_addr->prev_addr = next_w;
-                    if (w->prev_addr)
-                        w->prev_addr->next_addr = next_w;
-                    else
-                        bucket.head_for(w->wait_address) = next_w;
-
-                    next_w->tail_waiter = (w->tail_waiter == w) ? next_w : w->tail_waiter;
-                    next_w->prev_waiter = nullptr;
-                } else {
-                    if (w->next_addr)
-                        w->next_addr->prev_addr = w->prev_addr;
-                    if (w->prev_addr)
-                        w->prev_addr->next_addr = w->next_addr;
-                    else
-                        bucket.head_for(w->wait_address) = w->next_addr;
-                }
-            } else {
-                wait_node_t* p = w->prev_waiter;
-                p->next_waiter = next_w;
-                if (next_w) {
-                    next_w->prev_waiter = p;
-                } else {
-                    wait_node_t* head = p;
-                    while (head->prev_waiter)
-                        head = head->prev_waiter;
-                    head->tail_waiter = p;
-                }
-            }
-
-            curr = next_w;
-
-            w->next_addr = nullptr;
-            w->prev_addr = nullptr;
-            w->next_waiter = nullptr;
-            w->prev_waiter = nullptr;
-
-            if (!out_head)
-                out_head = w;
-            else {
-                out_tail->next_waiter = w;
-                w->prev_waiter = out_tail;
-            }
-            out_tail = w;
+            unlink_wait_node(bucket, w);
+            append_extracted_waiter(w, out_head, out_tail);
             extracted++;
         }
         return extracted;
@@ -677,46 +611,7 @@ namespace fast_task::futex {
         if (!w->in_bucket)
             return;
         w->in_bucket = false;
-        if (!w->prev_waiter) {
-            wait_node_t* next_w = w->next_waiter;
-            if (next_w) {
-                next_w->next_addr = w->next_addr;
-                next_w->prev_addr = w->prev_addr;
-                if (w->next_addr)
-                    w->next_addr->prev_addr = next_w;
-                if (w->prev_addr)
-                    w->prev_addr->next_addr = next_w;
-                else
-                    bucket.head_for(w->wait_address) = next_w;
-                next_w->tail_waiter = (w->tail_waiter == w) ? next_w : w->tail_waiter;
-                next_w->prev_waiter = nullptr;
-            } else {
-                if (w->next_addr)
-                    w->next_addr->prev_addr = w->prev_addr;
-                if (w->prev_addr)
-                    w->prev_addr->next_addr = w->next_addr;
-                else
-                    bucket.head_for(w->wait_address) = w->next_addr;
-            }
-        } else {
-            wait_node_t* p = w->prev_waiter;
-            wait_node_t* n = w->next_waiter;
-            p->next_waiter = n;
-
-            if (n) {
-                n->prev_waiter = p;
-            } else {
-                wait_node_t* head = p;
-                while (head->prev_waiter)
-                    head = head->prev_waiter;
-                head->tail_waiter = p;
-            }
-        }
-
-        w->next_addr = nullptr;
-        w->prev_addr = nullptr;
-        w->next_waiter = nullptr;
-        w->prev_waiter = nullptr;
+        unlink_wait_node(bucket, w);
     }
 
     bool ___more_wait_items_on(bucket_t& bucket, void* address, size_t check_count) {
@@ -767,8 +662,6 @@ namespace fast_task::futex {
                 continue;
 
             if (me.in_bucket.load(std::memory_order_acquire)) {
-                if (std::atomic_ref<void*>(me.wait_address).load(std::memory_order_acquire) != addr)
-                    continue;
                 remove_waiter(my_bucket, &me);
                 return false;
             }
@@ -1496,265 +1389,124 @@ namespace fast_task::futex {
         }
     }
 
-    size_t FT_API wait_items_on(void* address, node_data key) {
-        bucket_t& bucket = glob.futex_global.get_bucket(address);
-        fast_task::lock_guard guard(bucket.lock);
-
-        wait_node_t* curr = bucket.head_for(address);
-        while (curr && curr->wait_address != address)
-            curr = curr->next_addr;
-
-        if (!curr)
-            return 0;
-
-        size_t count = 0;
-
-        while (curr) {
-            if (curr->node_data == key.data)
-                count++;
-            curr = curr->next_waiter;
-        }
-        return count;
-    }
-
-    bool FT_API more_wait_items_on(void* address, size_t check_count, node_data key) {
-        bucket_t& bucket = glob.futex_global.get_bucket(address);
-        fast_task::lock_guard guard(bucket.lock);
-        wait_node_t* curr = bucket.head_for(address);
-        while (curr && curr->wait_address != address)
-            curr = curr->next_addr;
-        return more_than_selector(curr, check_count, key);
-    }
-
-    size_t FT_API wait_items_on(void* address, void (*callback)(void* address, void* data, size_t result), void* data, node_data key) {
-        bucket_t& bucket = glob.futex_global.get_bucket(address);
-        fast_task::lock_guard guard(bucket.lock);
-
-        wait_node_t* curr = bucket.head_for(address);
-        while (curr && curr->wait_address != address)
-            curr = curr->next_addr;
-
-        if (!curr) {
-            callback(address, data, 0);
-            return false;
+    namespace {
+        template <bool FilterKey>
+        size_t count_waiters_locked(void* address, node_data key) {
+            bucket_t& bucket = glob.futex_global.get_bucket(address);
+            fast_task::lock_guard guard(bucket.lock);
+            size_t count = 0;
+            for (wait_node_t* curr = find_addr_head(bucket, address); curr; curr = curr->next_waiter) {
+                if constexpr (!FilterKey)
+                    ++count;
+                else if (curr->node_data == key.data)
+                    ++count;
+            }
+            return count;
         }
 
-        size_t count = 0;
-
-        while (curr) {
-            if (curr->node_data == key.data)
-                count++;
-            curr = curr->next_waiter;
-        }
-        callback(address, data, count);
-        return count;
-    }
-
-    bool FT_API more_wait_items_on(void* address, size_t check_count, void (*callback)(void* address, void* data, bool result), void* data, node_data key) {
-        bucket_t& bucket = glob.futex_global.get_bucket(address);
-        fast_task::lock_guard guard(bucket.lock);
-
-        wait_node_t* curr = bucket.head_for(address);
-        while (curr && curr->wait_address != address)
-            curr = curr->next_addr;
-
-        if (!curr) {
-            callback(address, data, false);
-            return false;
-        }
-
-        size_t count = 0;
-
-        while (curr) {
-            if (curr->node_data == key.data) {
-                count++;
-                if (count > check_count) {
-                    callback(address, data, true);
-                    return true;
+        template <bool FilterKey>
+        bool more_waiters_locked(void* address, size_t check_count, node_data key) {
+            bucket_t& bucket = glob.futex_global.get_bucket(address);
+            fast_task::lock_guard guard(bucket.lock);
+            size_t count = 0;
+            for (wait_node_t* curr = find_addr_head(bucket, address); curr; curr = curr->next_waiter) {
+                if constexpr (FilterKey) {
+                    if (curr->node_data != key.data)
+                        continue;
                 }
+                if (++count > check_count)
+                    return true;
             }
-            curr = curr->next_waiter;
-        }
-        callback(address, data, false);
-        return false;
-    }
-
-    bool FT_API has_waiters(void* address) {
-        bucket_t& bucket = glob.futex_global.get_bucket(address);
-        fast_task::lock_guard guard(bucket.lock);
-
-        wait_node_t* curr = bucket.head_for(address);
-        while (curr && curr->wait_address != address)
-            curr = curr->next_addr;
-
-        return curr != nullptr;
-    }
-
-    bool FT_API has_waiters(void* address, node_data key) {
-        bucket_t& bucket = glob.futex_global.get_bucket(address);
-        fast_task::lock_guard guard(bucket.lock);
-
-        wait_node_t* curr = bucket.head_for(address);
-        while (curr && curr->wait_address != address)
-            curr = curr->next_addr;
-
-        return more_than_selector(curr, 0, key);
-    }
-
-    bool FT_API has_waiters(void* address, void (*callback)(void* address, void* data, bool result), void* data, node_data key) {
-        bucket_t& bucket = glob.futex_global.get_bucket(address);
-        fast_task::lock_guard guard(bucket.lock);
-
-        wait_node_t* curr = bucket.head_for(address);
-        while (curr && curr->wait_address != address)
-            curr = curr->next_addr;
-        auto res = more_than_selector(curr, 0, key);
-        callback(address, data, res);
-        return res;
-    }
-
-    size_t FT_API wait_items_on(void* address) {
-        bucket_t& bucket = glob.futex_global.get_bucket(address);
-        fast_task::lock_guard guard(bucket.lock);
-
-        wait_node_t* curr = bucket.head_for(address);
-        while (curr && curr->wait_address != address)
-            curr = curr->next_addr;
-
-        if (!curr)
-            return 0;
-
-        size_t count = 0;
-
-        while (curr) {
-            curr = curr->next_waiter;
-            count++;
-        }
-        return count;
-    }
-
-    bool FT_API more_wait_items_on(void* address, size_t check_count) {
-        bucket_t& bucket = glob.futex_global.get_bucket(address);
-        fast_task::lock_guard guard(bucket.lock);
-        wait_node_t* curr = bucket.head_for(address);
-        while (curr && curr->wait_address != address)
-            curr = curr->next_addr;
-        return ___more_wait_items_on(bucket, address, check_count);
-    }
-
-    size_t FT_API wait_items_on(void* address, void (*callback)(void* address, void* data, size_t result), void* data) {
-        bucket_t& bucket = glob.futex_global.get_bucket(address);
-        fast_task::lock_guard guard(bucket.lock);
-
-        wait_node_t* curr = bucket.head_for(address);
-        while (curr && curr->wait_address != address)
-            curr = curr->next_addr;
-
-        if (!curr) {
-            callback(address, data, 0);
             return false;
         }
 
-        size_t count = 0;
-
-        while (curr) {
-            curr = curr->next_waiter;
-            count++;
-        }
-        callback(address, data, count);
-        return count;
-    }
-
-    bool FT_API more_wait_items_on(void* address, size_t check_count, void (*callback)(void* address, void* data, bool result), void* data) {
-        bucket_t& bucket = glob.futex_global.get_bucket(address);
-        fast_task::lock_guard guard(bucket.lock);
-
-        wait_node_t* curr = bucket.head_for(address);
-        while (curr && curr->wait_address != address)
-            curr = curr->next_addr;
-
-        if (!curr) {
-            callback(address, data, false);
-            return false;
-        }
-
-        size_t count = 0;
-
-        while (curr) {
-            count++;
-            if (count > check_count) {
-                callback(address, data, true);
-                return true;
-            }
-            curr = curr->next_waiter;
-        }
-        callback(address, data, false);
-        return false;
-    }
-
-    bool FT_API has_waiters(void* address, void (*callback)(void* address, void* data, bool result), void* data) {
-        bucket_t& bucket = glob.futex_global.get_bucket(address);
-        fast_task::lock_guard guard(bucket.lock);
-
-        wait_node_t* curr = bucket.head_for(address);
-        while (curr && curr->wait_address != address)
-            curr = curr->next_addr;
-        auto res = curr != nullptr;
-        callback(address, data, res);
-        return res;
-    }
-
-    size_t FT_API iterate_waiters(void* address, void (*callback)(void* address, void* data, const waiter_info& info), void* data) {
-        bucket_t& bucket = glob.futex_global.get_bucket(address);
-        fast_task::lock_guard guard(bucket.lock);
-
-        wait_node_t* curr = bucket.head_for(address);
-        while (curr && curr->wait_address != address)
-            curr = curr->next_addr;
-
-        if (!curr)
-            return 0;
-
-        size_t count = 0;
-        while (curr) {
-            size_t id = curr->waiter ? curr->waiter.get_id() : 0;
-            waiter_info info{
-                .task_id = id,
-                .key = node_data{curr->node_data},
-                .is_native = !curr->waiter
-            };
-            callback(address, data, info);
-            ++count;
-            curr = curr->next_waiter;
-        }
-        return count;
-    }
-
-    size_t FT_API iterate_waiters(void* address, void (*callback)(void* address, void* data, const waiter_info& info), void* data, node_data key) {
-        bucket_t& bucket = glob.futex_global.get_bucket(address);
-        fast_task::lock_guard guard(bucket.lock);
-
-        wait_node_t* curr = bucket.head_for(address);
-        while (curr && curr->wait_address != address)
-            curr = curr->next_addr;
-
-        if (!curr)
-            return 0;
-
-        size_t count = 0;
-        while (curr) {
-            if (curr->node_data == key.data) {
-                size_t id = curr->waiter ? curr->waiter.get_id() : 0;
+        template <bool FilterKey>
+        size_t iterate_waiters_impl(void* address, void (*callback)(void* address, void* data, const waiter_info& info), void* data, node_data key) {
+            bucket_t& bucket = glob.futex_global.get_bucket(address);
+            fast_task::lock_guard guard(bucket.lock);
+            size_t count = 0;
+            for (wait_node_t* curr = find_addr_head(bucket, address); curr; curr = curr->next_waiter) {
+                if constexpr (FilterKey) {
+                    if (curr->node_data != key.data)
+                        continue;
+                }
                 waiter_info info{
-                    .task_id = id,
+                    .task_id = curr->waiter ? curr->waiter.get_id() : 0,
                     .key = node_data{curr->node_data},
                     .is_native = !curr->waiter
                 };
                 callback(address, data, info);
                 ++count;
             }
-            curr = curr->next_waiter;
+            return count;
         }
-        return count;
+    }
+
+    size_t FT_API wait_items_on(void* address, node_data key) {
+        return count_waiters_locked<true>(address, key);
+    }
+
+    bool FT_API more_wait_items_on(void* address, size_t check_count, node_data key) {
+        return more_waiters_locked<true>(address, check_count, key);
+    }
+
+    size_t FT_API wait_items_on(void* address, void (*callback)(void* address, void* data, size_t result), void* data, node_data key) {
+        const size_t res = count_waiters_locked<true>(address, key);
+        callback(address, data, res);
+        return res;
+    }
+
+    bool FT_API more_wait_items_on(void* address, size_t check_count, void (*callback)(void* address, void* data, bool result), void* data, node_data key) {
+        const bool res = more_waiters_locked<true>(address, check_count, key);
+        callback(address, data, res);
+        return res;
+    }
+
+    bool FT_API has_waiters(void* address) {
+        return more_waiters_locked<false>(address, 0, {0});
+    }
+
+    bool FT_API has_waiters(void* address, node_data key) {
+        return more_waiters_locked<true>(address, 0, key);
+    }
+
+    bool FT_API has_waiters(void* address, void (*callback)(void* address, void* data, bool result), void* data, node_data key) {
+        const bool res = more_waiters_locked<true>(address, 0, key);
+        callback(address, data, res);
+        return res;
+    }
+
+    size_t FT_API wait_items_on(void* address) {
+        return count_waiters_locked<false>(address, {0});
+    }
+
+    bool FT_API more_wait_items_on(void* address, size_t check_count) {
+        return more_waiters_locked<false>(address, check_count, {0});
+    }
+
+    size_t FT_API wait_items_on(void* address, void (*callback)(void* address, void* data, size_t result), void* data) {
+        const size_t res = count_waiters_locked<false>(address, {0});
+        callback(address, data, res);
+        return res;
+    }
+
+    bool FT_API more_wait_items_on(void* address, size_t check_count, void (*callback)(void* address, void* data, bool result), void* data) {
+        const bool res = more_waiters_locked<false>(address, check_count, {0});
+        callback(address, data, res);
+        return res;
+    }
+
+    bool FT_API has_waiters(void* address, void (*callback)(void* address, void* data, bool result), void* data) {
+        const bool res = more_waiters_locked<false>(address, 0, {0});
+        callback(address, data, res);
+        return res;
+    }
+
+    size_t FT_API iterate_waiters(void* address, void (*callback)(void* address, void* data, const waiter_info& info), void* data) {
+        return iterate_waiters_impl<false>(address, callback, data, {0});
+    }
+
+    size_t FT_API iterate_waiters(void* address, void (*callback)(void* address, void* data, const waiter_info& info), void* data, node_data key) {
+        return iterate_waiters_impl<true>(address, callback, data, key);
     }
 }

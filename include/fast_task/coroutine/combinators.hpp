@@ -64,7 +64,7 @@ namespace fast_task {
             using type = typename combinator_result<T>::type;
 
             static task get_task(const future_ptr<T>& f) {
-                return f->get_task();
+                return detail::future_access::get_task(f);
             }
 
             static void ensure_started(const future_ptr<T>&) noexcept {}

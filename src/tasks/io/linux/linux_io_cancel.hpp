@@ -230,18 +230,18 @@ namespace fast_task::io::detail {
 
         static void on_done(io::io_request* req, int32_t, uint32_t) noexcept {
             req->mark_completed();
-            pool_delete_medium(static_cast<async_timeout_cancel_req*>(req));
+            pool_delete_small(static_cast<async_timeout_cancel_req*>(req));
         }
     };
 
-    inline void cancel_linux_io_request(void* raw) noexcept {
+    inline void cancel_linux_io_request(void* raw, bool allow_spawn = false) noexcept {
         auto* ns = static_cast<io::io_request*>(raw);
         if (!ns || !ns->is_in_flight())
             return;
         ns->request_cancel();
         async_timeout_cancel_req* creq = nullptr;
         try {
-            creq = pool_new_medium<async_timeout_cancel_req>();
+            creq = pool_new_small<async_timeout_cancel_req>();
         } catch (...) {
             return;
         }
@@ -251,15 +251,15 @@ namespace fast_task::io::detail {
             if (worker_uring_try_submit_cancel(owner, ns, creq, submitted_local))
                 return;
             if (!ns->is_in_flight()) {
-                pool_delete_medium(creq);
+                pool_delete_small(creq);
                 return;
             }
         }
 #endif
         try {
-            io::post_cancel_handle(creq, ns, false);
+            io::post_cancel_handle(creq, ns, allow_spawn);
         } catch (...) {
-            pool_delete_medium(creq);
+            pool_delete_small(creq);
         }
     }
 }

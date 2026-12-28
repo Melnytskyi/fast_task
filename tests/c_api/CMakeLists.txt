@@ -35,3 +35,4 @@ if(NOT FAST_TASK_DISABLE_IO_TESTS)
 endif()
 
 add_test(NAME CApiTest.PureC11EndToEnd COMMAND test_c_api)
+set_tests_properties(CApiTest.PureC11EndToEnd PROPERTIES TIMEOUT 30)

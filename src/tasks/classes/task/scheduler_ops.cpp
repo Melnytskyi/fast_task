@@ -23,12 +23,16 @@
 
 namespace fast_task::scheduler {
     namespace {
-        bool all_pools_quiescent() {
+        bool check_pools_quiescent(const executors_local* self_loc) {
+            const bool exclude_self = (self_loc != nullptr);
+            worker_pool_storage* self_pool = exclude_self ? self_loc->owner_pool : nullptr;
+            const uint32_t self_slot = exclude_self ? self_loc->registry_slot : UINT32_MAX;
+            const bool self_has_counter_slot = exclude_self && self_loc->counter_slot != nullptr;
+
             uint64_t tok1[pool_table_size]{};
             bool active1[pool_table_size]{};
 
-            constexpr unsigned max_retries = 16;
-            for (unsigned retries = 0; retries < max_retries; ++retries) {
+            auto globals_quiet = [exclude_self]() noexcept {
                 if (glob.driver.polling.load(std::memory_order_acquire))
                     return false;
                 if (!all_timing_wheels_empty())
@@ -36,7 +40,21 @@ namespace fast_task::scheduler {
                 if (fast_task::io::io_reactor::has_active_or_pending_io() ||
                     fast_task::io::io_reactor::has_active_callbacks())
                     return false;
-                if (glob.no_tasks.active_await_end_tasks.load(std::memory_order_acquire) != 0)
+                if (!exclude_self && glob.no_tasks.active_await_end_tasks.load(std::memory_order_acquire) != 0)
+                    return false;
+                return true;
+            };
+
+            auto snapshot_pool = [&](worker_pool_storage& pool, uint64_t& tok) noexcept {
+                const bool ok = (exclude_self && &pool == self_pool)
+                                    ? pool.ops.counters.quiescent_other_snapshot(pool, self_slot, self_has_counter_slot, tok)
+                                    : pool.ops.counters.quiescent_snapshot(pool, tok);
+                return ok && pool.ops.queue.pending(pool) == 0 && !pool.ops.executors.any_work(pool);
+            };
+
+            constexpr unsigned max_retries = 16;
+            for (unsigned retries = 0; retries < max_retries; ++retries) {
+                if (!globals_quiet())
                     return false;
 
                 for (uint16_t i = 0; i < pool_table_size; ++i) {
@@ -46,22 +64,13 @@ namespace fast_task::scheduler {
                     if (!pool)
                         continue;
                     active1[i] = true;
-                    if (!pool->ops.counters.quiescent_snapshot(*pool, tok1[i]))
-                        return false;
-                    if (pool->ops.queue.pending(*pool) != 0 || pool->ops.executors.any_work(*pool))
+                    if (!snapshot_pool(*pool, tok1[i]))
                         return false;
                 }
 
                 std::atomic_thread_fence(std::memory_order_seq_cst);
 
-                if (glob.driver.polling.load(std::memory_order_acquire))
-                    return false;
-                if (!all_timing_wheels_empty())
-                    return false;
-                if (fast_task::io::io_reactor::has_active_or_pending_io() ||
-                    fast_task::io::io_reactor::has_active_callbacks())
-                    return false;
-                if (glob.no_tasks.active_await_end_tasks.load(std::memory_order_acquire) != 0)
+                if (!globals_quiet())
                     return false;
 
                 bool changed = false;
@@ -74,9 +83,7 @@ namespace fast_task::scheduler {
                     if (!pool)
                         continue;
                     uint64_t tok2 = 0;
-                    if (!pool->ops.counters.quiescent_snapshot(*pool, tok2))
-                        return false;
-                    if (pool->ops.queue.pending(*pool) != 0 || pool->ops.executors.any_work(*pool))
+                    if (!snapshot_pool(*pool, tok2))
                         return false;
                     if (tok2 != tok1[i]) {
                         changed = true;
@@ -90,77 +97,12 @@ namespace fast_task::scheduler {
             return false;
         }
 
-        bool all_other_tasks_ended(const executors_local* loc) {
-            worker_pool_storage* self_pool = loc ? loc->owner_pool : nullptr;
-            const uint32_t self_slot = loc ? loc->registry_slot : UINT32_MAX;
-            const bool self_has_counter_slot = loc && loc->counter_slot != nullptr;
+        inline bool all_pools_quiescent() {
+            return check_pools_quiescent(nullptr);
+        }
 
-            uint64_t tok1[pool_table_size]{};
-            bool active1[pool_table_size]{};
-
-            constexpr unsigned max_retries = 16;
-            for (unsigned retries = 0; retries < max_retries; ++retries) {
-                if (glob.driver.polling.load(std::memory_order_acquire))
-                    return false;
-                if (!all_timing_wheels_empty())
-                    return false;
-                if (fast_task::io::io_reactor::has_active_or_pending_io() ||
-                    fast_task::io::io_reactor::has_active_callbacks())
-                    return false;
-
-                for (uint16_t i = 0; i < pool_table_size; ++i) {
-                    active1[i] = false;
-                    tok1[i] = 0;
-                    auto pool = acquire_pool_ref(static_cast<uint8_t>(i));
-                    if (!pool)
-                        continue;
-                    active1[i] = true;
-                    const bool ok = (pool.get() == self_pool)
-                                        ? pool->ops.counters.quiescent_other_snapshot(*pool, self_slot, self_has_counter_slot, tok1[i])
-                                        : pool->ops.counters.quiescent_snapshot(*pool, tok1[i]);
-                    if (!ok)
-                        return false;
-                    if (pool->ops.queue.pending(*pool) != 0 || pool->ops.executors.any_work(*pool))
-                        return false;
-                }
-
-                std::atomic_thread_fence(std::memory_order_seq_cst);
-
-                if (glob.driver.polling.load(std::memory_order_acquire))
-                    return false;
-                if (!all_timing_wheels_empty())
-                    return false;
-                if (fast_task::io::io_reactor::has_active_or_pending_io() ||
-                    fast_task::io::io_reactor::has_active_callbacks())
-                    return false;
-
-                bool changed = false;
-                for (uint16_t i = 0; i < pool_table_size; ++i) {
-                    auto pool = acquire_pool_ref(static_cast<uint8_t>(i));
-                    if (static_cast<bool>(pool) != active1[i]) {
-                        changed = true;
-                        break;
-                    }
-                    if (!pool)
-                        continue;
-                    uint64_t tok2 = 0;
-                    const bool ok = (pool.get() == self_pool)
-                                        ? pool->ops.counters.quiescent_other_snapshot(*pool, self_slot, self_has_counter_slot, tok2)
-                                        : pool->ops.counters.quiescent_snapshot(*pool, tok2);
-                    if (!ok)
-                        return false;
-                    if (pool->ops.queue.pending(*pool) != 0 || pool->ops.executors.any_work(*pool))
-                        return false;
-                    if (tok2 != tok1[i]) {
-                        changed = true;
-                        break;
-                    }
-                }
-                if (!changed)
-                    return true;
-                std::this_thread::yield();
-            }
-            return false;
+        inline bool all_other_tasks_ended(const executors_local* loc) {
+            return check_pools_quiescent(loc);
         }
 
         void wake_all_pools() {

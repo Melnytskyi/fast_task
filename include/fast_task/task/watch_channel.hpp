@@ -9,11 +9,8 @@
 
 #include "../clock.hpp"
 #include "../internal/futex.hpp"
-#include "../interrupt.hpp"
 #include "../native/spin_lock.hpp"
 #include "enter_state.hpp"
-#include "event.hpp"
-#include "mutex.hpp"
 #include "task.hpp"
 #include <atomic>
 #include <cstdint>

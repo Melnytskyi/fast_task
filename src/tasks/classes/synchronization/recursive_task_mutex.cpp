@@ -4,14 +4,11 @@
 // (See accompanying file LICENSE or copy at
 // http://www.boost.org/LICENSE_1_0.txt)
 
-#include <fast_task/internal/contract.hpp>
+#include "sync_destroy_check.hpp"
 #include <fast_task/task.hpp>
 #include <tasks/core/execution/task_access.hpp>
 #include <tasks/core/runtime/debug_objects.hpp>
 #include <tasks/core/runtime/thread_identity.hpp>
-#include <tasks/util/log.hpp>
-
-#include <cassert>
 
 namespace fast_task {
     recursive_mutex::recursive_mutex() {
@@ -20,21 +17,17 @@ namespace fast_task {
 
     recursive_mutex::~recursive_mutex() {
         FT_DEBUG_ONLY(unregister_object(this));
-#if FT_HARDENING_LEVEL >= FT_HARDENING_FAST
-    #if FT_HARDENING_LEVEL >= FT_HARDENING_DEBUG
-        if (futex::has_waiters(&mut.state)) {
-    #else
-        if ((mut.state.load(std::memory_order_relaxed) & native_thread_data) != 0 && futex::has_waiters(&mut.state)) {
-    #endif
-            fast_task::detail::log_emit(fast_task::log_level::error, "sync", "fast_task::recursive_mutex destroyed while waited");
-            assert(false && "Mutex destroyed while waited");
-            std::terminate();
-        }
-        if (mut.is_locked()) {
-            fast_task::detail::log_emit(fast_task::log_level::error, "sync", "fast_task::recursive_mutex destroyed while locked");
-            assert(false && "Mutex destroyed while locked");
-        }
-#endif
+        sync_detail::check_destroyed_waited(
+            mut.state,
+            (mut.state.load(std::memory_order_relaxed) & native_thread_data) != 0,
+            "fast_task::recursive_mutex destroyed while waited",
+            "Mutex destroyed while waited"
+        );
+        sync_detail::check_destroyed_locked(
+            mut.is_locked(),
+            "fast_task::recursive_mutex destroyed while locked",
+            "Mutex destroyed while locked"
+        );
     }
 
     void recursive_mutex::lock() {

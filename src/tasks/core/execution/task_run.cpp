@@ -219,9 +219,7 @@ namespace fast_task {
         inline void unlock_pending_spin(executors_local& loc) noexcept {
             if (loc.pending_unlock_spin) {
                 auto* spin = loc.pending_unlock_spin;
-                loc.pending_timer = fast_task::time_point::min();
-        loc.pending_timer_node = nullptr;
-        loc.pending_unlock_spin = nullptr;
+                loc.pending_unlock_spin = nullptr;
                 interrupt_unsafe_region::lock();
                 spin->unlock();
             }
@@ -238,89 +236,39 @@ namespace fast_task {
         }
     }
 
-    template <counter_mode C>
-    void in_stackfull_run(executors_local& loc, task_object* data) {
-        auto& ex = get_execution_data(data);
-        auto& stack_current_context = ex.context;
-        if (stack_current_context) {
-            run_scope_guard<C> run_guard(loc);
-#ifdef FT_TSAN_ENABLED
-            void* caller_fiber = __tsan_get_current_fiber();
-            __tsan_switch_to_fiber(ex.tsan_fiber, 0);
-#endif
-#ifdef FT_ASAN_FIBER_SWITCH
-            // Keep the caller's fake_stack strictly local so worker and fiber never overwrite each other.
-            void* asan_caller_fake = nullptr;
-            __sanitizer_start_switch_fiber(&asan_caller_fake, ex.stack_ptr, ex.stack_size);
-#endif
-            stack_current_context = std::move(stack_current_context).resume();
-#ifdef FT_ASAN_FIBER_SWITCH
-            {
+    namespace {
+        template <bool IsResume, class EntryFn>
+        inline void switch_into_fiber(task_object::execution_data& ex, EntryFn&& entry) {
+            auto& ctx = ex.context;
+#ifdef BOOST_USE_WINFIB
+            if constexpr (IsResume)
+                ctx = std::move(ctx).resume();
+            else
+                ctx = boost::context::callcc(std::allocator_arg, boost::context::fixedsize_stack(1048576 /*1 mb*/), entry);
+#else
+            if constexpr (IsResume) {
+    #ifdef FT_TSAN_ENABLED
+                void* caller_fiber = __tsan_get_current_fiber();
+                __tsan_switch_to_fiber(ex.tsan_fiber, 0);
+    #endif
+    #ifdef FT_ASAN_FIBER_SWITCH
+                void* asan_caller_fake = nullptr;
+                __sanitizer_start_switch_fiber(&asan_caller_fake, ex.stack_ptr, ex.stack_size);
+    #endif
+                ctx = std::move(ctx).resume();
+    #ifdef FT_ASAN_FIBER_SWITCH
                 const void* prev_bottom = nullptr;
                 size_t prev_size = 0;
                 __sanitizer_finish_switch_fiber(asan_caller_fake, &prev_bottom, &prev_size);
-            }
-#endif
-#ifdef FT_TSAN_ENABLED
-            __tsan_switch_to_fiber(caller_fiber, 0);
-            if (!stack_current_context && ex.tsan_fiber) {
-                __tsan_destroy_fiber(ex.tsan_fiber);
-                ex.tsan_fiber = nullptr;
-            }
-#endif
-            arm_pending_timer(loc);
-            unlock_pending_spin(loc);
-            run_pending_post_unlock(loc);
-            if (!stack_current_context && !loc.ex_ptr && !data->get_is_restartable())
-                complete_and_account<C>(loc, data, false, false, &run_guard);
-        } else {
-            run_scope_guard<C> run_guard(loc);
-#ifdef BOOST_USE_WINFIB
-            stack_current_context = boost::context::callcc(std::allocator_arg, boost::context::fixedsize_stack(1048576 /*1 mb*/), context_exec);
-#else
-            light_stack stack_alloc(1048576 /*1 mb*/);
-            auto ss = stack_alloc.allocate();
-    #if PLATFORM_LINUX || defined(FT_ASAN_FIBER_SWITCH)
-            ex.stack_ptr = ((char*)ss.sp) - ss.size;
-            ex.stack_size = ss.size;
     #endif
     #ifdef FT_TSAN_ENABLED
-            void* caller_fiber = __tsan_get_current_fiber();
-            ex.tsan_fiber = __tsan_create_fiber(0);
-            __tsan_switch_to_fiber(ex.tsan_fiber, 0);
+                __tsan_switch_to_fiber(caller_fiber, 0);
+                if (!ctx && ex.tsan_fiber) {
+                    __tsan_destroy_fiber(ex.tsan_fiber);
+                    ex.tsan_fiber = nullptr;
+                }
     #endif
-    #ifdef FT_ASAN_FIBER_SWITCH
-            void* asan_caller_fake = nullptr;
-            __sanitizer_start_switch_fiber(&asan_caller_fake, ex.stack_ptr, ex.stack_size);
-    #endif
-            stack_current_context = boost::context::callcc(std::allocator_arg, boost::context::preallocated(ss.sp, ss.size, ss), stack_alloc, context_exec);
-    #ifdef FT_ASAN_FIBER_SWITCH
-            {
-                const void* prev_bottom = nullptr;
-                size_t prev_size = 0;
-                __sanitizer_finish_switch_fiber(asan_caller_fake, &prev_bottom, &prev_size);
-            }
-    #endif
-    #ifdef FT_TSAN_ENABLED
-            __tsan_switch_to_fiber(caller_fiber, 0);
-            if (!stack_current_context && ex.tsan_fiber) {
-                __tsan_destroy_fiber(ex.tsan_fiber);
-                ex.tsan_fiber = nullptr;
-            }
-    #endif
-#endif
-            arm_pending_timer(loc);
-            unlock_pending_spin(loc);
-            run_pending_post_unlock(loc);
-            if (!stack_current_context && !loc.ex_ptr && !data->get_is_restartable())
-                complete_and_account<C>(loc, data, false, false, &run_guard);
-        }
-        if (loc.ex_ptr) {
-            {
-                run_scope_guard<C> run_guard(loc);
-#ifdef BOOST_USE_WINFIB
-                stack_current_context = boost::context::callcc(std::allocator_arg, boost::context::fixedsize_stack(1048576 /*1 mb*/), context_ex_handle);
-#else
+            } else {
                 light_stack stack_alloc(1048576 /*1 mb*/);
                 auto ss = stack_alloc.allocate();
     #if PLATFORM_LINUX || defined(FT_ASAN_FIBER_SWITCH)
@@ -336,25 +284,51 @@ namespace fast_task {
                 void* asan_caller_fake = nullptr;
                 __sanitizer_start_switch_fiber(&asan_caller_fake, ex.stack_ptr, ex.stack_size);
     #endif
-                stack_current_context = boost::context::callcc(std::allocator_arg, boost::context::preallocated(ss.sp, ss.size, ss), stack_alloc, context_ex_handle);
+                ctx = boost::context::callcc(std::allocator_arg, boost::context::preallocated(ss.sp, ss.size, ss), stack_alloc, entry);
     #ifdef FT_ASAN_FIBER_SWITCH
-                {
-                    const void* prev_bottom = nullptr;
-                    size_t prev_size = 0;
-                    __sanitizer_finish_switch_fiber(asan_caller_fake, &prev_bottom, &prev_size);
-                }
+                const void* prev_bottom = nullptr;
+                size_t prev_size = 0;
+                __sanitizer_finish_switch_fiber(asan_caller_fake, &prev_bottom, &prev_size);
     #endif
     #ifdef FT_TSAN_ENABLED
                 __tsan_switch_to_fiber(caller_fiber, 0);
-                if (!stack_current_context && ex.tsan_fiber) {
+                if (!ctx && ex.tsan_fiber) {
                     __tsan_destroy_fiber(ex.tsan_fiber);
                     ex.tsan_fiber = nullptr;
                 }
     #endif
+            }
 #endif
-                arm_pending_timer(loc);
-                unlock_pending_spin(loc);
-                run_pending_post_unlock(loc);
+        }
+    }
+
+    template <counter_mode C>
+    void in_stackfull_run(executors_local& loc, task_object* data) {
+        auto& ex = get_execution_data(data);
+        auto& stack_current_context = ex.context;
+        auto post_switch = [&]() {
+            arm_pending_timer(loc);
+            unlock_pending_spin(loc);
+            run_pending_post_unlock(loc);
+        };
+        if (stack_current_context) {
+            run_scope_guard<C> run_guard(loc);
+            switch_into_fiber<true>(ex, context_exec);
+            post_switch();
+            if (!stack_current_context && !loc.ex_ptr && !data->get_is_restartable())
+                complete_and_account<C>(loc, data, false, false, &run_guard);
+        } else {
+            run_scope_guard<C> run_guard(loc);
+            switch_into_fiber<false>(ex, context_exec);
+            post_switch();
+            if (!stack_current_context && !loc.ex_ptr && !data->get_is_restartable())
+                complete_and_account<C>(loc, data, false, false, &run_guard);
+        }
+        if (loc.ex_ptr) {
+            {
+                run_scope_guard<C> run_guard(loc);
+                switch_into_fiber<false>(ex, context_ex_handle);
+                post_switch();
                 loc.ex_ptr = nullptr;
                 if (!stack_current_context)
                     complete_and_account<C>(loc, data, false, true, &run_guard);

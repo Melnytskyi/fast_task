@@ -105,16 +105,12 @@ namespace fast_task::io::detail {
                 return;
             release_fd_epoch_ref(static_cast<epoll_reactor_state&>(base), h);
             completing_request_guard comp_guard(h);
-            op_finish_guard finish_guard;
             auto cb = linux_io_access::callback(h);
+            on_io_op_finished();
             if (!cb) {
-                finish_guard.release();
-                on_io_op_finished();
                 h->mark_completed();
                 return;
             }
-            finish_guard.release();
-            on_io_op_finished();
             try {
                 cb(h, res, flags);
             } catch (...) {

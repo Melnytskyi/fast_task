@@ -19,7 +19,6 @@
 
 namespace fast_task::net {
     struct opaque_network_state;
-    class tcp_socket;
 
     namespace detail {
         FT_API void set_next_net_deadline(fast_task::time_point tp) noexcept;
@@ -125,17 +124,10 @@ namespace fast_task::net {
             final_ret_t await_resume() {
                 if constexpr (Timed) {
                     if (timed_out_early_ || net_state_timed_out(state_)) {
-                        if constexpr (Expect) {
-                            if constexpr (std::is_void_v<Result>)
-                                return false;
-                            else
-                                return raw_ret_t{std::nullopt};
-                        } else {
-                            if constexpr (std::is_void_v<Result>)
-                                return false;
-                            else
-                                return std::nullopt;
-                        }
+                        if constexpr (std::is_void_v<Result>)
+                            return false;
+                        else
+                            return std::nullopt;
                     }
                 }
                 std::error_code ec = state_.get_error_code();

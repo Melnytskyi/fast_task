@@ -9,6 +9,16 @@
 namespace fast_task::c_api_detail {
     thread_local std::string tls_last_error;
 
+    static std::vector<fast_task::task> build_task_vector(const ft_task_t* const* tasks, size_t count) {
+        std::vector<fast_task::task> vec;
+        vec.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            if (tasks[i])
+                vec.push_back(tasks[i]->value);
+        }
+        return vec;
+    }
+
     void set_last_error(const char* msg) noexcept {
         try {
             tls_last_error = msg ? msg : "";
@@ -606,23 +616,13 @@ void* ft_task_user_data(const ft_task_t* task) {
 ft_status_t ft_task_start(const ft_task_t* task) {
     if (!task)
         return FT_STATUS_INVALID_ARGUMENT;
-    try {
-        task->value.start();
-        return FT_STATUS_OK;
-    } catch (...) {
-        return translate_exception();
-    }
+    FT_TRY_STATUS(task->value.start());
 }
 
 ft_status_t ft_task_await(const ft_task_t* task) {
     if (!task)
         return FT_STATUS_OK;
-    try {
-        task->value.await_task();
-        return FT_STATUS_OK;
-    } catch (...) {
-        return translate_exception();
-    }
+    FT_TRY_STATUS(task->value.await_task());
 }
 
 ft_status_t ft_task_await_until(const ft_task_t* task, ft_time_point_ns deadline, bool* out_ended) {
@@ -631,14 +631,11 @@ ft_status_t ft_task_await_until(const ft_task_t* task, ft_time_point_ns deadline
             *out_ended = true;
         return FT_STATUS_OK;
     }
-    try {
+    return ft_try_status([&]() {
         bool ended = task->value.await_task_until(ns_to_tp(deadline));
         if (out_ended)
             *out_ended = ended;
-        return FT_STATUS_OK;
-    } catch (...) {
-        return translate_exception();
-    }
+    });
 }
 
 ft_status_t ft_task_await_for(const ft_task_t* task, int64_t duration_ns, bool* out_ended) {
@@ -648,115 +645,75 @@ ft_status_t ft_task_await_for(const ft_task_t* task, int64_t duration_ns, bool* 
 ft_status_t ft_task_await_multiple(const ft_task_t* const* tasks, size_t count, bool make_start) {
     if (!tasks || count == 0)
         return FT_STATUS_OK;
-    try {
-        std::vector<fast_task::task> vec;
-        vec.reserve(count);
-        for (size_t i = 0; i < count; ++i) {
-            if (tasks[i])
-                vec.push_back(tasks[i]->value);
-        }
+    return ft_try_status([&]() {
+        auto vec = fast_task::c_api_detail::build_task_vector(tasks, count);
         fast_task::task::await_multiple(vec, make_start);
-        return FT_STATUS_OK;
-    } catch (...) {
-        return translate_exception();
-    }
+    });
 }
 
 ft_status_t ft_task_callback(const ft_task_t* task, const ft_task_t* cb_task) {
     if (!task || !cb_task)
         return FT_STATUS_INVALID_ARGUMENT;
-    try {
-        task->value.callback(cb_task->value);
-        return FT_STATUS_OK;
-    } catch (...) {
-        return translate_exception();
-    }
+    FT_TRY_STATUS(task->value.callback(cb_task->value));
 }
 
 ft_status_t ft_task_notify_cancel(const ft_task_t* task) {
     if (!task)
         return FT_STATUS_OK;
-    try {
-        task->value.notify_cancel();
-        return FT_STATUS_OK;
-    } catch (...) {
-        return translate_exception();
-    }
+    FT_TRY_STATUS(task->value.notify_cancel());
 }
 
 ft_status_t ft_task_await_notify_cancel(const ft_task_t* task) {
     if (!task)
         return FT_STATUS_OK;
-    try {
-        task->value.await_notify_cancel();
-        return FT_STATUS_OK;
-    } catch (...) {
-        return translate_exception();
-    }
+    FT_TRY_STATUS(task->value.await_notify_cancel());
 }
 
 ft_status_t ft_task_reset_awake(const ft_task_t* task) {
     if (!task)
         return FT_STATUS_INVALID_ARGUMENT;
-    try {
-        task->value.reset_awake();
-        return FT_STATUS_OK;
-    } catch (...) {
-        return translate_exception();
-    }
+    FT_TRY_STATUS(task->value.reset_awake());
 }
 
 ft_status_t ft_task_end_dummy(const ft_task_t* task, void (*fn)(void*, void*), void* ctx) {
     if (!task)
         return FT_STATUS_INVALID_ARGUMENT;
-    try {
+    return ft_try_status([&]() {
         task->value.end_dummy([fn, ctx](void* p) {
             if (fn)
                 fn(p, ctx);
         });
-        return FT_STATUS_OK;
-    } catch (...) {
-        return translate_exception();
-    }
+    });
 }
 
 ft_status_t ft_task_enter_wait(const ft_task_t* awaited, const ft_task_t* waiter, ft_enter_state_t* state, bool* out_ready) {
     if (!awaited || !waiter || !state)
         return FT_STATUS_INVALID_ARGUMENT;
-    try {
+    return ft_try_status([&]() {
         bool ready = awaited->value.enter_wait(waiter->value, *as_cpp_enter(state));
         if (out_ready)
             *out_ready = ready;
-        return FT_STATUS_OK;
-    } catch (...) {
-        return translate_exception();
-    }
+    });
 }
 
 ft_status_t ft_task_enter_wait_until(const ft_task_t* awaited, const ft_task_t* waiter, ft_enter_state_t* state, ft_time_point_ns deadline, bool* out_ready) {
     if (!awaited || !waiter || !state)
         return FT_STATUS_INVALID_ARGUMENT;
-    try {
+    return ft_try_status([&]() {
         bool ready = awaited->value.enter_wait_until(waiter->value, *as_cpp_enter(state), ns_to_tp(deadline));
         if (out_ready)
             *out_ready = ready;
-        return FT_STATUS_OK;
-    } catch (...) {
-        return translate_exception();
-    }
+    });
 }
 
 ft_status_t ft_task_enter_cancel(const ft_task_t* awaited, const ft_task_t* waiter, ft_enter_state_t* state, bool* out_ready) {
     if (!awaited || !waiter || !state)
         return FT_STATUS_INVALID_ARGUMENT;
-    try {
+    return ft_try_status([&]() {
         bool ready = awaited->value.enter_cancel(waiter->value, *as_cpp_enter(state));
         if (out_ready)
             *out_ready = ready;
-        return FT_STATUS_OK;
-    } catch (...) {
-        return translate_exception();
-    }
+    });
 }
 
 ft_coro_resume_hook_token_t ft_install_coro_resume_hook(const ft_task_t* task, bool (*fn)(void*), void* ctx, ft_status_t* out_status) {
@@ -792,21 +749,11 @@ bool ft_this_task_is_task(void) {
 }
 
 ft_status_t ft_this_task_yield(void) {
-    try {
-        fast_task::this_task::yield();
-        return FT_STATUS_OK;
-    } catch (...) {
-        return translate_exception();
-    }
+    FT_TRY_STATUS(fast_task::this_task::yield());
 }
 
 ft_status_t ft_this_task_sleep_until(ft_time_point_ns deadline) {
-    try {
-        fast_task::this_task::sleep_until(ns_to_tp(deadline));
-        return FT_STATUS_OK;
-    } catch (...) {
-        return translate_exception();
-    }
+    FT_TRY_STATUS(fast_task::this_task::sleep_until(ns_to_tp(deadline)));
 }
 
 ft_status_t ft_this_task_sleep_for(int64_t duration_ns) {
@@ -816,12 +763,7 @@ ft_status_t ft_this_task_sleep_for(int64_t duration_ns) {
 ft_status_t ft_this_task_switch_to(ft_worker_pool_t* pool) {
     if (!pool || !pool->ptr)
         return FT_STATUS_INVALID_ARGUMENT;
-    try {
-        fast_task::this_task::switch_to(*pool->ptr);
-        return FT_STATUS_OK;
-    } catch (...) {
-        return translate_exception();
-    }
+    FT_TRY_STATUS(fast_task::this_task::switch_to(*pool->ptr));
 }
 
 void ft_this_task_set_pool(ft_worker_pool_t* pool) {
@@ -842,12 +784,7 @@ ft_worker_pool_t* ft_this_task_current_pool(void) {
 }
 
 ft_status_t ft_this_task_check_cancellation(void) {
-    try {
-        fast_task::this_task::check_cancellation();
-        return FT_STATUS_OK;
-    } catch (...) {
-        return translate_exception();
-    }
+    FT_TRY_STATUS(fast_task::this_task::check_cancellation());
 }
 
 bool ft_this_task_is_cancellation_requested(void) {
@@ -855,25 +792,17 @@ bool ft_this_task_is_cancellation_requested(void) {
 }
 
 ft_status_t ft_this_task_self_cancel(void) {
-    try {
-        fast_task::this_task::self_cancel();
-        return FT_STATUS_OK;
-    } catch (...) {
-        return translate_exception();
-    }
+    FT_TRY_STATUS(fast_task::this_task::self_cancel());
 }
 
 ft_status_t ft_this_task_transfer_to(const ft_task_t* target, bool* out_transferred) {
     if (!target)
         return FT_STATUS_INVALID_ARGUMENT;
-    try {
+    return ft_try_status([&]() {
         bool res = fast_task::this_task::transfer_to(target->value);
         if (out_transferred)
             *out_transferred = res;
-        return FT_STATUS_OK;
-    } catch (...) {
-        return translate_exception();
-    }
+    });
 }
 
 void ft_this_task_the_coroutine_ended(const ft_task_t* task) {
@@ -889,27 +818,21 @@ void ft_this_task_the_coroutine_ended(const ft_task_t* task) {
 ft_status_t ft_this_task_enter_sleep_until(ft_enter_state_t* state, ft_time_point_ns deadline, bool* out_ready) {
     if (!state)
         return FT_STATUS_INVALID_ARGUMENT;
-    try {
+    return ft_try_status([&]() {
         bool res = fast_task::this_task::enter_sleep_until(*as_cpp_enter(state), ns_to_tp(deadline));
         if (out_ready)
             *out_ready = res;
-        return FT_STATUS_OK;
-    } catch (...) {
-        return translate_exception();
-    }
+    });
 }
 
 ft_status_t ft_this_task_enter_yield(ft_enter_state_t* state, bool* out_ready) {
     if (!state)
         return FT_STATUS_INVALID_ARGUMENT;
-    try {
+    return ft_try_status([&]() {
         bool res = fast_task::this_task::enter_yield(*as_cpp_enter(state));
         if (out_ready)
             *out_ready = res;
-        return FT_STATUS_OK;
-    } catch (...) {
-        return translate_exception();
-    }
+    });
 }
 
 /* Scheduler, Worker Pools & Contexts */
@@ -960,12 +883,11 @@ void ft_worker_pool_destroy(ft_worker_pool_t* pool) {
 
 ft_worker_pool_t* ft_worker_pool_global(void) {
     static ft_worker_pool global_wrapper{false, false, &fast_task::scheduler::worker_pool::global(), nullptr};
-    global_wrapper.ptr = &fast_task::scheduler::worker_pool::global();
     return &global_wrapper;
 }
 
 ft_status_t ft_worker_pool_configure_global(const ft_worker_pool_options_t* options) {
-    try {
+    return ft_try_status([&]() {
         std::unique_ptr<c_worker_hook_state> hook_state;
         auto cpp_opts = to_cpp_pool_opts(options, hook_state);
         fast_task::scheduler::worker_pool::configure_global(std::move(cpp_opts));
@@ -973,10 +895,7 @@ ft_status_t ft_worker_pool_configure_global(const ft_worker_pool_options_t* opti
             static auto* immortal_global_hooks = new std::vector<std::unique_ptr<c_worker_hook_state>>();
             immortal_global_hooks->push_back(std::move(hook_state));
         }
-        return FT_STATUS_OK;
-    } catch (...) {
-        return translate_exception();
-    }
+    });
 }
 
 bool ft_worker_pool_is_global(const ft_worker_pool_t* pool) {
@@ -986,12 +905,7 @@ bool ft_worker_pool_is_global(const ft_worker_pool_t* pool) {
 ft_status_t ft_worker_pool_join(ft_worker_pool_t* pool, ft_worker_context_t* ctx) {
     if (!pool || !pool->ptr || !ctx)
         return FT_STATUS_INVALID_ARGUMENT;
-    try {
-        pool->ptr->join_pool(ctx->ref());
-        return FT_STATUS_OK;
-    } catch (...) {
-        return translate_exception();
-    }
+    FT_TRY_STATUS(pool->ptr->join_pool(ctx->ref()));
 }
 
 void ft_worker_pool_leave(ft_worker_pool_t* pool, ft_worker_context_t* ctx) {
@@ -1007,12 +921,7 @@ void ft_worker_pool_bind(ft_worker_pool_t* pool, const ft_task_t* task) {
 ft_status_t ft_worker_pool_post(ft_worker_pool_t* pool, const ft_task_t* task) {
     if (!pool || !pool->ptr || !task)
         return FT_STATUS_INVALID_ARGUMENT;
-    try {
-        pool->ptr->post(task->value);
-        return FT_STATUS_OK;
-    } catch (...) {
-        return translate_exception();
-    }
+    FT_TRY_STATUS(pool->ptr->post(task->value));
 }
 
 ft_status_t ft_worker_pool_post_batch(ft_worker_pool_t* pool, const ft_task_t* const* tasks, size_t count) {
@@ -1020,29 +929,16 @@ ft_status_t ft_worker_pool_post_batch(ft_worker_pool_t* pool, const ft_task_t* c
         return FT_STATUS_INVALID_ARGUMENT;
     if (!tasks || count == 0)
         return FT_STATUS_OK;
-    try {
-        std::vector<fast_task::task> vec;
-        vec.reserve(count);
-        for (size_t i = 0; i < count; ++i) {
-            if (tasks[i])
-                vec.push_back(tasks[i]->value);
-        }
+    return ft_try_status([&]() {
+        auto vec = fast_task::c_api_detail::build_task_vector(tasks, count);
         pool->ptr->post(std::span<const fast_task::task>(vec.data(), vec.size()));
-        return FT_STATUS_OK;
-    } catch (...) {
-        return translate_exception();
-    }
+    });
 }
 
 ft_status_t ft_worker_pool_schedule_until(ft_worker_pool_t* pool, const ft_task_t* task, ft_time_point_ns deadline) {
     if (!pool || !pool->ptr || !task)
         return FT_STATUS_INVALID_ARGUMENT;
-    try {
-        pool->ptr->schedule_until(task->value, ns_to_tp(deadline));
-        return FT_STATUS_OK;
-    } catch (...) {
-        return translate_exception();
-    }
+    FT_TRY_STATUS(pool->ptr->schedule_until(task->value, ns_to_tp(deadline)));
 }
 
 ft_status_t ft_worker_pool_schedule_for(ft_worker_pool_t* pool, const ft_task_t* task, int64_t duration_ns) {
@@ -1052,34 +948,19 @@ ft_status_t ft_worker_pool_schedule_for(ft_worker_pool_t* pool, const ft_task_t*
 ft_status_t ft_worker_pool_request_workers(ft_worker_pool_t* pool, uint16_t target) {
     if (!pool || !pool->ptr)
         return FT_STATUS_INVALID_ARGUMENT;
-    try {
-        pool->ptr->request_workers(target);
-        return FT_STATUS_OK;
-    } catch (...) {
-        return translate_exception();
-    }
+    FT_TRY_STATUS(pool->ptr->request_workers(target));
 }
 
 ft_status_t ft_worker_pool_add_workers(ft_worker_pool_t* pool, uint16_t count) {
     if (!pool || !pool->ptr)
         return FT_STATUS_INVALID_ARGUMENT;
-    try {
-        pool->ptr->add_workers(count);
-        return FT_STATUS_OK;
-    } catch (...) {
-        return translate_exception();
-    }
+    FT_TRY_STATUS(pool->ptr->add_workers(count));
 }
 
 ft_status_t ft_worker_pool_remove_workers(ft_worker_pool_t* pool, uint16_t count) {
     if (!pool || !pool->ptr)
         return FT_STATUS_INVALID_ARGUMENT;
-    try {
-        pool->ptr->remove_workers(count);
-        return FT_STATUS_OK;
-    } catch (...) {
-        return translate_exception();
-    }
+    FT_TRY_STATUS(pool->ptr->remove_workers(count));
 }
 
 void ft_worker_pool_pause(ft_worker_pool_t* pool) {
@@ -1099,23 +980,13 @@ bool ft_worker_pool_is_paused(const ft_worker_pool_t* pool) {
 ft_status_t ft_worker_pool_set_min_workers(ft_worker_pool_t* pool, uint16_t min) {
     if (!pool || !pool->ptr)
         return FT_STATUS_INVALID_ARGUMENT;
-    try {
-        pool->ptr->set_min_workers(min);
-        return FT_STATUS_OK;
-    } catch (...) {
-        return translate_exception();
-    }
+    FT_TRY_STATUS(pool->ptr->set_min_workers(min));
 }
 
 ft_status_t ft_worker_pool_set_max_workers(ft_worker_pool_t* pool, uint16_t max) {
     if (!pool || !pool->ptr)
         return FT_STATUS_INVALID_ARGUMENT;
-    try {
-        pool->ptr->set_max_workers(max);
-        return FT_STATUS_OK;
-    } catch (...) {
-        return translate_exception();
-    }
+    FT_TRY_STATUS(pool->ptr->set_max_workers(max));
 }
 
 ft_worker_pool_stats_t ft_worker_pool_stats(const ft_worker_pool_t* pool) {
@@ -1158,27 +1029,21 @@ bool ft_worker_context_is_joined(const ft_worker_context_t* ctx) {
 ft_status_t ft_worker_context_next(ft_worker_context_t* ctx, bool* out_ran) {
     if (!ctx)
         return FT_STATUS_INVALID_ARGUMENT;
-    try {
+    return ft_try_status([&]() {
         bool r = ctx->ref().next();
         if (out_ran)
             *out_ran = r;
-        return FT_STATUS_OK;
-    } catch (...) {
-        return translate_exception();
-    }
+    });
 }
 
 ft_status_t ft_worker_context_next_until(ft_worker_context_t* ctx, ft_time_point_ns deadline, bool* out_ran) {
     if (!ctx)
         return FT_STATUS_INVALID_ARGUMENT;
-    try {
+    return ft_try_status([&]() {
         bool r = ctx->ref().next_until(ns_to_tp(deadline));
         if (out_ran)
             *out_ran = r;
-        return FT_STATUS_OK;
-    } catch (...) {
-        return translate_exception();
-    }
+    });
 }
 
 ft_status_t ft_worker_context_next_for(ft_worker_context_t* ctx, int64_t duration_ns, bool* out_ran) {
@@ -1188,53 +1053,41 @@ ft_status_t ft_worker_context_next_for(ft_worker_context_t* ctx, int64_t duratio
 ft_status_t ft_worker_context_poll_all(ft_worker_context_t* ctx, size_t* out_ran) {
     if (!ctx)
         return FT_STATUS_INVALID_ARGUMENT;
-    try {
+    return ft_try_status([&]() {
         size_t r = ctx->ref().poll_all();
         if (out_ran)
             *out_ran = r;
-        return FT_STATUS_OK;
-    } catch (...) {
-        return translate_exception();
-    }
+    });
 }
 
 ft_status_t ft_worker_context_poll_drained(ft_worker_context_t* ctx, size_t* out_ran) {
     if (!ctx)
         return FT_STATUS_INVALID_ARGUMENT;
-    try {
+    return ft_try_status([&]() {
         size_t r = ctx->ref().poll_drained();
         if (out_ran)
             *out_ran = r;
-        return FT_STATUS_OK;
-    } catch (...) {
-        return translate_exception();
-    }
+    });
 }
 
 ft_status_t ft_worker_context_poll(ft_worker_context_t* ctx, size_t count, size_t* out_ran) {
     if (!ctx)
         return FT_STATUS_INVALID_ARGUMENT;
-    try {
+    return ft_try_status([&]() {
         size_t r = ctx->ref().poll(count);
         if (out_ran)
             *out_ran = r;
-        return FT_STATUS_OK;
-    } catch (...) {
-        return translate_exception();
-    }
+    });
 }
 
 ft_status_t ft_worker_context_poll_until(ft_worker_context_t* ctx, size_t count, ft_time_point_ns deadline, size_t* out_ran) {
     if (!ctx)
         return FT_STATUS_INVALID_ARGUMENT;
-    try {
+    return ft_try_status([&]() {
         size_t r = ctx->ref().poll_until(count, ns_to_tp(deadline));
         if (out_ran)
             *out_ran = r;
-        return FT_STATUS_OK;
-    } catch (...) {
-        return translate_exception();
-    }
+    });
 }
 
 ft_status_t ft_worker_context_poll_for(ft_worker_context_t* ctx, size_t count, int64_t duration_ns, size_t* out_ran) {
@@ -1244,12 +1097,7 @@ ft_status_t ft_worker_context_poll_for(ft_worker_context_t* ctx, size_t count, i
 ft_status_t ft_scheduler_schedule_until(const ft_task_t* task, ft_time_point_ns deadline) {
     if (!task)
         return FT_STATUS_INVALID_ARGUMENT;
-    try {
-        fast_task::scheduler::schedule_until(task->value, ns_to_tp(deadline));
-        return FT_STATUS_OK;
-    } catch (...) {
-        return translate_exception();
-    }
+    FT_TRY_STATUS(fast_task::scheduler::schedule_until(task->value, ns_to_tp(deadline)));
 }
 
 ft_status_t ft_scheduler_schedule_for(const ft_task_t* task, int64_t duration_ns) {
@@ -1259,56 +1107,28 @@ ft_status_t ft_scheduler_schedule_for(const ft_task_t* task, int64_t duration_ns
 ft_status_t ft_scheduler_start(const ft_task_t* task) {
     if (!task)
         return FT_STATUS_INVALID_ARGUMENT;
-    try {
-        fast_task::scheduler::start(task->value);
-        return FT_STATUS_OK;
-    } catch (...) {
-        return translate_exception();
-    }
+    FT_TRY_STATUS(fast_task::scheduler::start(task->value));
 }
 
 ft_status_t ft_scheduler_start_batch(const ft_task_t* const* tasks, size_t count) {
     if (!tasks || count == 0)
         return FT_STATUS_OK;
-    try {
-        std::vector<fast_task::task> vec;
-        vec.reserve(count);
-        for (size_t i = 0; i < count; ++i) {
-            if (tasks[i])
-                vec.push_back(tasks[i]->value);
-        }
+    return ft_try_status([&]() {
+        auto vec = fast_task::c_api_detail::build_task_vector(tasks, count);
         fast_task::scheduler::start(vec);
-        return FT_STATUS_OK;
-    } catch (...) {
-        return translate_exception();
-    }
+    });
 }
 
 ft_status_t ft_scheduler_become_task_executor(void) {
-    try {
-        fast_task::scheduler::become_task_executor();
-        return FT_STATUS_OK;
-    } catch (...) {
-        return translate_exception();
-    }
+    FT_TRY_STATUS(fast_task::scheduler::become_task_executor());
 }
 
 ft_status_t ft_scheduler_await_no_tasks(bool be_worker) {
-    try {
-        fast_task::scheduler::await_no_tasks(be_worker);
-        return FT_STATUS_OK;
-    } catch (...) {
-        return translate_exception();
-    }
+    FT_TRY_STATUS(fast_task::scheduler::await_no_tasks(be_worker));
 }
 
 ft_status_t ft_scheduler_await_end_tasks(bool be_worker) {
-    try {
-        fast_task::scheduler::await_end_tasks(be_worker);
-        return FT_STATUS_OK;
-    } catch (...) {
-        return translate_exception();
-    }
+    FT_TRY_STATUS(fast_task::scheduler::await_end_tasks(be_worker));
 }
 
 void ft_scheduler_explicit_start_timer(void) {
@@ -1329,15 +1149,12 @@ ft_task_t* ft_scheduler_current_context_task(void) {
 }
 
 ft_status_t ft_scheduler_request_stw(void (*fn)(void* user_data), void* user_data) {
-    try {
+    return ft_try_status([&]() {
         fast_task::scheduler::request_stw([fn, user_data]() {
             if (fn)
                 fn(user_data);
         });
-        return FT_STATUS_OK;
-    } catch (...) {
-        return translate_exception();
-    }
+    });
 }
 
 void ft_scheduler_clean_up(void) {
@@ -1355,7 +1172,7 @@ bool ft_scheduler_preemption_enabled(void) {
 ft_status_t ft_scheduler_get_runtime_stats(ft_runtime_stats_t* out_stats) {
     if (!out_stats)
         return FT_STATUS_INVALID_ARGUMENT;
-    try {
+    return ft_try_status([&]() {
         auto st = fast_task::scheduler::get_runtime_stats();
         out_stats->active_pools = st.active_pools;
         out_stats->total_active_workers = st.total_active_workers;
@@ -1374,10 +1191,7 @@ ft_status_t ft_scheduler_get_runtime_stats(ft_runtime_stats_t* out_stats) {
         } else {
             out_stats->pools = nullptr;
         }
-        return FT_STATUS_OK;
-    } catch (...) {
-        return translate_exception();
-    }
+    });
 }
 
 void ft_runtime_stats_free(ft_runtime_stats_t* stats) {
@@ -1388,88 +1202,93 @@ void ft_runtime_stats_free(ft_runtime_stats_t* stats) {
     stats->pool_count = 0;
 }
 
+#define FT_IO_URING_SCALAR_FIELDS(X) \
+    X(worker_entries)                \
+    X(shared_entries)                \
+    X(fixed_file_slots)              \
+    X(submit_batch_size)             \
+    X(adaptive_ring_sizing)          \
+    X(enable_sqpoll)                 \
+    X(sqpoll_idle_ms)
+
+#define FT_IO_EPOLL_SCALAR_FIELDS(X) \
+    X(poller_threads)                \
+    X(file_pool_threads)             \
+    X(fast_fd_table_limit)           \
+    X(submit_batch_size)             \
+    X(max_events_per_wait)
+
+#define FT_IO_IOCP_SCALAR_FIELDS(X)          \
+    X(poller_threads)                        \
+    X(concurrency_hint)                      \
+    X(dequeue_batch_size)                    \
+    X(skip_completion_port_on_sync_success)  \
+    X(shutdown_drain_timeout_ms)
+
 void ft_io_uring_config_init(ft_io_uring_config_t* cfg) {
-    if (!cfg)
-        return;
+    if (!cfg) return;
     fast_task::scheduler::io::backend::io_uring def{};
     cfg->mode = static_cast<ft_io_uring_mode_t>(def.mode);
     cfg->polling = static_cast<ft_io_polling_mode_t>(def.polling);
-    cfg->worker_entries = def.worker_entries;
-    cfg->shared_entries = def.shared_entries;
-    cfg->fixed_file_slots = def.fixed_file_slots;
-    cfg->submit_batch_size = def.submit_batch_size;
-    cfg->adaptive_ring_sizing = def.adaptive_ring_sizing;
-    cfg->enable_sqpoll = def.enable_sqpoll;
-    cfg->sqpoll_idle_ms = def.sqpoll_idle_ms;
+#define FT_COPY(f) cfg->f = def.f;
+    FT_IO_URING_SCALAR_FIELDS(FT_COPY)
+#undef FT_COPY
 }
 
 void ft_io_epoll_config_init(ft_io_epoll_config_t* cfg) {
-    if (!cfg)
-        return;
+    if (!cfg) return;
     fast_task::scheduler::io::backend::epoll def{};
     cfg->polling = static_cast<ft_io_polling_mode_t>(def.polling);
-    cfg->poller_threads = def.poller_threads;
     cfg->file_mode = static_cast<ft_io_epoll_file_mode_t>(def.file_mode);
-    cfg->file_pool_threads = def.file_pool_threads;
-    cfg->fast_fd_table_limit = def.fast_fd_table_limit;
-    cfg->submit_batch_size = def.submit_batch_size;
-    cfg->max_events_per_wait = def.max_events_per_wait;
+#define FT_COPY(f) cfg->f = def.f;
+    FT_IO_EPOLL_SCALAR_FIELDS(FT_COPY)
+#undef FT_COPY
 }
 
 void ft_io_iocp_config_init(ft_io_iocp_config_t* cfg) {
-    if (!cfg)
-        return;
+    if (!cfg) return;
     fast_task::scheduler::io::backend::iocp def{};
     cfg->polling = static_cast<ft_io_polling_mode_t>(def.polling);
-    cfg->poller_threads = def.poller_threads;
-    cfg->concurrency_hint = def.concurrency_hint;
-    cfg->dequeue_batch_size = def.dequeue_batch_size;
-    cfg->skip_completion_port_on_sync_success = def.skip_completion_port_on_sync_success;
-    cfg->shutdown_drain_timeout_ms = def.shutdown_drain_timeout_ms;
+#define FT_COPY(f) cfg->f = def.f;
+    FT_IO_IOCP_SCALAR_FIELDS(FT_COPY)
+#undef FT_COPY
 }
 
 ft_io_configure_result_t ft_scheduler_io_configure_uring(const ft_io_uring_config_t* cfg) {
-    if (!cfg)
-        return FT_IO_CONFIG_INVALID_CONFIG;
+    if (!cfg) return FT_IO_CONFIG_INVALID_CONFIG;
     fast_task::scheduler::io::backend::io_uring cpp{};
     cpp.mode = static_cast<fast_task::scheduler::io::backend::uring_mode>(cfg->mode);
     cpp.polling = static_cast<fast_task::scheduler::io::polling_mode>(cfg->polling);
-    cpp.worker_entries = cfg->worker_entries;
-    cpp.shared_entries = cfg->shared_entries;
-    cpp.fixed_file_slots = cfg->fixed_file_slots;
-    cpp.submit_batch_size = cfg->submit_batch_size;
-    cpp.adaptive_ring_sizing = cfg->adaptive_ring_sizing;
-    cpp.enable_sqpoll = cfg->enable_sqpoll;
-    cpp.sqpoll_idle_ms = cfg->sqpoll_idle_ms;
+#define FT_COPY(f) cpp.f = cfg->f;
+    FT_IO_URING_SCALAR_FIELDS(FT_COPY)
+#undef FT_COPY
     return static_cast<ft_io_configure_result_t>(fast_task::scheduler::io::configure(cpp));
 }
 
 ft_io_configure_result_t ft_scheduler_io_configure_epoll(const ft_io_epoll_config_t* cfg) {
-    if (!cfg)
-        return FT_IO_CONFIG_INVALID_CONFIG;
+    if (!cfg) return FT_IO_CONFIG_INVALID_CONFIG;
     fast_task::scheduler::io::backend::epoll cpp{};
     cpp.polling = static_cast<fast_task::scheduler::io::polling_mode>(cfg->polling);
-    cpp.poller_threads = cfg->poller_threads;
     cpp.file_mode = static_cast<fast_task::scheduler::io::backend::epoll_file_mode>(cfg->file_mode);
-    cpp.file_pool_threads = cfg->file_pool_threads;
-    cpp.fast_fd_table_limit = cfg->fast_fd_table_limit;
-    cpp.submit_batch_size = cfg->submit_batch_size;
-    cpp.max_events_per_wait = cfg->max_events_per_wait;
+#define FT_COPY(f) cpp.f = cfg->f;
+    FT_IO_EPOLL_SCALAR_FIELDS(FT_COPY)
+#undef FT_COPY
     return static_cast<ft_io_configure_result_t>(fast_task::scheduler::io::configure(cpp));
 }
 
 ft_io_configure_result_t ft_scheduler_io_configure_iocp(const ft_io_iocp_config_t* cfg) {
-    if (!cfg)
-        return FT_IO_CONFIG_INVALID_CONFIG;
+    if (!cfg) return FT_IO_CONFIG_INVALID_CONFIG;
     fast_task::scheduler::io::backend::iocp cpp{};
     cpp.polling = static_cast<fast_task::scheduler::io::polling_mode>(cfg->polling);
-    cpp.poller_threads = cfg->poller_threads;
-    cpp.concurrency_hint = cfg->concurrency_hint;
-    cpp.dequeue_batch_size = cfg->dequeue_batch_size;
-    cpp.skip_completion_port_on_sync_success = cfg->skip_completion_port_on_sync_success;
-    cpp.shutdown_drain_timeout_ms = cfg->shutdown_drain_timeout_ms;
+#define FT_COPY(f) cpp.f = cfg->f;
+    FT_IO_IOCP_SCALAR_FIELDS(FT_COPY)
+#undef FT_COPY
     return static_cast<ft_io_configure_result_t>(fast_task::scheduler::io::configure(cpp));
 }
+
+#undef FT_IO_URING_SCALAR_FIELDS
+#undef FT_IO_EPOLL_SCALAR_FIELDS
+#undef FT_IO_IOCP_SCALAR_FIELDS
 
 ft_io_configure_result_t ft_scheduler_io_configure_automatic(void) {
     return static_cast<ft_io_configure_result_t>(
@@ -1489,19 +1308,21 @@ ft_io_active_backend_t ft_scheduler_io_current_backend(void) {
 /* Diagnostics / Debug */
 ft_status_t ft_debug_save_program_state_dump(const char* path) {
     if (!path) return FT_STATUS_INVALID_ARGUMENT;
-    try { fast_task::debug::save_program_state_dump(path); return FT_STATUS_OK; } catch (...) { return translate_exception(); }
+    FT_TRY_STATUS(fast_task::debug::save_program_state_dump(path));
 }
 ft_status_t ft_debug_count_live_tasks(size_t* out_count) {
     if (!out_count) return FT_STATUS_INVALID_ARGUMENT;
-    try {
-        auto vec = ::collect_task_objects();
-        *out_count = vec.size();
-        return FT_STATUS_OK;
-    } catch (...) { return translate_exception(); }
+    return ft_try_status([&]() {
+        size_t count = 0;
+        fast_task::debug::iterate_task_objects([](const fast_task::task_object&, void* ud) {
+            ++(*static_cast<size_t*>(ud));
+        }, &count);
+        *out_count = count;
+    });
 }
 ft_status_t ft_debug_iterate_live_tasks(void (*cb)(uintptr_t task_id, int status, bool is_ended, void* user_data), void* user_data) {
     if (!cb) return FT_STATUS_INVALID_ARGUMENT;
-    try {
+    return ft_try_status([&]() {
         struct iter_ctx {
             void (*cb)(uintptr_t, int, bool, void*);
             void* ud;
@@ -1513,8 +1334,7 @@ ft_status_t ft_debug_iterate_live_tasks(void (*cb)(uintptr_t task_id, int status
             },
             &ctx
         );
-        return FT_STATUS_OK;
-    } catch (...) { return translate_exception(); }
+    });
 }
 
 

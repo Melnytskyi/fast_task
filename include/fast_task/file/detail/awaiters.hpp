@@ -251,17 +251,10 @@ namespace fast_task::file {
             final_ret_t await_resume() {
                 if constexpr (Timed) {
                     if (timed_out_early_ || file_state_timed_out(state_)) {
-                        if constexpr (Expect) {
-                            if constexpr (std::is_void_v<Result>)
-                                return false;
-                            else
-                                return raw_ret_t{std::nullopt};
-                        } else {
-                            if constexpr (std::is_void_v<Result>)
-                                return false;
-                            else
-                                return std::nullopt;
-                        }
+                        if constexpr (std::is_void_v<Result>)
+                            return false;
+                        else
+                            return std::nullopt;
                     }
                 }
                 const auto err = state_.get_error();

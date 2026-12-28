@@ -15,7 +15,6 @@
 #include <atomic>
 #include <cstddef>
 #include <exception>
-#include <functional>
 #include <thread>
 #include <type_traits>
 #include <utility>

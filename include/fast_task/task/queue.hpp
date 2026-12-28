@@ -18,7 +18,6 @@ namespace fast_task {
     class FT_API queue {
         friend struct debug::_debug_collect;
         struct queue_handle* handle;
-        friend void __TaskQueue_add_leave(struct queue_handle* tqh);
 
     public:
         queue(size_t at_execution_max = 1);

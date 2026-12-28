@@ -23,9 +23,11 @@ namespace fast_task::net {
     ::WSADATA wsaData{};
 
     void wait_sync_net_op_erased(void* ctx, bool (*enter_fn)(void*, const task&)) {
-        wait_sync_net_op([&](const task& t) {
-            return enter_fn(ctx, t);
-        });
+        detail::wait_sync_net_op_impl(
+            tl_sync_waiter,
+            [](native_waiter& w) { wait_native_io_win(w); },
+            [&](const task& t) { return enter_fn(ctx, t); }
+        );
     }
 
     void init_win_fns(SOCKET sock) {

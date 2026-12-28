@@ -7,7 +7,7 @@
 #ifndef FAST_TASK_INCLUDE_TASK_SEMAPHORE
 #define FAST_TASK_INCLUDE_TASK_SEMAPHORE
 
-#include "../native.hpp"
+#include "../native/spin_lock.hpp"
 #include "enter_state.hpp"
 #include "fwd.hpp"
 #include <array>

@@ -135,10 +135,10 @@ TEST(TimingWheelOwnershipStandaloneTest, CollectExpiredRethrowsFirstExceptionAnd
     EXPECT_EQ(calls, 2);
     EXPECT_TRUE(wheel.empty());
 
-    // Generation increments cleanly on subsequent arm_replacing.
+    // Generation increments cleanly on subsequent cancel + arm.
     const uint32_t g1 = n1.generation();
-    EXPECT_EQ(wheel.arm_replacing(n1, tick + 100ULL, fast_task::timer_payload{&td1, td1.get_awake_check(), 0}),
-              fast_task::remove_result::fired);
+    EXPECT_EQ(wheel.cancel(n1), fast_task::remove_result::fired);
+    EXPECT_TRUE(wheel.arm(n1, tick + 100ULL, fast_task::timer_payload{&td1, td1.get_awake_check(), 0}));
     EXPECT_NE(n1.generation(), g1);
     EXPECT_EQ(wheel.cancel(n1), fast_task::remove_result::removed);
     EXPECT_TRUE(wheel.empty());

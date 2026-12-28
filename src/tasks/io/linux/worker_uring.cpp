@@ -68,10 +68,6 @@ namespace fast_task::io {
             if (!wake_sent.exchange(true, std::memory_order_acq_rel))
                 detail::wake_eventfd(core.wakeup_eventfd);
         }
-
-        void submit_cancel(io_request*, io_request*, bool) noexcept override {
-            // Remote cancels go through worker_uring_try_submit_cancel under registry lock.
-        }
     };
 
     namespace {
@@ -597,7 +593,6 @@ namespace fast_task::io {
             if (st->ring) {
                 if (st->ring->sq_fatal)
                     return nullptr;
-                detail::mark_io_initialized();
                 return st->ring;
             }
             if (st->local_io_failed)
@@ -671,13 +666,11 @@ namespace fast_task::io {
             if (!is_resubmit && req.opcode != operations::async_cancel)
                 linux_io_access::cancel_requested(handle).store(false, std::memory_order_relaxed);
 
-            uring_core::prep_status status;
+            uring_core::prep_status status = uring_core::prep_status::sq_full;
             bool need_flush = false;
-            {
-                interrupt_unsafe_region ir;
-                r->core.fixed_files.sweep_stale(&r->core.ring);
+            auto try_prep_locked = [&](bool flush_on_full) {
                 status = r->core.prep_sqe(handle);
-                if (status == uring_core::prep_status::sq_full) {
+                if (flush_on_full && status == uring_core::prep_status::sq_full) {
                     flush_sq_locked(r);
                     status = r->core.prep_sqe(handle);
                 }
@@ -689,33 +682,24 @@ namespace fast_task::io {
                     if (!deferred || r->pending_sq >= active_submit_batch_size())
                         need_flush = true;
                 }
+            };
+            {
+                interrupt_unsafe_region ir;
+                r->core.fixed_files.sweep_stale(&r->core.ring);
+                try_prep_locked(true);
+            }
+            if (status == uring_core::prep_status::sq_full) {
+                drain_cqes(r, /*draining_for_exit=*/false);
+                interrupt_unsafe_region ir;
+                try_prep_locked(false);
             }
             if (status == uring_core::prep_status::cancelled) {
                 maybe_release_ring_active_token(r);
                 return local_submit_result::cancelled;
             }
             if (status == uring_core::prep_status::sq_full) {
-                drain_cqes(r, /*draining_for_exit=*/false);
-                {
-                    interrupt_unsafe_region ir;
-                    status = r->core.prep_sqe(handle);
-                    if (status == uring_core::prep_status::ok) {
-                        linux_io_access::owner_engine(handle).store(linux_io_access::tag_worker_engine(r), std::memory_order_release);
-                        linux_io_access::mark_in_flight(handle);
-                        local_in_flight_inc(r);
-                        ++r->pending_sq;
-                        if (!deferred || r->pending_sq >= active_submit_batch_size())
-                            need_flush = true;
-                    }
-                }
-                if (status == uring_core::prep_status::cancelled) {
-                    maybe_release_ring_active_token(r);
-                    return local_submit_result::cancelled;
-                }
-                if (status == uring_core::prep_status::sq_full) {
-                    maybe_release_ring_active_token(r);
-                    return local_submit_result::fallback_tier2;
-                }
+                maybe_release_ring_active_token(r);
+                return local_submit_result::fallback_tier2;
             }
             if (need_flush) {
                 interrupt_unsafe_region ir;
@@ -1075,12 +1059,6 @@ namespace fast_task::io {
             loc->local_io = nullptr;
             teardown_worker_ring(st);
             delete st;
-        }
-
-        void cleanup_fd_local(int fd) noexcept {
-            (void)fd;
-            // Regular-file fixed-FD entries are invalidated across all rings via notify_fixed_fd_closed.
-            // Socket/pipe FDs are never registered as fixed files.
         }
 
         void notify_fixed_fd_closed(int fd) noexcept {

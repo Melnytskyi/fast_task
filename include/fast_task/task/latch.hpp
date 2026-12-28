@@ -9,7 +9,6 @@
 
 #include "../clock.hpp"
 #include "../internal/futex.hpp"
-#include "../interrupt.hpp"
 #include "enter_state.hpp"
 #include "event.hpp"
 #include "task.hpp"

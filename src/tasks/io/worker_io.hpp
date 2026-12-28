@@ -30,7 +30,6 @@ namespace fast_task::io {
         bool reap_local_io(executors_local* loc) noexcept;
         void park_local_io(worker_pool_storage& pool, executors_local* loc, stw_active_guard& guard, bool claim_driver) noexcept;
         void on_worker_thread_exit(executors_local* loc) noexcept;
-        void cleanup_fd_local(int fd) noexcept;
         void notify_fixed_fd_closed(int fd) noexcept;
         bool has_any_in_flight() noexcept;
         bool prefer_batched_submission() noexcept;
@@ -44,7 +43,6 @@ namespace fast_task::io {
         inline bool reap_local_io(executors_local*) noexcept { return false; }
         inline void park_local_io(worker_pool_storage&, executors_local*, stw_active_guard&, bool) noexcept {}
         inline void on_worker_thread_exit(executors_local*) noexcept {}
-        inline void cleanup_fd_local(int) noexcept {}
         inline void notify_fixed_fd_closed(int) noexcept {}
         inline bool has_any_in_flight() noexcept { return false; }
         inline bool prefer_batched_submission() noexcept { return false; }

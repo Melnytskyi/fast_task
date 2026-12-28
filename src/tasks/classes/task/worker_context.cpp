@@ -274,7 +274,6 @@ namespace fast_task::scheduler {
             return 0;
 
         stw_active_guard guard(glob.stw, local.stw);
-        check_stw();
 
         size_t done = run_batch(&local, count);
 
@@ -292,7 +291,6 @@ namespace fast_task::scheduler {
 #endif
 
         stw_active_guard guard(glob.stw, local.stw);
-        check_stw();
 
         bool retire = false;
         size_t total = run_batch(&local, SIZE_MAX, &retire);
@@ -339,7 +337,6 @@ namespace fast_task::scheduler {
             WhileCond&& keep_waiting
         ) {
             stw_active_guard guard(glob.stw, local.stw);
-            check_stw();
 
             scheduler_event& work_event = home.work_event;
             bool waited = false;

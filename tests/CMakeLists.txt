@@ -45,7 +45,7 @@ function(add_ft_test TARGET_NAME SOURCE_FILE)
         target_compile_options(${TARGET_NAME} PRIVATE -mcx16)
     endif()
     
-    gtest_discover_tests(${TARGET_NAME})
+    gtest_discover_tests(${TARGET_NAME} PROPERTIES TIMEOUT 30)
 endfunction()
 
 add_subdirectory(allocator)

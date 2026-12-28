@@ -16,9 +16,11 @@ namespace fast_task::net {
     thread_local native_waiter* tl_sync_waiter = nullptr;
 
     void wait_sync_net_op_erased(void* ctx, bool (*enter_fn)(void*, const task&)) {
-        wait_sync_net_op([&](const task& t) {
-            return enter_fn(ctx, t);
-        });
+        detail::wait_sync_net_op_impl(
+            tl_sync_waiter,
+            [](native_waiter& w) { wait_native_io(w); },
+            [&](const task& t) { return enter_fn(ctx, t); }
+        );
     }
 
     namespace {

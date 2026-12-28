@@ -34,22 +34,6 @@ namespace fast_task {
             return final_awaiter{std::move(task_object)};
         }
     };
-
-    struct FT_API base_coro_handle {
-        std::coroutine_handle<> handle;
-        task_promise_base* promise = nullptr;
-
-        template <class Promise>
-        base_coro_handle(std::coroutine_handle<Promise> h)
-            : handle(h), promise(&h.promise()) {}
-
-        base_coro_handle() = default;
-        base_coro_handle(const base_coro_handle&) = default;
-        base_coro_handle(base_coro_handle&& other) noexcept = default;
-
-        base_coro_handle& operator=(const base_coro_handle&) = default;
-        base_coro_handle& operator=(base_coro_handle&& other) noexcept = default;
-    };
 }
 
 #endif /* FAST_TASK_INCLUDE_COROUTINE_PROMISE */
