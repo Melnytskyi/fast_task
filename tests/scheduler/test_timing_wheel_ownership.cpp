@@ -25,13 +25,10 @@ TEST_F(TimingWheelOwnershipTest, StackLocalTimerNodeUnlinksCleanlyOnCancelWake) 
     std::atomic<bool> cancelled{false};
 
     auto t = fast_task::task::create([&]() {
-        try {
-            sleeping.set();
-            fast_task::this_task::sleep_for(std::chrono::seconds(30));
-            fast_task::this_task::check_cancellation();
-        } catch (const fast_task::task_cancellation&) {
+        sleeping.set();
+        fast_task::this_task::sleep_for(std::chrono::seconds(30));
+        if (fast_task::this_task::check_cancellation())
             cancelled.store(true, std::memory_order_release);
-        }
     });
     fast_task::scheduler::start(t);
     ASSERT_TRUE(sleeping.wait_for(std::chrono::seconds(5)));
@@ -150,12 +147,9 @@ TEST_F(TimingWheelOwnershipTest, FlagCancelOnFireWakesSuspendedTask) {
 
     auto t = fast_task::task::create([&]() {
         entered.set();
-        try {
-            fast_task::this_task::sleep_until(fast_task::time_point::max());
-            fast_task::this_task::check_cancellation();
-        } catch (const fast_task::task_cancellation&) {
+        fast_task::this_task::sleep_until(fast_task::time_point::max());
+        if (fast_task::this_task::check_cancellation())
             observed_cancel.store(true, std::memory_order_release);
-        }
     });
     fast_task::scheduler::start(t);
     ASSERT_TRUE(entered.wait_for(std::chrono::seconds(5)));
@@ -262,6 +256,7 @@ TEST_F(TimingWheelOwnershipTest, LocalWheelArmsAndFiresWithoutTouchingGlobalWhee
     EXPECT_TRUE(saw_local.load(std::memory_order_acquire));
     EXPECT_TRUE(saw_global_empty.load(std::memory_order_acquire));
     EXPECT_TRUE(woke.load(std::memory_order_acquire));
+    fast_task::scheduler::await_no_tasks();
     EXPECT_TRUE(fast_task::all_timing_wheels_empty());
 }
 
@@ -271,13 +266,10 @@ TEST_F(TimingWheelOwnershipTest, LocalWheelOverflowFallsBackToGlobalWheel) {
 
     // Beyond 2^24 ticks even at 10ms precision (~46.6 hours -> 72h).
     auto t = fast_task::task::create([&]() {
-        try {
-            sleeping.set();
-            fast_task::this_task::sleep_for(std::chrono::hours(72));
-            fast_task::this_task::check_cancellation();
-        } catch (const fast_task::task_cancellation&) {
+        sleeping.set();
+        fast_task::this_task::sleep_for(std::chrono::hours(72));
+        if (fast_task::this_task::check_cancellation())
             cancelled.store(true, std::memory_order_release);
-        }
     });
     fast_task::scheduler::start(t);
     ASSERT_TRUE(sleeping.wait_for(std::chrono::seconds(5)));

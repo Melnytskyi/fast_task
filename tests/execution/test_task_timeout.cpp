@@ -9,52 +9,62 @@
 
 class TaskTimeoutTest : public SchedulerFixture {};
 
-TEST_F(TaskTimeoutTest, SetAndGetTimeout) {
-    auto deadline = fast_task::clock::now() + std::chrono::seconds(10);
-    auto t = fast_task::task::create([] {});
-    t.set_timeout(deadline);
-    EXPECT_EQ(t.get_timeout(), deadline);
+TEST_F(TaskTimeoutTest, CancellationSourceChildTreeAndTimeout) {
+    fast_task::cancellation_source root;
+    auto child = root.create_child();
+    auto timed = fast_task::cancellation_source::with_timeout(std::chrono::milliseconds(40));
+
+    std::atomic<bool> child_canceled{false};
+    std::atomic<bool> timed_canceled{false};
+    auto tok_child = child.token();
+    auto tok_timed = timed.token();
+
+    auto t1 = fast_task::task::run([&] {
+        tok_child.wait();
+        child_canceled.store(true, std::memory_order_release);
+    });
+    auto t2 = fast_task::task::run([&] {
+        tok_timed.wait();
+        timed_canceled.store(true, std::memory_order_release);
+    });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    EXPECT_FALSE(tok_child.is_canceled());
+    root.cancel();
+    EXPECT_TRUE(tok_child.is_canceled());
+    t1.await_task();
+    t2.await_task();
+    EXPECT_TRUE(child_canceled.load());
+    EXPECT_TRUE(timed_canceled.load());
 }
 
-TEST_F(TaskTimeoutTest, TimeoutBeforeCompletion) {
-    // Task sleeps longer than its timeout — should be cancelled via time_end_flag
-    std::atomic<bool> completed{false};
-    std::atomic<bool> was_cancelled{false};
+TEST_F(TaskTimeoutTest, TaskLocalKeyScopedAndPersistentAndNamed) {
+    static fast_task::task_local_key<int> k_int;
+    static fast_task::task_local_key<std::string> k_str("test_task_local::str");
+    static fast_task::task_local_key<std::string> k_str_alias("test_task_local::str");
+    EXPECT_EQ(k_str.id(), k_str_alias.id());
 
-    auto deadline = fast_task::clock::now() + std::chrono::milliseconds(50);
-
-    auto t = fast_task::task::create(
-        [&] {
-            try {
-                fast_task::this_task::sleep_for(std::chrono::milliseconds(150));
-                completed = true;
-            } catch (const fast_task::task_cancellation&) {
-                was_cancelled = true;
-                throw;
-            }
-        },
-        nullptr,
-        deadline
-    );
-
-    fast_task::scheduler::start(t);
+    std::atomic<bool> ok{false};
+    auto t = fast_task::task::run([&] {
+        EXPECT_EQ(k_int.get(), nullptr);
+        k_int.set(42);
+        k_str.set("hello");
+        EXPECT_EQ(*k_int.get(), 42);
+        EXPECT_EQ(*k_str_alias.get(), "hello");
+        {
+            int scoped_val = 99;
+            fast_task::scoped_task_local<int> g(k_int, scoped_val);
+            EXPECT_EQ(*k_int.get(), 99);
+            fast_task::this_task::yield();
+            EXPECT_EQ(*k_int.get(), 99);
+        }
+        EXPECT_EQ(*k_int.get(), 42);
+        EXPECT_TRUE(k_int.erase());
+        EXPECT_EQ(k_int.get(), nullptr);
+        ok.store(true, std::memory_order_release);
+    });
     t.await_task();
-
-    EXPECT_FALSE(completed.load());
-    EXPECT_TRUE(was_cancelled.load());
-}
-
-TEST_F(TaskTimeoutTest, NoTimeoutWhenCompletesEarly) {
-    std::atomic<bool> completed{false};
-    auto deadline = fast_task::clock::now() + std::chrono::seconds(6);
-    auto t = fast_task::task::create(
-        [&] { completed = true; },
-        nullptr,
-        deadline
-    );
-    fast_task::scheduler::start(t);
-    t.await_task();
-    EXPECT_TRUE(completed.load());
+    EXPECT_TRUE(ok.load());
 }
 
 TEST_F(TaskTimeoutTest, MaxDurationSaturatesCleanlyWithoutEarlyTimeout) {

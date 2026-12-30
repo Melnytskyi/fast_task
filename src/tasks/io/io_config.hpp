@@ -40,6 +40,7 @@ namespace fast_task::io {
         extern std::atomic<bool> g_worker_uring_enabled;
         extern std::atomic<bool> g_dedicated_polling;
         extern std::atomic<uint8_t> g_submit_batch_size;
+        extern std::atomic<uint32_t> g_park_spin_iters;
         extern std::atomic<bool> g_io_initialized;
 
         inline bool io_is_disabled() noexcept {
@@ -64,6 +65,10 @@ namespace fast_task::io {
 
         inline uint8_t active_submit_batch_size() noexcept {
             return g_submit_batch_size.load(std::memory_order_relaxed);
+        }
+
+        inline uint32_t active_park_spin_iters() noexcept {
+            return g_park_spin_iters.load(std::memory_order_relaxed);
         }
 
 #if FT_OS_LINUX

@@ -25,8 +25,7 @@ namespace fast_task {
     using duration = clock::duration;
 
     // Sentinel for "no deadline". The whole library uses time_point::min() as
-    // the disabled value, both as a time_point and as a raw rep in
-    // task_object::execution_data::timeout.
+    // the disabled deadline value.
     inline constexpr time_point no_deadline = time_point::min();
 
     // Saturating "now + d". A caller may pass duration::max() (for example a

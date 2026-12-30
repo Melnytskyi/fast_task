@@ -26,6 +26,7 @@
     #include "task/spsc_channel.hpp"
     #include "task/task.hpp"
     #include "task/task_group.hpp"
+    #include "task/task_local.hpp"
     #include "task/this_task.hpp"
     #include "task/ticker.hpp"
     #include "task/watch_channel.hpp"

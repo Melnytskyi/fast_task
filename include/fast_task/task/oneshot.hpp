@@ -8,7 +8,7 @@
 #define FAST_TASK_INCLUDE_TASK_ONESHOT
 
 #include "../clock.hpp"
-#include "../internal/futex.hpp"
+#include "../futex.hpp"
 #include "enter_state.hpp"
 #include "event.hpp"
 #include "task.hpp"
@@ -57,10 +57,10 @@ namespace fast_task {
             return std::launder(reinterpret_cast<T*>(storage_));
         }
 
-        static bool check_ready(void* addr, void*) noexcept {
+        static futex::check_result check_ready(void* addr, void*) noexcept {
             auto& st = *reinterpret_cast<std::atomic<uint8_t>*>(addr);
             uint8_t prev = st.fetch_or(WAITER_BIT, std::memory_order_acq_rel);
-            return (prev & STATUS_MASK) >= OS_VALUE;
+            return (prev & STATUS_MASK) >= OS_VALUE ? futex::check_result::ready : futex::check_result::park;
         }
 
         bool claim_write() noexcept {
@@ -191,13 +191,13 @@ namespace fast_task {
         bool enter_wait(const task& t, enter_state& state) {
             if (is_ready())
                 return true;
-            return futex::enter_wait_on_address(t, &state_, &check_ready, state);
+            return futex::enter_wait_on_address(t, &state_, &check_ready, state) != futex::enter_result::parked;
         }
 
-        bool enter_wait_until(const task& t, enter_state& state, fast_task::time_point time_point) {
+        bool enter_wait_until(const task& t, enter_state& state, enter_state& timer_state, fast_task::time_point time_point) {
             if (is_ready())
                 return true;
-            return futex::enter_wait_on_address_until(t, &state_, &check_ready, state, time_point);
+            return futex::enter_wait_on_address_until(t, &state_, &check_ready, state, timer_state, time_point) != futex::enter_result::parked;
         }
 
 #if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)
@@ -215,12 +215,7 @@ namespace fast_task {
             bool await_suspend(std::coroutine_handle<Promise> h) {
                 if (!os)
                     return false;
-                if constexpr (std::derived_from<Promise, task_promise_base>) {
-                    return !os->enter_wait(h.promise().task_object, state);
-                } else {
-                    auto bridge = detail::make_event_foreign_bridge_task(h.address());
-                    return !os->enter_wait(bridge, state);
-                }
+                return !os->enter_wait(detail::await_task_for(h), state);
             }
 
             std::optional<T> await_resume() {
@@ -243,12 +238,7 @@ namespace fast_task {
             bool await_suspend(std::coroutine_handle<Promise> h) {
                 if (!os)
                     return false;
-                if constexpr (std::derived_from<Promise, task_promise_base>) {
-                    return !os->enter_wait(h.promise().task_object, state);
-                } else {
-                    auto bridge = detail::make_event_foreign_bridge_task(h.address());
-                    return !os->enter_wait(bridge, state);
-                }
+                return !os->enter_wait(detail::await_task_for(h), state);
             }
 
             T await_resume() {
@@ -365,8 +355,8 @@ namespace fast_task {
             return !state_ || state_->enter_wait(t, s);
         }
 
-        bool enter_wait_until(const task& t, enter_state& s, fast_task::time_point tp) {
-            return !state_ || state_->enter_wait_until(t, s, tp);
+        bool enter_wait_until(const task& t, enter_state& s, enter_state& timer_state, fast_task::time_point tp) {
+            return !state_ || state_->enter_wait_until(t, s, timer_state, tp);
         }
 
 #if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)

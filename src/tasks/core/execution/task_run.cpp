@@ -4,7 +4,7 @@
 // (See accompanying file LICENSE or copy at
 // http://www.boost.org/LICENSE_1_0.txt)
 
-#include <fast_task/internal/contract.hpp>
+#include <fast_task/shared/contract.hpp>
 #include <fast_task/native.hpp>
 #include <fast_task/task.hpp>
 #include <tasks/core/execution/executors_local.hpp>
@@ -20,7 +20,7 @@
 namespace fast_task {
     namespace {
         void worker_mode_desk(std::string_view mode, size_t id) {
-            if (!task::enable_task_naming)
+            if (!task::enable_task_naming.load(std::memory_order_relaxed))
                 return;
             _set_name_thread_dbg("Worker " + std::to_string(_thread_id()) + ": " + std::string(mode) + std::to_string(id));
         }
@@ -103,7 +103,7 @@ namespace fast_task {
     void in_place_run(executors_local& loc, task_object* data) {
         run_scope_guard<C> run_guard(loc);
         try {
-            if (!checkCancellation()) {
+            if (!data->get_cancellation_requested()) {
                 if (auto* ov = data->on_start_override.load(std::memory_order_acquire))
                     ov->callback(data);
                 else if (data->vtable && data->vtable->on_start)
@@ -111,9 +111,6 @@ namespace fast_task {
             } else if (auto* ov = data->on_start_override.exchange(nullptr, std::memory_order_acq_rel)) {
                 ov->on_destruct(ov);
             }
-            complete_and_account<C>(loc, data, false, false, &run_guard);
-        } catch (const task_cancellation& cancel) {
-            forceCancelCancellation(cancel);
             complete_and_account<C>(loc, data, false, false, &run_guard);
         } catch (...) {
             loc.ex_ptr = std::current_exception();
@@ -124,9 +121,6 @@ namespace fast_task {
                     std::exception_ptr ex = loc.ex_ptr;
                     loc.ex_ptr = nullptr;
                     data->vtable->on_exception(data->user_data(), ex);
-                } catch (const task_cancellation& cancel) {
-                    forceCancelCancellation(cancel);
-                    loc.ex_ptr = nullptr;
                 } catch (...) {
                     loc.ex_ptr = std::current_exception();
                 }
@@ -156,7 +150,7 @@ namespace fast_task {
     void in_coroutine_run(executors_local& loc, task_object* data) {
         run_scope_guard<C> run_guard(loc);
         try {
-            if (!checkCancellation()) {
+            if (!data->get_cancellation_requested()) {
                 if (auto* ov = data->on_start_override.load(std::memory_order_acquire))
                     ov->callback(data);
                 else if (data->vtable && data->vtable->on_start)
@@ -172,12 +166,6 @@ namespace fast_task {
                 cleanup_aborted_coroutine(data);
                 complete_and_account<C>(loc, data, true, true, &run_guard);
             }
-        } catch (const task_cancellation& cancel) {
-            forceCancelCancellation(cancel);
-            loc.pending_timer = fast_task::time_point::min();
-            loc.pending_timer_node = nullptr;
-            cleanup_aborted_coroutine(data);
-            complete_and_account<C>(loc, data, true, true, &run_guard);
         } catch (...) {
             loc.ex_ptr = std::current_exception();
         }
@@ -187,9 +175,6 @@ namespace fast_task {
                     std::exception_ptr ex = loc.ex_ptr;
                     loc.ex_ptr = nullptr;
                     data->vtable->on_exception(data->user_data(), ex);
-                } catch (const task_cancellation& cancel) {
-                    forceCancelCancellation(cancel);
-                    loc.ex_ptr = nullptr;
                 } catch (...) {
                     loc.ex_ptr = std::current_exception();
                 }
@@ -238,24 +223,40 @@ namespace fast_task {
 
     namespace {
         template <bool IsResume, class EntryFn>
-        inline void switch_into_fiber(task_object::execution_data& ex, EntryFn&& entry) {
-            auto& ctx = ex.context;
+        inline bool switch_into_fiber(task_object* data, EntryFn&& entry) {
 #ifdef BOOST_USE_WINFIB
-            if constexpr (IsResume)
-                ctx = std::move(ctx).resume();
-            else
-                ctx = boost::context::callcc(std::allocator_arg, boost::context::fixedsize_stack(1048576 /*1 mb*/), entry);
-#else
+            task_object::fiber_stack_header* hdr = nullptr;
+            boost::context::continuation next_ctx;
             if constexpr (IsResume) {
+                hdr = data->fiber_hdr.load(std::memory_order_acquire);
+                next_ctx = std::move(hdr->context).resume();
+            } else {
+                hdr = acquire_winfib_header();
+                data->fiber_hdr.store(hdr, std::memory_order_release);
+                next_ctx = boost::context::callcc(std::allocator_arg, boost::context::fixedsize_stack(1048576 /*1 mb*/), entry);
+            }
+            if (!next_ctx) {
+                data->fiber_hdr.store(nullptr, std::memory_order_release);
+                release_winfib_header(hdr);
+                return false;
+            }
+            hdr->context = std::move(next_ctx);
+            return true;
+#else
+            task_object::fiber_stack_header* hdr = nullptr;
+            boost::context::continuation next_ctx;
+            if constexpr (IsResume) {
+                hdr = data->fiber_hdr.load(std::memory_order_acquire);
     #ifdef FT_TSAN_ENABLED
                 void* caller_fiber = __tsan_get_current_fiber();
-                __tsan_switch_to_fiber(ex.tsan_fiber, 0);
+                void* target_fiber = hdr->tsan_fiber;
+                __tsan_switch_to_fiber(target_fiber, 0);
     #endif
     #ifdef FT_ASAN_FIBER_SWITCH
                 void* asan_caller_fake = nullptr;
-                __sanitizer_start_switch_fiber(&asan_caller_fake, ex.stack_ptr, ex.stack_size);
+                __sanitizer_start_switch_fiber(&asan_caller_fake, hdr->stack_ptr, hdr->stack_size);
     #endif
-                ctx = std::move(ctx).resume();
+                next_ctx = std::move(hdr->context).resume();
     #ifdef FT_ASAN_FIBER_SWITCH
                 const void* prev_bottom = nullptr;
                 size_t prev_size = 0;
@@ -263,28 +264,36 @@ namespace fast_task {
     #endif
     #ifdef FT_TSAN_ENABLED
                 __tsan_switch_to_fiber(caller_fiber, 0);
-                if (!ctx && ex.tsan_fiber) {
-                    __tsan_destroy_fiber(ex.tsan_fiber);
-                    ex.tsan_fiber = nullptr;
-                }
+                if (!next_ctx && target_fiber)
+                    __tsan_destroy_fiber(target_fiber);
     #endif
             } else {
                 light_stack stack_alloc(1048576 /*1 mb*/);
                 auto ss = stack_alloc.allocate();
+                constexpr size_t hdr_bytes = (sizeof(task_object::fiber_stack_header) + 63u) & ~size_t(63u);
+                auto* raw_top = static_cast<char*>(ss.sp) - hdr_bytes;
+                hdr = ::new (raw_top) task_object::fiber_stack_header{};
     #if PLATFORM_LINUX || defined(FT_ASAN_FIBER_SWITCH)
-                ex.stack_ptr = ((char*)ss.sp) - ss.size;
-                ex.stack_size = ss.size;
+                hdr->stack_ptr = static_cast<char*>(ss.sp) - ss.size;
+                hdr->stack_size = ss.size - hdr_bytes;
     #endif
     #ifdef FT_TSAN_ENABLED
                 void* caller_fiber = __tsan_get_current_fiber();
-                ex.tsan_fiber = __tsan_create_fiber(0);
-                __tsan_switch_to_fiber(ex.tsan_fiber, 0);
+                void* target_fiber = __tsan_create_fiber(0);
+                hdr->tsan_fiber = target_fiber;
+                __tsan_switch_to_fiber(target_fiber, 0);
     #endif
+                data->fiber_hdr.store(hdr, std::memory_order_release);
     #ifdef FT_ASAN_FIBER_SWITCH
                 void* asan_caller_fake = nullptr;
-                __sanitizer_start_switch_fiber(&asan_caller_fake, ex.stack_ptr, ex.stack_size);
+                __sanitizer_start_switch_fiber(&asan_caller_fake, hdr->stack_ptr, hdr->stack_size);
     #endif
-                ctx = boost::context::callcc(std::allocator_arg, boost::context::preallocated(ss.sp, ss.size, ss), stack_alloc, entry);
+                next_ctx = boost::context::callcc(
+                    std::allocator_arg,
+                    boost::context::preallocated(raw_top, ss.size - hdr_bytes, ss),
+                    stack_alloc,
+                    entry
+                );
     #ifdef FT_ASAN_FIBER_SWITCH
                 const void* prev_bottom = nullptr;
                 size_t prev_size = 0;
@@ -292,45 +301,49 @@ namespace fast_task {
     #endif
     #ifdef FT_TSAN_ENABLED
                 __tsan_switch_to_fiber(caller_fiber, 0);
-                if (!ctx && ex.tsan_fiber) {
-                    __tsan_destroy_fiber(ex.tsan_fiber);
-                    ex.tsan_fiber = nullptr;
-                }
+                if (!next_ctx && target_fiber)
+                    __tsan_destroy_fiber(target_fiber);
     #endif
             }
+            if (!next_ctx) {
+                data->fiber_hdr.store(nullptr, std::memory_order_release);
+                return false;
+            }
+            hdr->context = std::move(next_ctx);
+            return true;
 #endif
         }
     }
 
     template <counter_mode C>
     void in_stackfull_run(executors_local& loc, task_object* data) {
-        auto& ex = get_execution_data(data);
-        auto& stack_current_context = ex.context;
         auto post_switch = [&]() {
             arm_pending_timer(loc);
             unlock_pending_spin(loc);
             run_pending_post_unlock(loc);
         };
-        if (stack_current_context) {
+        const bool has_ctx = data->fiber_hdr.load(std::memory_order_acquire) != nullptr;
+        bool alive = false;
+        if (has_ctx) {
             run_scope_guard<C> run_guard(loc);
-            switch_into_fiber<true>(ex, context_exec);
+            alive = switch_into_fiber<true>(data, context_exec);
             post_switch();
-            if (!stack_current_context && !loc.ex_ptr && !data->get_is_restartable())
+            if (!alive && !loc.ex_ptr && !data->get_is_restartable())
                 complete_and_account<C>(loc, data, false, false, &run_guard);
         } else {
             run_scope_guard<C> run_guard(loc);
-            switch_into_fiber<false>(ex, context_exec);
+            alive = switch_into_fiber<false>(data, context_exec);
             post_switch();
-            if (!stack_current_context && !loc.ex_ptr && !data->get_is_restartable())
+            if (!alive && !loc.ex_ptr && !data->get_is_restartable())
                 complete_and_account<C>(loc, data, false, false, &run_guard);
         }
         if (loc.ex_ptr) {
             {
                 run_scope_guard<C> run_guard(loc);
-                switch_into_fiber<false>(ex, context_ex_handle);
+                alive = switch_into_fiber<false>(data, context_ex_handle);
                 post_switch();
                 loc.ex_ptr = nullptr;
-                if (!stack_current_context)
+                if (!alive)
                     complete_and_account<C>(loc, data, false, true, &run_guard);
             }
         }
@@ -385,7 +398,7 @@ namespace fast_task {
 
             if (data->active_timer_node.load(std::memory_order_acquire) != nullptr)
                 cancel_and_free_task_timer(*data);
-            if (task::enable_task_naming) [[unlikely]]
+            if (task::enable_task_naming.load(std::memory_order_relaxed)) [[unlikely]]
                 worker_mode_desk("process task - ", this_task::get_id());
             switch (mode) {
             case task_object::execution_mode::stackfull:
@@ -561,7 +574,7 @@ namespace fast_task {
         }
 
         loc.curr_task = nullptr;
-        if (task::enable_task_naming) [[unlikely]]
+        if (task::enable_task_naming.load(std::memory_order_relaxed)) [[unlikely]]
             worker_mode_desk("idle ", 0);
         return false;
     }

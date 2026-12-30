@@ -191,18 +191,22 @@ namespace fast_task::net {
             store_sync_net_error(state, EBADF);
             return true;
         }
-        if (try_speculative_sock_io(
-                [&] { return ::recv(fd, data.data(), data.size(), MSG_DONTWAIT); },
-                [&](ssize_t n) {
-                    bytes_read = static_cast<int32_t>(n);
-                    store_sync_net_error(state, 0);
-                },
-                [&](int err) {
-                    bytes_read = -1;
-                    store_sync_net_error(state, err);
-                }
-            )) {
-            return true;
+        if (handle->should_try_speculative_recv()) {
+            if (try_speculative_sock_io(
+                    [&] { return ::recv(fd, data.data(), data.size(), MSG_DONTWAIT); },
+                    [&](ssize_t n) {
+                        handle->note_recv_progress();
+                        bytes_read = static_cast<int32_t>(n);
+                        store_sync_net_error(state, 0);
+                    },
+                    [&](int err) {
+                        bytes_read = -1;
+                        store_sync_net_error(state, err);
+                    }
+                )) {
+                return true;
+            }
+            handle->note_recv_eagain();
         }
         return post_socket_op(t, state, bytes_read, handle->recv_timeout_ms(), [&](native_state& ns) {
             io::post_op(&ns, {.op = io::io_op::recv, .fd = fd, .buf = data.data(), .len = static_cast<uint32_t>(data.size())});
@@ -238,7 +242,7 @@ namespace fast_task::net {
             store_sync_net_error(state, EBADF);
             return true;
         }
-        if (data.size() <= 16) {
+        if (data.size() <= 16 && !io::worker_io::prefer_batched_submission()) {
             struct iovec stack_iov[16];
             size_t cnt = 0;
             for (const auto& span : data) {
@@ -357,7 +361,7 @@ namespace fast_task::net {
             store_sync_net_error(state, EBADF);
             return true;
         }
-        if (data.size() <= 16) {
+        if (data.size() <= 16 && !io::worker_io::prefer_batched_submission()) {
             struct iovec stack_iov[16];
             size_t cnt = 0;
             for (const auto& span : data) {

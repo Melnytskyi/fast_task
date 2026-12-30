@@ -4,8 +4,8 @@
 // (See accompanying file LICENSE or copy at
 // http://www.boost.org/LICENSE_1_0.txt)
 
-#include <fast_task/internal/futex.hpp>
-#include <fast_task/internal/task_object.hpp>
+#include <fast_task/futex.hpp>
+#include <tasks/core/task_object.hpp>
 #include <fast_task/task.hpp>
 #include <tasks/core/execution/task_access.hpp>
 #include <tasks/core/execution/task_accounting.hpp>
@@ -49,7 +49,7 @@ namespace fast_task {
         }
     }
 
-    bool task::enable_task_naming = false;
+    std::atomic<bool> task::enable_task_naming{false};
 
     void task::init_pointer(void* heap_state, const task_vtable* vtable, bool is_restartable, bool is_on_scheduler) {
         uint64_t ctrl = task_object::with_status(0, task_object::status_e::created);
@@ -146,17 +146,9 @@ namespace fast_task {
             return;
         obj->set_priority(p);
 #ifdef FT_ENABLE_PREEMPTIVE_SCHEDULER
-        if (auto* ex = obj->exdata.load(std::memory_order_acquire))
+        if (auto* ex = get_fiber_header(obj))
             ex->priority = p;
 #endif
-    }
-
-    void task::set_timeout(fast_task::time_point timeout) const noexcept {
-        if (!obj)
-            return;
-        if (!get_data(*this).exdata && timeout == fast_task::time_point::min())
-            return;
-        get_execution_data(*this).timeout = timeout.time_since_epoch().count();
     }
 
     task_priority task::get_priority() const noexcept {
@@ -169,8 +161,7 @@ namespace fast_task {
         if (!obj)
             return 0;
 #ifdef FT_ENABLE_PREEMPTIVE_SCHEDULER
-        auto* ex = obj->exdata.load(std::memory_order_acquire);
-        return ex ? ex->interrupt_count : 0;
+        return obj->interrupt_count.load(std::memory_order_relaxed);
 #else
         return 0;
 #endif
@@ -179,16 +170,7 @@ namespace fast_task {
     size_t task::get_counter_context_switch() const noexcept {
         if (!obj)
             return 0;
-        auto* ex = obj->exdata.load(std::memory_order_acquire);
-        return ex ? ex->context_switch_count : 0;
-    }
-
-    fast_task::time_point task::get_timeout() const noexcept {
-        if (!obj)
-            return fast_task::time_point::min();
-        auto* ex = obj->exdata.load(std::memory_order_acquire);
-        auto rep = ex ? ex->timeout : fast_task::time_point::min().time_since_epoch().count();
-        return fast_task::time_point(fast_task::clock::duration(rep));
+        return obj->context_switch_count.load(std::memory_order_relaxed);
     }
 
     bool task::has_wait_timed_out() const noexcept {
@@ -296,11 +278,11 @@ namespace fast_task {
                 already_ended = futex::enter_wait_on_address(
                     cbtask,
                     obj,
-                    [](void* self, void*) {
-                        return reinterpret_cast<task_object*>(self)->is_ended();
+                    [](void* self, void*) noexcept {
+                        return reinterpret_cast<task_object*>(self)->is_ended() ? futex::check_result::ready : futex::check_result::park;
                     },
                     res->state
-                );
+                ) != futex::enter_result::parked;
             }
         }
         if (already_ended)
@@ -401,12 +383,12 @@ namespace fast_task {
         return obj->enter_wait(waiter, st);
     }
 
-    bool task::enter_wait_until(const task& waiter, enter_state& st, fast_task::time_point time_point) const {
+    bool task::enter_wait_until(const task& waiter, enter_state& st, enter_state& timer_state, fast_task::time_point time_point) const {
         if (!obj)
             return true;
         if (!obj->is_scheduled() && obj->vtable && obj->vtable->on_start)
             scheduler::start(*this);
-        return obj->enter_wait_until(waiter, st, time_point);
+        return obj->enter_wait_until(waiter, st, timer_state, time_point);
     }
 
     bool task::enter_cancel(const task& waiter, enter_state& st) const {

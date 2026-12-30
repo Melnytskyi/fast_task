@@ -14,7 +14,7 @@
 
 #include <boost/context/continuation.hpp>
 
-#include <fast_task/internal/task_object.hpp>
+#include <tasks/core/task_object.hpp>
 #include <fast_task/shared.hpp>
 #include <fast_task/task.hpp>
 #include <tasks/core/execution/preemption.hpp>
@@ -46,46 +46,27 @@
 #endif
 
 namespace fast_task {
-    struct FT_API_LOCAL task_object::execution_data {
-        fast_task::time_point::rep timeout = fast_task::time_point::min().time_since_epoch().count();
+    // Per-fiber metadata carved from the top of the light_stack allocation on
+    // Linux/non-WinFib (zero pool allocation per stackful fiber). On WinFib,
+    // allocated from small_64.
+    struct alignas(64) FT_API_LOCAL task_object::fiber_stack_header {
         boost::context::continuation context;
-        size_t context_switch_count = 0;
 #ifdef FT_ENABLE_PREEMPTIVE_SCHEDULER
         std::chrono::nanoseconds current_available_quantum = std::chrono::nanoseconds(0);
         task_priority priority = task_priority::high;
-        size_t interrupt_count = 0;
         size_t interrupt_data = 0;
 #endif
 #if PLATFORM_LINUX || defined(FT_ASAN_FIBER_SWITCH)
         void* stack_ptr = nullptr;
         size_t stack_size = 0;
 #endif
-#if PLATFORM_LINUX
-        unsigned int valgrind_stack_id = 0;
-#endif
 #ifdef FT_ASAN_FIBER_SWITCH
         void* asan_fake_stack = nullptr;
         const void* asan_caller_stack_bottom = nullptr;
         size_t asan_caller_stack_size = 0;
 #endif
-#if defined(FT_EXCEPTION_POLICY_PRESERVE)
-        std::exception_ptr switch_preserve;
-#endif
 #ifdef FT_TSAN_ENABLED
         void* tsan_fiber = nullptr;
-
-        ~execution_data() {
-            if (tsan_fiber) {
-                if (context) {
-                    void* caller_fiber = __tsan_get_current_fiber();
-                    __tsan_switch_to_fiber(tsan_fiber, 0);
-                    context = boost::context::continuation{};
-                    __tsan_switch_to_fiber(caller_fiber, 0);
-                }
-                __tsan_destroy_fiber(tsan_fiber);
-                tsan_fiber = nullptr;
-            }
-        }
 #endif
     };
 
@@ -97,38 +78,45 @@ namespace fast_task {
         return *task->obj;
     }
 
-    FT_API_LOCAL task_object::execution_data* acquire_execution_data() noexcept;
-    void FT_API_LOCAL release_execution_data(task_object::execution_data* data) noexcept;
+    inline task_object::fiber_stack_header* FT_API_LOCAL get_fiber_header(const task_object* obj) noexcept {
+        return obj ? obj->fiber_hdr.load(std::memory_order_acquire) : nullptr;
+    }
 
-    inline auto FT_API_LOCAL execution_data_of(std::atomic<task_object::execution_data*>& slot) -> task_object::execution_data& {
-        auto* p = slot.load(std::memory_order_acquire);
-        if (!p) {
-            task_object::execution_data* fresh = acquire_execution_data();
-            task_object::execution_data* expected = nullptr;
-            if (slot.compare_exchange_strong(expected, fresh, std::memory_order_acq_rel, std::memory_order_acquire))
-                p = fresh;
-            else {
-                release_execution_data(fresh);
-                p = expected;
+    inline task_object::fiber_stack_header* FT_API_LOCAL get_fiber_header(const class task& t) noexcept {
+        return t ? get_fiber_header(&get_data(t)) : nullptr;
+    }
+
+#ifdef BOOST_USE_WINFIB
+    FT_API_LOCAL task_object::fiber_stack_header* acquire_winfib_header() noexcept;
+    void FT_API_LOCAL release_winfib_header(task_object::fiber_stack_header* hdr) noexcept;
+#endif
+
+    inline void FT_API_LOCAL release_fiber_header(task_object& obj) noexcept {
+        auto* hdr = obj.fiber_hdr.exchange(nullptr, std::memory_order_acq_rel);
+        if (!hdr)
+            return;
+#ifdef FT_TSAN_ENABLED
+        void* tsan_fiber = hdr->tsan_fiber;
+        hdr->tsan_fiber = nullptr;
+        boost::context::continuation tmp = std::move(hdr->context);
+        if (tsan_fiber) {
+            if (tmp) {
+                void* caller_fiber = __tsan_get_current_fiber();
+                __tsan_switch_to_fiber(tsan_fiber, 0);
+                tmp = boost::context::continuation{};
+                __tsan_switch_to_fiber(caller_fiber, 0);
             }
+            __tsan_destroy_fiber(tsan_fiber);
+        } else {
+            tmp = boost::context::continuation{};
         }
-        return *p;
-    }
-
-    inline auto FT_API_LOCAL get_execution_data(class task* task) -> task_object::execution_data& {
-        return execution_data_of(get_data(task).exdata);
-    }
-
-    inline auto FT_API_LOCAL get_execution_data(task_object* task) -> task_object::execution_data& {
-        return execution_data_of(task->exdata);
-    }
-
-    inline auto FT_API_LOCAL get_execution_data(class task& task) -> task_object::execution_data& {
-        return get_execution_data(&task);
-    }
-
-    inline auto FT_API_LOCAL get_execution_data(const class task& task) -> task_object::execution_data& {
-        return get_execution_data(const_cast<class task*>(&task));
+#else
+        boost::context::continuation tmp = std::move(hdr->context);
+        tmp = boost::context::continuation{};
+#endif
+#ifdef BOOST_USE_WINFIB
+        release_winfib_header(hdr);
+#endif
     }
 }
 

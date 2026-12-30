@@ -136,6 +136,8 @@ namespace fast_task {
     void FT_API_LOCAL cancel_and_free_task_timer(task_object& td) noexcept;
     void FT_API_LOCAL resetTimeWait();
     bool FT_API_LOCAL arm_timer_node(timer_node& node, uint64_t tick, const timer_payload& payload, bool replacing = false) noexcept;
+    bool FT_API_LOCAL arm_timer_node_no_notify(timer_node& node, uint64_t tick, const timer_payload& payload, bool replacing = false) noexcept;
+    bool FT_API_LOCAL arm_inline_task_timer(const task& t, enter_state& timer_state, fast_task::time_point tp, uint64_t& out_tick) noexcept;
     void FT_API_LOCAL migrate_local_timers(executors_local* loc, bool release_wheel) noexcept;
     bool FT_API_LOCAL poll_local_timers(executors_local& loc) noexcept;
     bool FT_API_LOCAL all_timing_wheels_empty() noexcept;

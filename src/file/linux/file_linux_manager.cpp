@@ -183,7 +183,7 @@ namespace fast_task::file {
             mode |= O_RDWR;
             break;
         default:
-            return set_err("Invalid open mode, excepted read, write, read_write or append");
+            return set_err("Invalid open mode, expected read, write, read_write or append");
         }
         switch (action) {
         case on_open_action::open:
@@ -201,7 +201,7 @@ namespace fast_task::file {
             mode |= O_TRUNC;
             break;
         default:
-            return set_err("Invalid open action, excepted open, always_new, create_new, open_exists or truncate_exists");
+            return set_err("Invalid open action, expected open, always_new, create_new, open_exists or truncate_exists");
         }
 
         const int fd = open64(path.c_str(), mode, 0644);
@@ -230,7 +230,7 @@ namespace fast_task::file {
         try {
             ptr = pool_new_small<file_manager>();
             if (flags.delete_on_close) {
-                ptr->uflags |= user_flags::FILE_FLAG_DELETE_ON_CLOSE;
+                ptr->uflags |= user_flags::delete_on_close;
                 ptr->delete_path = std::make_unique<std::string>(path.native());
                 ptr->delete_on_close = true;
             }

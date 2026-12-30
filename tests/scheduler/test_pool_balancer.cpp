@@ -142,7 +142,6 @@ TEST(PoolBalancer, CrossPoolTransferToRefuses) {
     auto target = fast_task::task::create(
         [] {},
         nullptr,
-        fast_task::time_point::min(),
         fast_task::task_priority::high,
         true);
     b.bind(target);
@@ -152,7 +151,6 @@ TEST(PoolBalancer, CrossPoolTransferToRefuses) {
     auto runner = fast_task::task::create(
         [&accepted, &target] { accepted.store(fast_task::this_task::transfer_to(target), std::memory_order_relaxed); },
         nullptr,
-        fast_task::time_point::min(),
         fast_task::task_priority::high,
         true);
     a.post(runner);

@@ -3,8 +3,11 @@
 
 #include "../task/fwd.hpp"
 #include "../task/task.hpp"
-#include "../task/this_task.hpp"
 #include <coroutine>
+
+namespace fast_task::this_task {
+    void FT_API the_coroutine_ended(const task&) noexcept;
+}
 
 namespace fast_task {
     struct FT_API task_promise_base {

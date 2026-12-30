@@ -108,11 +108,11 @@ namespace fast_task::net {
                 return false;
             }
 
-            template <std::derived_from<task_promise_base> Promise>
+            template <class Promise>
             bool await_suspend(std::coroutine_handle<Promise> h) {
                 if constexpr (Timed)
                     set_next_net_deadline(deadline_);
-                const bool sync_done = starter_.start(h.promise().task_object, state_);
+                const bool sync_done = starter_.start(fast_task::detail::await_task_for(h), state_);
                 if (sync_done) {
                     if constexpr (Timed)
                         clear_next_net_deadline();

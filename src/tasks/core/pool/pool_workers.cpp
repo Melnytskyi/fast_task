@@ -141,53 +141,44 @@ namespace fast_task {
 
         uint8_t skip_idx = UINT8_MAX;
         if (auto* loc = get_loc(); loc && loc->owner_pool && !loc->owner_pool->is_global) {
-            const uint8_t idx = loc->pool_index;
-            if (idx < user_pool_count) {
-                skip_idx = idx;
-                if (auto p = acquire_pool_ref(idx)) {
-                    const auto e = query_driver_eligibility(*p);
-                    if (e.accepting && e.has_dormant) {
-                        p->dormant_event.notify_one();
-                        return;
-                    }
+            if (loc->pool_index < user_pool_count)
+                skip_idx = loc->pool_index;
+        }
+        auto try_driver_pools_self_first = [skip_idx](auto&& fn) noexcept -> bool {
+            if (skip_idx < user_pool_count) {
+                if (auto p = acquire_pool_ref(skip_idx)) {
+                    if (fn(*p))
+                        return true;
                 }
             }
-        }
-        if (glob.driver.for_each_user_driver_pool(skip_idx, [](uint8_t idx) noexcept {
-                if (auto p = acquire_pool_ref(idx)) {
-                    const auto e = query_driver_eligibility(*p);
-                    if (e.accepting && e.has_dormant) {
-                        p->dormant_event.notify_one();
-                        return true;
-                    }
+            return glob.driver.for_each_user_driver_pool(skip_idx, [&fn](uint8_t idx) noexcept {
+                if (auto p = acquire_pool_ref(idx))
+                    return fn(*p);
+                return false;
+            });
+        };
+        if (try_driver_pools_self_first([](worker_pool_storage& p) noexcept {
+                const auto e = query_driver_eligibility(p);
+                if (e.accepting && e.has_dormant) {
+                    p.dormant_event.notify_one();
+                    return true;
                 }
                 return false;
             })) {
             return;
         }
-        auto try_spawn_local = [](worker_pool_storage& p) noexcept -> bool {
-            fast_task::shared_lock guard(p.no_race);
-            const auto e = query_driver_eligibility(p);
-            if (e.accepting &&
-                !e.has_active &&
-                p.threads.target() < p.threads.max_limit()) {
-                try {
-                    spawn_pool_worker(p, p.config.fixed_workers ? p.threads.max_limit() : 1);
-                    return true;
-                } catch (...) {
+        if (try_driver_pools_self_first([](worker_pool_storage& p) noexcept {
+                fast_task::shared_lock guard(p.no_race);
+                const auto e = query_driver_eligibility(p);
+                if (e.accepting &&
+                    !e.has_active &&
+                    p.threads.target() < p.threads.max_limit()) {
+                    try {
+                        spawn_pool_worker(p, p.config.fixed_workers ? p.threads.max_limit() : 1);
+                        return true;
+                    } catch (...) {
+                    }
                 }
-            }
-            return false;
-        };
-        if (skip_idx < user_pool_count) {
-            if (auto p = acquire_pool_ref(skip_idx)) {
-                if (try_spawn_local(*p))
-                    return;
-            }
-        }
-        if (glob.driver.for_each_user_driver_pool(skip_idx, [&try_spawn_local](uint8_t idx) noexcept {
-                if (auto p = acquire_pool_ref(idx))
-                    return try_spawn_local(*p);
                 return false;
             })) {
             return;

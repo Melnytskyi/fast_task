@@ -18,9 +18,9 @@ namespace fast_task::detail {
             return mutex.try_lock();
         }
 
-        template <std::derived_from<task_promise_base> Promise>
+        template <class Promise>
         bool await_suspend(std::coroutine_handle<Promise> h) {
-            return !mutex.enter_wait(h.promise().task_object, state);
+            return !mutex.enter_wait(detail::await_task_for(h), state);
         }
 
         void await_resume() {
@@ -36,6 +36,7 @@ namespace fast_task::detail {
     template <class T>
     struct async_try_lock_until_awaiter {
         enter_state state;
+        enter_state timer_state;
         T& mutex;
         fast_task::time_point time_point;
         fast_task::task task_obj;
@@ -47,10 +48,10 @@ namespace fast_task::detail {
             return successful;
         }
 
-        template <std::derived_from<task_promise_base> Promise>
+        template <class Promise>
         bool await_suspend(std::coroutine_handle<Promise> h) {
-            task_obj = h.promise().task_object;
-            if (mutex.enter_wait_until(task_obj, state, time_point)) {
+            task_obj = detail::await_task_for(h);
+            if (mutex.enter_wait_until(task_obj, state, timer_state, time_point)) {
                 successful = !task_obj.has_wait_timed_out();
                 return false;
             }
@@ -60,6 +61,7 @@ namespace fast_task::detail {
 
         bool await_resume() {
             state.release();
+            timer_state.release();
             if (!suspended || successful)
                 return successful;
             successful = !task_obj.has_wait_timed_out();
@@ -69,7 +71,7 @@ namespace fast_task::detail {
 
     template <class T>
     [[nodiscard]] auto async_try_lock_until(T& mut, fast_task::time_point time_point) {
-        return async_try_lock_until_awaiter<T>{{}, mut, time_point, {}};
+        return async_try_lock_until_awaiter<T>{{}, {}, mut, time_point, {}};
     }
 
     template <class T, class Guard>
@@ -81,9 +83,9 @@ namespace fast_task::detail {
             return mutex.try_lock();
         }
 
-        template <std::derived_from<task_promise_base> Promise>
+        template <class Promise>
         bool await_suspend(std::coroutine_handle<Promise> h) {
-            return !mutex.enter_wait(h.promise().task_object, state);
+            return !mutex.enter_wait(detail::await_task_for(h), state);
         }
 
         [[nodiscard]] Guard await_resume() {
@@ -100,6 +102,7 @@ namespace fast_task::detail {
     template <class T, class Guard>
     struct async_try_scoped_lock_until_awaiter {
         enter_state state;
+        enter_state timer_state;
         T& mutex;
         fast_task::time_point time_point;
         fast_task::task task_obj;
@@ -111,10 +114,10 @@ namespace fast_task::detail {
             return successful;
         }
 
-        template <std::derived_from<task_promise_base> Promise>
+        template <class Promise>
         bool await_suspend(std::coroutine_handle<Promise> h) {
-            task_obj = h.promise().task_object;
-            if (mutex.enter_wait_until(task_obj, state, time_point)) {
+            task_obj = detail::await_task_for(h);
+            if (mutex.enter_wait_until(task_obj, state, timer_state, time_point)) {
                 successful = !task_obj.has_wait_timed_out();
                 return false;
             }
@@ -124,6 +127,7 @@ namespace fast_task::detail {
 
         [[nodiscard]] Guard await_resume() {
             state.release();
+            timer_state.release();
             if (!suspended || successful)
                 return successful ? Guard(mutex, adopt_lock) : Guard(mutex, defer_lock);
             successful = !task_obj.has_wait_timed_out();
@@ -133,7 +137,7 @@ namespace fast_task::detail {
 
     template <class T, class Guard = fast_task::unique_lock<T>>
     [[nodiscard]] auto async_try_scoped_lock_until(T& mut, fast_task::time_point time_point) {
-        return async_try_scoped_lock_until_awaiter<T, Guard>{{}, mut, time_point, {}};
+        return async_try_scoped_lock_until_awaiter<T, Guard>{{}, {}, mut, time_point, {}};
     }
 }
 

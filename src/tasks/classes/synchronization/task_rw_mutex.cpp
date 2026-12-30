@@ -5,84 +5,23 @@
 // http://www.boost.org/LICENSE_1_0.txt)
 
 #include "sync_destroy_check.hpp"
-#include <fast_task/internal/futex.hpp>
+#include <fast_task/futex.hpp>
 #include <fast_task/interrupt.hpp>
 #include <fast_task/task.hpp>
 #include <tasks/core/execution/task_access.hpp>
 #include <tasks/core/runtime/debug_objects.hpp>
 
 namespace fast_task {
-    bool rw_mutex::read_probe(void* state_address, void*) noexcept {
-        private_values& values = values_of(state_address);
-        uint64_t state = values.state.load(std::memory_order_relaxed);
-        if (reader_can_acquire(state))
-            return true;
-        state = values.state.fetch_or(private_values::HAS_READER_WAITERS, std::memory_order_acq_rel) |
-                private_values::HAS_READER_WAITERS;
-        return reader_can_acquire(state);
-    }
-
-    bool rw_mutex::write_probe(void* state_address, void*) noexcept {
-        private_values& values = values_of(state_address);
-        uint64_t state = values.state.load(std::memory_order_relaxed);
-        if (writer_can_acquire(state))
-            return true;
-        state = values.state.fetch_or(private_values::HAS_WRITER_WAITERS, std::memory_order_acq_rel) |
-                private_values::HAS_WRITER_WAITERS;
-        return writer_can_acquire(state);
-    }
-
-    size_t rw_mutex::wake_writers(private_values& values, size_t count) {
-        return futex::wake_and_requeue_on_address_select(
-            &values.state,
-            [](void* address, size_t, bool has_remaining) {
-                if (has_remaining)
-                    return;
-                values_of(address).state.fetch_and(~private_values::HAS_WRITER_WAITERS, std::memory_order_release);
-            },
-            [](void*, futex::node_data node, bool) { return node.data == private_values::WRITER_KEY; },
-            count,
-            count
-        );
-    }
-
-    size_t rw_mutex::wake_readers(private_values& values) {
-        return futex::wake_and_requeue_on_address_select(
-            &values.state,
-            [](void* address, size_t, bool has_remaining) {
-                if (has_remaining)
-                    return;
-                values_of(address).state.fetch_and(~private_values::HAS_READER_WAITERS, std::memory_order_release);
-            },
-            [](void*, futex::node_data node, bool) { return node.data == private_values::READER_KEY; },
-            SIZE_MAX,
-            SIZE_MAX
-        );
-    }
-
-    void rw_mutex::reader_left(private_values& values, uint64_t state) noexcept {
-        if ((state & private_values::READER_COUNT_MASK) != private_values::READER_ONE)
-            return;
-        if ((state & private_values::WRITER_LOCKED) != 0)
-            return;
-        if ((state & private_values::HAS_WRITER_WAITERS) != 0) {
-            if (wake_writers(values, 1) == 0 && (values.state.load(std::memory_order_acquire) & private_values::HAS_READER_WAITERS) != 0)
-                wake_readers(values);
-        } else if ((state & private_values::HAS_READER_WAITERS) != 0) {
-            wake_readers(values);
-        }
-    }
-
     namespace {
         template <uint64_t Bit, uint8_t Key>
         size_t rw_wake_group(std::atomic<uint64_t>& st, size_t count) noexcept {
             return futex::wake_and_requeue_on_address_select(
                 &st,
-                [](void* addr, size_t, bool has_remaining) {
+                [](void* addr, size_t, bool has_remaining, void*) noexcept {
                     if (!has_remaining)
                         static_cast<std::atomic<uint64_t>*>(addr)->fetch_and(~Bit, std::memory_order_release);
                 },
-                [](void*, futex::node_data node, bool) { return node.data == Key; },
+                [](void*, futex::node_data node, bool, void*) noexcept { return node.data == Key; },
                 count,
                 count
             );
@@ -99,6 +38,42 @@ namespace fast_task {
             if ((state_snapshot & ReaderWaitBit) != 0)
                 rw_wake_group<ReaderWaitBit, ReaderKey>(st, SIZE_MAX);
         }
+    }
+
+    futex::check_result rw_mutex::read_probe(void* state_address, void*) noexcept {
+        private_values& values = values_of(state_address);
+        uint64_t state = values.state.load(std::memory_order_relaxed);
+        if (reader_can_acquire(state))
+            return futex::check_result::ready;
+        state = values.state.fetch_or(private_values::HAS_READER_WAITERS, std::memory_order_acq_rel) |
+                private_values::HAS_READER_WAITERS;
+        return reader_can_acquire(state) ? futex::check_result::ready : futex::check_result::park;
+    }
+
+    futex::check_result rw_mutex::write_probe(void* state_address, void*) noexcept {
+        private_values& values = values_of(state_address);
+        uint64_t state = values.state.load(std::memory_order_relaxed);
+        if (writer_can_acquire(state))
+            return futex::check_result::ready;
+        state = values.state.fetch_or(private_values::HAS_WRITER_WAITERS, std::memory_order_acq_rel) |
+                private_values::HAS_WRITER_WAITERS;
+        return writer_can_acquire(state) ? futex::check_result::ready : futex::check_result::park;
+    }
+
+    size_t rw_mutex::wake_writers(private_values& values, size_t count) {
+        return rw_wake_group<private_values::HAS_WRITER_WAITERS, private_values::WRITER_KEY>(values.state, count);
+    }
+
+    size_t rw_mutex::wake_readers(private_values& values) {
+        return rw_wake_group<private_values::HAS_READER_WAITERS, private_values::READER_KEY>(values.state, SIZE_MAX);
+    }
+
+    void rw_mutex::reader_left(private_values& values, uint64_t state) noexcept {
+        if ((state & private_values::READER_COUNT_MASK) != private_values::READER_ONE)
+            return;
+        if ((state & private_values::WRITER_LOCKED) != 0)
+            return;
+        rw_wake_next<private_values::HAS_WRITER_WAITERS, private_values::HAS_READER_WAITERS, private_values::WRITER_KEY, private_values::READER_KEY>(values.state, state);
     }
 
     void rw_mutex::read_rollback_cb(void* state_address) noexcept {
@@ -355,9 +330,25 @@ namespace fast_task {
             return false;
         }
 
-        bool rw_read_lock_cb(void* address, const task&, futex::node_data) noexcept {
+        bool rw_read_lock_cb(void* address, const task&, futex::node_data, void*) noexcept {
             auto& vals = *reinterpret_cast<std::atomic<uint64_t>*>(address);
             return rw_try_read_fast(vals, 1, (uint64_t(1) << 63) | (uint64_t(1) << 62));
+        }
+
+        bool rw_write_lock_cb_impl(void* address, const task& t, futex::node_data, void* user_data) noexcept {
+            auto& st = *static_cast<std::atomic<uint64_t>*>(address);
+            auto* owner = static_cast<std::atomic<size_t>*>(user_data);
+            constexpr uint64_t writer_locked = uint64_t(1) << 63;
+            constexpr uint64_t has_reader_waiters = uint64_t(1) << 61;
+            constexpr uint64_t ownership_mask = writer_locked | (has_reader_waiters - 1);
+            uint64_t current = st.load(std::memory_order_relaxed);
+            while ((current & ownership_mask) == 0) {
+                if (st.compare_exchange_weak(current, current | writer_locked, std::memory_order_acquire, std::memory_order_relaxed)) {
+                    owner->store(t.get_id(), std::memory_order_relaxed);
+                    return true;
+                }
+            }
+            return false;
         }
     }
 
@@ -367,66 +358,44 @@ namespace fast_task {
             return true;
         return futex::enter_wait_on_address_lock(
             task_obj, &values.state, &rw_mutex::read_probe, &rw_read_lock_cb,
-            state, nullptr, {private_values::READER_KEY},
-            [](void* addr, size_t, futex::node_data) noexcept { rw_mutex::read_rollback_cb(addr); }
-        );
+            state, this, {private_values::READER_KEY},
+            [](void* addr, size_t, futex::node_data, void*) noexcept { rw_mutex::read_rollback_cb(addr); }
+        ) != futex::enter_result::parked;
     }
 
-    bool rw_mutex::enter_read_wait_until(const task& task_obj, enter_state& state, fast_task::time_point time_point) {
+    bool rw_mutex::enter_read_wait_until(const task& task_obj, enter_state& state, enter_state& timer_state, fast_task::time_point time_point) {
         interrupt_unsafe_region region;
         get_data(task_obj).set_time_end(false);
         if (rw_try_read_fast(values.state, private_values::READER_ONE, private_values::WRITER_LOCKED | private_values::HAS_WRITER_WAITERS))
             return true;
         return futex::enter_wait_on_address_lock_until(
             task_obj, &values.state, &rw_mutex::read_probe, &rw_read_lock_cb,
-            state, time_point, nullptr, {private_values::READER_KEY},
-            [](void* addr, size_t, futex::node_data) noexcept { rw_mutex::read_rollback_cb(addr); }
-        );
+            state, timer_state, time_point, this, {private_values::READER_KEY},
+            [](void* addr, size_t, futex::node_data, void*) noexcept { rw_mutex::read_rollback_cb(addr); }
+        ) != futex::enter_result::parked;
     }
 
     bool rw_mutex::enter_write_wait(const task& task_obj, enter_state& state) {
         interrupt_unsafe_region region;
-        auto lock_cb = [](void* address, const task& t, futex::node_data) -> bool {
-            private_values& vals = values_of(address);
-            uint64_t current = vals.state.load(std::memory_order_relaxed);
-            while (writer_can_acquire(current)) {
-                if (vals.state.compare_exchange_weak(current, current | private_values::WRITER_LOCKED, std::memory_order_acquire, std::memory_order_relaxed)) {
-                    vals.writer_owner.store(t.get_id(), std::memory_order_relaxed);
-                    return true;
-                }
-            }
-            return false;
-        };
-        if (lock_cb(&values.state, task_obj, {0}))
+        if (rw_write_lock_cb_impl(&values.state, task_obj, {0}, &values.writer_owner))
             return true;
         return futex::enter_wait_on_address_lock(
-            task_obj, &values.state, &rw_mutex::write_probe, lock_cb,
-            state, nullptr, {private_values::WRITER_KEY},
-            [](void* addr, size_t tid, futex::node_data) noexcept { rw_mutex::write_rollback_cb(addr, tid); }
-        );
+            task_obj, &values.state, &rw_mutex::write_probe, &rw_write_lock_cb_impl,
+            state, &values.writer_owner, {private_values::WRITER_KEY},
+            [](void* addr, size_t tid, futex::node_data, void*) noexcept { rw_mutex::write_rollback_cb(addr, tid); }
+        ) != futex::enter_result::parked;
     }
 
-    bool rw_mutex::enter_write_wait_until(const task& task_obj, enter_state& state, fast_task::time_point time_point) {
+    bool rw_mutex::enter_write_wait_until(const task& task_obj, enter_state& state, enter_state& timer_state, fast_task::time_point time_point) {
         interrupt_unsafe_region region;
         get_data(task_obj).set_time_end(false);
-        auto lock_cb = [](void* address, const task& t, futex::node_data) -> bool {
-            private_values& vals = values_of(address);
-            uint64_t current = vals.state.load(std::memory_order_relaxed);
-            while (writer_can_acquire(current)) {
-                if (vals.state.compare_exchange_weak(current, current | private_values::WRITER_LOCKED, std::memory_order_acquire, std::memory_order_relaxed)) {
-                    vals.writer_owner.store(t.get_id(), std::memory_order_relaxed);
-                    return true;
-                }
-            }
-            return false;
-        };
-        if (lock_cb(&values.state, task_obj, {0}))
+        if (rw_write_lock_cb_impl(&values.state, task_obj, {0}, &values.writer_owner))
             return true;
         return futex::enter_wait_on_address_lock_until(
-            task_obj, &values.state, &rw_mutex::write_probe, lock_cb,
-            state, time_point, nullptr, {private_values::WRITER_KEY},
-            [](void* addr, size_t tid, futex::node_data) noexcept { rw_mutex::write_rollback_cb(addr, tid); }
-        );
+            task_obj, &values.state, &rw_mutex::write_probe, &rw_write_lock_cb_impl,
+            state, timer_state, time_point, &values.writer_owner, {private_values::WRITER_KEY},
+            [](void* addr, size_t tid, futex::node_data, void*) noexcept { rw_mutex::write_rollback_cb(addr, tid); }
+        ) != futex::enter_result::parked;
     }
 
     namespace {
@@ -439,22 +408,22 @@ namespace fast_task {
         constexpr uint8_t RW_READER_KEY = 1;
         constexpr uint8_t RW_WRITER_KEY = 0;
 
-        bool slim_rw_read_probe(void* addr, void*) noexcept {
+        futex::check_result slim_rw_read_probe(void* addr, void*) noexcept {
             auto& st = *static_cast<std::atomic<uint64_t>*>(addr);
             uint64_t s = st.load(std::memory_order_relaxed);
             if ((s & (RW_WRITER_LOCKED | RW_HAS_WRITER_WAITERS)) == 0)
-                return true;
+                return futex::check_result::ready;
             s = st.fetch_or(RW_HAS_READER_WAITERS, std::memory_order_acq_rel) | RW_HAS_READER_WAITERS;
-            return (s & (RW_WRITER_LOCKED | RW_HAS_WRITER_WAITERS)) == 0;
+            return (s & (RW_WRITER_LOCKED | RW_HAS_WRITER_WAITERS)) == 0 ? futex::check_result::ready : futex::check_result::park;
         }
 
-        bool slim_rw_write_probe(void* addr, void*) noexcept {
+        futex::check_result slim_rw_write_probe(void* addr, void*) noexcept {
             auto& st = *static_cast<std::atomic<uint64_t>*>(addr);
             uint64_t s = st.load(std::memory_order_relaxed);
             if ((s & RW_OWNERSHIP_MASK) == 0)
-                return true;
+                return futex::check_result::ready;
             s = st.fetch_or(RW_HAS_WRITER_WAITERS, std::memory_order_acq_rel) | RW_HAS_WRITER_WAITERS;
-            return (s & RW_OWNERSHIP_MASK) == 0;
+            return (s & RW_OWNERSHIP_MASK) == 0 ? futex::check_result::ready : futex::check_result::park;
         }
 
         void slim_writer_wake(std::atomic<uint64_t>& st, uint64_t state_snapshot) noexcept {
@@ -469,7 +438,7 @@ namespace fast_task {
             slim_writer_wake(st, prev);
         }
 
-        bool slim_rw_read_lock_cb(void* addr, const task&, futex::node_data) noexcept {
+        bool slim_rw_read_lock_cb(void* addr, const task&, futex::node_data, void*) noexcept {
             auto& st = *static_cast<std::atomic<uint64_t>*>(addr);
             uint64_t current = st.load(std::memory_order_relaxed);
             while ((current & (RW_WRITER_LOCKED | RW_HAS_WRITER_WAITERS)) == 0) {
@@ -479,7 +448,7 @@ namespace fast_task {
             return false;
         }
 
-        bool slim_rw_write_lock_cb(void* addr, const task&, futex::node_data) noexcept {
+        bool slim_rw_write_lock_cb(void* addr, const task&, futex::node_data, void*) noexcept {
             auto& st = *static_cast<std::atomic<uint64_t>*>(addr);
             uint64_t current = st.load(std::memory_order_relaxed);
             while ((current & RW_OWNERSHIP_MASK) == 0) {
@@ -489,12 +458,12 @@ namespace fast_task {
             return false;
         }
 
-        void slim_rw_read_rollback_cb(void* addr, size_t, futex::node_data) noexcept {
+        void slim_rw_read_rollback_cb(void* addr, size_t, futex::node_data, void*) noexcept {
             auto& st = *static_cast<std::atomic<uint64_t>*>(addr);
             slim_reader_left(st, st.fetch_sub(RW_READER_ONE, std::memory_order_acq_rel));
         }
 
-        void slim_rw_write_rollback_cb(void* addr, size_t, futex::node_data) noexcept {
+        void slim_rw_write_rollback_cb(void* addr, size_t, futex::node_data, void*) noexcept {
             auto& st = *static_cast<std::atomic<uint64_t>*>(addr);
             const uint64_t prev = st.fetch_and(~RW_WRITER_LOCKED, std::memory_order_acq_rel);
             if ((prev & RW_WRITER_LOCKED) != 0)
@@ -622,10 +591,10 @@ namespace fast_task {
             nullptr,
             {RW_READER_KEY},
             &slim_rw_read_rollback_cb
-        );
+        ) != futex::enter_result::parked;
     }
 
-    bool slim_rw_mutex::enter_read_wait_until(const task& task_obj, enter_state& st, fast_task::time_point time_point) {
+    bool slim_rw_mutex::enter_read_wait_until(const task& task_obj, enter_state& st, enter_state& timer_state, fast_task::time_point time_point) {
         get_data(task_obj).set_time_end(false);
         uint64_t cur = state.load(std::memory_order_relaxed);
         while ((cur & (WRITER_LOCKED | HAS_WRITER_WAITERS)) == 0) {
@@ -638,11 +607,12 @@ namespace fast_task {
             &slim_rw_read_probe,
             &slim_rw_read_lock_cb,
             st,
+            timer_state,
             time_point,
             nullptr,
             {RW_READER_KEY},
             &slim_rw_read_rollback_cb
-        );
+        ) != futex::enter_result::parked;
     }
 
     bool slim_rw_mutex::enter_write_wait(const task& task_obj, enter_state& st) {
@@ -660,10 +630,10 @@ namespace fast_task {
             nullptr,
             {RW_WRITER_KEY},
             &slim_rw_write_rollback_cb
-        );
+        ) != futex::enter_result::parked;
     }
 
-    bool slim_rw_mutex::enter_write_wait_until(const task& task_obj, enter_state& st, fast_task::time_point time_point) {
+    bool slim_rw_mutex::enter_write_wait_until(const task& task_obj, enter_state& st, enter_state& timer_state, fast_task::time_point time_point) {
         get_data(task_obj).set_time_end(false);
         uint64_t cur = 0;
         while ((cur & OWNERSHIP_MASK) == 0) {
@@ -676,10 +646,11 @@ namespace fast_task {
             &slim_rw_write_probe,
             &slim_rw_write_lock_cb,
             st,
+            timer_state,
             time_point,
             nullptr,
             {RW_WRITER_KEY},
             &slim_rw_write_rollback_cb
-        );
+        ) != futex::enter_result::parked;
     }
 }

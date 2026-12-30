@@ -1239,7 +1239,7 @@ namespace {
             pool.post(ct);
             ASSERT_TRUE(eventually([&] { return entered.load(std::memory_order_acquire); }));
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
-            ct.set_timeout(fast_task::clock::now() + std::chrono::milliseconds(2));
+            ct.notify_cancel();
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
             host_lk.unlock();
             ASSERT_TRUE(ct.await_task_for(std::chrono::seconds(5)));
@@ -1265,7 +1265,7 @@ namespace {
                 cv.notify_one();
                 ASSERT_TRUE(eventually([&] { return !cv.has_waiters(); }));
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
-                ct.set_timeout(fast_task::clock::now() + std::chrono::milliseconds(2));
+                ct.notify_cancel();
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
             ASSERT_TRUE(ct.await_task_for(std::chrono::seconds(5)));
@@ -1308,7 +1308,7 @@ namespace {
             pool.post(ct);
             ASSERT_TRUE(eventually([&] { return entered.load(std::memory_order_acquire); }));
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
-            ct.set_timeout(fast_task::clock::now() + std::chrono::milliseconds(2));
+            ct.notify_cancel();
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
             ev.set();
             ASSERT_TRUE(ct.await_task_for(std::chrono::seconds(5)));
@@ -1328,7 +1328,7 @@ namespace {
                 pool.post(ct);
                 ASSERT_TRUE(eventually([&] { return entered.load(std::memory_order_acquire); }));
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
-                ct.set_timeout(fast_task::clock::now() + std::chrono::milliseconds(2));
+                ct.notify_cancel();
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
                 rw.write_unlock();
                 ASSERT_TRUE(ct.await_task_for(std::chrono::seconds(5)));
@@ -1348,7 +1348,7 @@ namespace {
                 pool.post(ct);
                 ASSERT_TRUE(eventually([&] { return entered.load(std::memory_order_acquire); }));
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
-                ct.set_timeout(fast_task::clock::now() + std::chrono::milliseconds(2));
+                ct.notify_cancel();
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
                 rw.read_unlock();
                 ASSERT_TRUE(ct.await_task_for(std::chrono::seconds(5)));
@@ -1372,7 +1372,7 @@ namespace {
             pool.post(ct);
             ASSERT_TRUE(eventually([&] { return entered.load(std::memory_order_acquire); }));
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
-            ct.set_timeout(fast_task::clock::now() + std::chrono::milliseconds(2));
+            ct.notify_cancel();
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
             sem.release();
             ASSERT_TRUE(ct.await_task_for(std::chrono::seconds(5)));
@@ -1393,7 +1393,7 @@ namespace {
             pool.post(ct);
             ASSERT_TRUE(eventually([&] { return entered.load(std::memory_order_acquire); }));
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
-            ct.set_timeout(fast_task::clock::now() + std::chrono::milliseconds(2));
+            ct.notify_cancel();
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
             lim.unlock();
             ASSERT_TRUE(ct.await_task_for(std::chrono::seconds(5)));
@@ -1488,7 +1488,7 @@ namespace {
             ASSERT_TRUE(eventually([&] { return e2.load(std::memory_order_acquire); }));
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
 
-            t1.set_timeout(fast_task::clock::now() + std::chrono::milliseconds(2));
+            t1.notify_cancel();
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
             host_lk.unlock();
 
@@ -1515,7 +1515,7 @@ namespace {
             ASSERT_TRUE(eventually([&] { return e2.load(std::memory_order_acquire); }));
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
 
-            t1.set_timeout(fast_task::clock::now() + std::chrono::milliseconds(2));
+            t1.notify_cancel();
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
             ev.set();
 
@@ -1543,7 +1543,7 @@ namespace {
             ASSERT_TRUE(eventually([&] { return e2.load(std::memory_order_acquire); }));
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
 
-            t1.set_timeout(fast_task::clock::now() + std::chrono::milliseconds(2));
+            t1.notify_cancel();
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
             sem.release();
 
@@ -1571,7 +1571,7 @@ namespace {
             ASSERT_TRUE(eventually([&] { return e2.load(std::memory_order_acquire); }));
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
 
-            t1.set_timeout(fast_task::clock::now() + std::chrono::milliseconds(2));
+            t1.notify_cancel();
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
             lim.unlock();
 
@@ -1598,7 +1598,7 @@ namespace {
             ASSERT_TRUE(eventually([&] { return e2.load(std::memory_order_acquire); }));
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
 
-            t1.set_timeout(fast_task::clock::now() + std::chrono::milliseconds(2));
+            t1.notify_cancel();
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
             cv.notify_one();
 
@@ -1630,7 +1630,7 @@ namespace {
             ASSERT_TRUE(eventually([&] { return er1.load(std::memory_order_acquire) && er2.load(std::memory_order_acquire); }));
             std::this_thread::sleep_for(std::chrono::milliseconds(3));
 
-            tw.set_timeout(fast_task::clock::now() + std::chrono::milliseconds(2));
+            tw.notify_cancel();
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
             rw.read_unlock();
 
@@ -1659,7 +1659,7 @@ namespace {
             ASSERT_TRUE(eventually([&] { return e2.load(std::memory_order_acquire); }));
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
 
-            t1.set_timeout(fast_task::clock::now() + std::chrono::milliseconds(2));
+            t1.notify_cancel();
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
             rw.write_unlock();
 
@@ -1967,7 +1967,7 @@ namespace {
             ASSERT_TRUE(eventually([&] { return e2.load(std::memory_order_acquire); }));
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
 
-            t1.set_timeout(fast_task::clock::now() + std::chrono::milliseconds(2));
+            t1.notify_cancel();
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
             cv.notify_one();
 
@@ -1993,8 +1993,8 @@ namespace {
             ASSERT_TRUE(eventually([&] { return e1.load(std::memory_order_acquire) && e2.load(std::memory_order_acquire) && cv.has_waiters(); }));
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
 
-            t1.set_timeout(fast_task::clock::now() + std::chrono::milliseconds(2));
-            t2.set_timeout(fast_task::clock::now() + std::chrono::milliseconds(2));
+            t1.notify_cancel();
+            t2.notify_cancel();
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
             cv.notify_one();
 
@@ -2034,7 +2034,7 @@ namespace {
             ASSERT_TRUE(eventually([&] { return e2.load(std::memory_order_acquire); }));
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
 
-            t1.set_timeout(fast_task::clock::now() + std::chrono::milliseconds(1));
+            t1.notify_cancel();
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
 
             std::atomic<bool> stop_barge{false};

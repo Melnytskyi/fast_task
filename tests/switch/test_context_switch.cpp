@@ -55,14 +55,9 @@ TEST_F(ContextSwitchTest, InterruptCounterTracked) {
     auto t = fast_task::task::create(
         [&] {
             started = true;
-            while (!fast_task::this_task::is_cancellation_requested())
+            while (!fast_task::this_task::check_cancellation())
                 fast_task::this_task::yield();
-            try {
-                fast_task::this_task::check_cancellation();
-            } catch (const fast_task::task_cancellation&) {
-                cancelled = true;
-                throw;
-            }
+            cancelled = true;
         },
         nullptr
     );

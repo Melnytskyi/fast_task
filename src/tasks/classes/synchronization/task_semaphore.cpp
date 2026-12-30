@@ -5,7 +5,7 @@
 // http://www.boost.org/LICENSE_1_0.txt)
 
 #include "sync_destroy_check.hpp"
-#include <fast_task/internal/futex.hpp>
+#include <fast_task/futex.hpp>
 #include <fast_task/interrupt.hpp>
 #include <fast_task/task.hpp>
 #include <tasks/core/execution/task_access.hpp>
@@ -17,7 +17,7 @@ namespace fast_task {
     constexpr size_t SEM_HAS_WAITER = native_thread_data;
 
     namespace {
-        void semaphore_release_waiter_bit(void* address, size_t, bool has_remaining) {
+        void semaphore_release_waiter_bit(void* address, size_t, bool has_remaining, void*) noexcept {
             auto& state = *reinterpret_cast<std::atomic_size_t*>(address);
             if (has_remaining)
                 state.fetch_or(SEM_HAS_WAITER, std::memory_order_release);
@@ -28,21 +28,21 @@ namespace fast_task {
         size_t semaphore_wake_some(std::atomic_size_t& state, size_t count) {
             if (count == 0)
                 return 0;
-            return futex::wake_on_address(&state, semaphore_release_waiter_bit, count);
+            return futex::wake_on_address_with(&state, semaphore_release_waiter_bit, count);
         }
 
-        bool sem_enter_check_callback(void* addr, void*) {
+        futex::check_result sem_enter_check_callback(void* addr, void*) noexcept {
             auto& state = *reinterpret_cast<std::atomic_size_t*>(addr);
             size_t cur = state.load(std::memory_order_relaxed);
             while (true) {
                 if ((cur & SEM_COUNT_MASK) > 0)
-                    return true;
+                    return futex::check_result::ready;
                 if (state.compare_exchange_weak(cur, cur | SEM_HAS_WAITER, std::memory_order_release, std::memory_order_relaxed))
-                    return false;
+                    return futex::check_result::park;
             }
         }
 
-        bool sem_enter_lock_callback(void* addr, const task&, futex::node_data) {
+        bool sem_enter_lock_callback(void* addr, const task&, futex::node_data, void*) noexcept {
             auto& state = *reinterpret_cast<std::atomic_size_t*>(addr);
             size_t cur = state.load(std::memory_order_relaxed);
             while ((cur & SEM_COUNT_MASK) > 0) {
@@ -169,13 +169,13 @@ namespace fast_task {
             &sem_enter_check_callback,
             &sem_enter_lock_callback,
             state,
-            nullptr,
+            this,
             {0},
-            [](void* addr, size_t, futex::node_data) noexcept { semaphore::rollback_release(addr); }
-        );
+            [](void* addr, size_t, futex::node_data, void*) noexcept { semaphore::rollback_release(addr); }
+        ) != futex::enter_result::parked;
     }
 
-    bool semaphore::enter_wait_until(const task& task, enter_state& state, fast_task::time_point time_point) {
+    bool semaphore::enter_wait_until(const task& task, enter_state& state, enter_state& timer_state, fast_task::time_point time_point) {
         interrupt_unsafe_region region;
         get_data(task).set_time_end(false);
         size_t expected = values.state.load(std::memory_order_relaxed);
@@ -189,10 +189,11 @@ namespace fast_task {
             &sem_enter_check_callback,
             &sem_enter_lock_callback,
             state,
+            timer_state,
             time_point,
-            nullptr,
+            this,
             {0},
-            [](void* addr, size_t, futex::node_data) noexcept { semaphore::rollback_release(addr); }
-        );
+            [](void* addr, size_t, futex::node_data, void*) noexcept { semaphore::rollback_release(addr); }
+        ) != futex::enter_result::parked;
     }
 }

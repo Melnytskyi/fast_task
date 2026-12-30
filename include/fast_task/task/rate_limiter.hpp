@@ -117,10 +117,38 @@ namespace fast_task {
             return acquire_until(fast_task::deadline_after(dur), permits);
         }
 
-#if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)
+#if FT_HAS_CXX20
+    private:
+        struct acquire_awaiter {
+            enter_state state{};
+            rate_limiter& limiter;
+            uint32_t permits;
+
+            acquire_awaiter(rate_limiter& l, uint32_t p) noexcept : limiter(l), permits(p) {}
+
+            bool await_ready() noexcept {
+                const int64_t wait_ns = limiter.reserve_wait_ns(permits);
+                if (wait_ns <= 0)
+                    return true;
+                deadline_ = fast_task::deadline_after(std::chrono::nanoseconds(wait_ns));
+                return false;
+            }
+
+            template <class Promise>
+            bool await_suspend(std::coroutine_handle<Promise> h) {
+                (void)detail::await_task_for(h);
+                return !this_task::enter_sleep_until(state, deadline_);
+            }
+
+            void await_resume() noexcept {}
+
+        private:
+            fast_task::time_point deadline_{};
+        };
+
+    public:
         [[nodiscard]] auto async_acquire(uint32_t permits = 1) {
-            const int64_t wait_ns = reserve_wait_ns(permits);
-            return this_task::async_sleep_for(std::chrono::nanoseconds(wait_ns));
+            return acquire_awaiter(*this, permits);
         }
 #endif
     };

@@ -2,8 +2,8 @@
 #include <list>
 #include <unordered_set>
 
-#include <fast_task/internal/futex.hpp>
-#include <fast_task/internal/task_object.hpp>
+#include <fast_task/futex.hpp>
+#include <tasks/core/task_object.hpp>
 #include <fast_task/interrupt.hpp>
 #include <fast_task/task.hpp>
 #include <tasks/core/execution/executors_local.hpp>
@@ -18,7 +18,7 @@ namespace fast_task {
         constexpr uint64_t DT_WAITER_BIT = 1ull;
         constexpr uint64_t DT_SEQ_INC = 2ull;
 
-        void dt_release_waiter_bit(void* addr, size_t, bool has_remaining) noexcept {
+        void dt_release_waiter_bit(void* addr, size_t, bool has_remaining, void*) noexcept {
             auto& st = *reinterpret_cast<std::atomic<uint64_t>*>(addr);
             if (has_remaining)
                 st.fetch_or(DT_WAITER_BIT, std::memory_order_release);
@@ -26,15 +26,15 @@ namespace fast_task {
                 st.fetch_and(~DT_WAITER_BIT, std::memory_order_release);
         }
 
-        bool dt_check_seq(void* addr, void* user_data) noexcept {
+        futex::check_result dt_check_seq(void* addr, void* user_data) noexcept {
             auto& st = *reinterpret_cast<std::atomic<uint64_t>*>(addr);
             const uint64_t expected_seq = *reinterpret_cast<const uint64_t*>(user_data);
             uint64_t cur = st.load(std::memory_order_acquire);
             for (;;) {
                 if ((cur >> 1) != expected_seq)
-                    return true;
+                    return futex::check_result::ready;
                 if (st.compare_exchange_weak(cur, cur | DT_WAITER_BIT, std::memory_order_seq_cst, std::memory_order_acquire))
-                    return false;
+                    return futex::check_result::park;
             }
         }
     }
@@ -179,7 +179,7 @@ namespace fast_task {
             has_waiters = (prev & DT_WAITER_BIT) != 0;
         }
         if (has_waiters)
-            futex::wake_on_address(&hh->wait_seq, &dt_release_waiter_bit, SIZE_MAX);
+            futex::wake_on_address_with(&hh->wait_seq, &dt_release_waiter_bit, SIZE_MAX);
         for (auto& t : to_cancel_notify)
             t.notify_cancel();
         for (auto& t : to_wake) {
@@ -277,7 +277,7 @@ namespace fast_task {
             }
         }
         if (wake_futex)
-            futex::wake_on_address(&hh->wait_seq, &dt_release_waiter_bit, 1);
+            futex::wake_on_address_with(&hh->wait_seq, &dt_release_waiter_bit, 1);
         if (cancel_notify_task)
             cancel_notify_task.notify_cancel();
         if (wake_task) {
@@ -413,7 +413,7 @@ namespace fast_task {
             has_waiters = (prev & DT_WAITER_BIT) != 0;
         }
         if (has_waiters)
-            futex::wake_on_address(&hh->wait_seq, &dt_release_waiter_bit, SIZE_MAX);
+            futex::wake_on_address_with(&hh->wait_seq, &dt_release_waiter_bit, SIZE_MAX);
         for (auto& t : to_cancel_notify)
             t.notify_cancel();
         for (auto& t : to_wake) {

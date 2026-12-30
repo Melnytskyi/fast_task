@@ -11,7 +11,7 @@
 #include "mutex.hpp"
 #include <mutex>
 
-#if __cplusplus >= 202002
+#if FT_HAS_CXX20
     #include "../coroutine/core.hpp"
 #endif
 
@@ -20,8 +20,8 @@ namespace fast_task {
         friend struct debug::_debug_collect;
         std::atomic_uint8_t address;
 
-        static bool unlock_mutex_cb(void* mut, bool more_present);
-        static bool recheck_mutex_cb(void* mut, bool mark_request);
+        static bool unlock_mutex_cb(void* mut, bool more_present, void*) noexcept;
+        static bool recheck_mutex_cb(void* mut, bool mark_request, void*) noexcept;
         template <class Lock>
         void wait_impl(Lock& guard);
         template <class Lock>
@@ -42,7 +42,7 @@ namespace fast_task {
         void callback(std::unique_lock<mutex>& mut, const task& task);
 
         bool enter_wait(mutex& mut, const task& task, enter_state&);                                                       //always returns false, requires mut to be locked
-        bool enter_wait_until(mutex& mut, const task& task, enter_state&, fast_task::time_point); //could return true on early timeout, requires mut to be locked
+        bool enter_wait_until(mutex& mut, const task& task, enter_state&, enter_state& timer_state, fast_task::time_point); //could return true on early timeout, requires mut to be locked
 
         template <class Rep, class Period>
         bool wait_for(fast_task::unique_lock<mutex>& lock, const std::chrono::duration<Rep, Period>& duration) {
@@ -94,7 +94,7 @@ namespace fast_task {
             return wait_until(lock, fast_task::deadline_after(duration), std::move(stop_waiting));
         }
 
-#if __cplusplus >= 202002
+#if FT_HAS_CXX20
     private:
         template <class Lock, class AdoptTag>
         struct wait_awaiter {
@@ -107,13 +107,21 @@ namespace fast_task {
                 return false;
             }
 
-            template <std::derived_from<task_promise_base> Promise>
+            template <class Promise>
             bool await_suspend(std::coroutine_handle<Promise> h) {
+                if (!lock.owns_lock())
+                    throw std::logic_error("condition_variable::async_wait requires lock to be owned");
                 mut = lock.release();
-                if (cv.enter_wait(*mut, h.promise().task_object, state)) {
+                try {
+                    if (cv.enter_wait(*mut, detail::await_task_for(h), state)) {
+                        lock = Lock(*mut, AdoptTag{});
+                        mut = nullptr;
+                        return false;
+                    }
+                } catch (...) {
                     lock = Lock(*mut, AdoptTag{});
                     mut = nullptr;
-                    return false;
+                    throw;
                 }
                 return true;
             }
@@ -130,6 +138,7 @@ namespace fast_task {
         template <class Lock, class AdoptTag>
         struct wait_until_awaiter {
             enter_state state;
+            enter_state timer_state;
             Lock& lock;
             mutex* mut = nullptr;
             condition_variable& cv;
@@ -145,20 +154,29 @@ namespace fast_task {
                 return false;
             }
 
-            template <std::derived_from<task_promise_base> Promise>
+            template <class Promise>
             bool await_suspend(std::coroutine_handle<Promise> h) {
-                task_obj = h.promise().task_object;
+                if (!lock.owns_lock())
+                    throw std::logic_error("condition_variable::async_wait_until requires lock to be owned");
+                task_obj = detail::await_task_for(h);
                 mut = lock.release();
-                if (cv.enter_wait_until(*mut, task_obj, state, time_point)) {
+                try {
+                    if (cv.enter_wait_until(*mut, task_obj, state, timer_state, time_point)) {
+                        lock = Lock(*mut, AdoptTag{});
+                        mut = nullptr;
+                        return false;
+                    }
+                } catch (...) {
                     lock = Lock(*mut, AdoptTag{});
                     mut = nullptr;
-                    return false;
+                    throw;
                 }
                 return true;
             }
 
             bool await_resume() noexcept {
                 state.release();
+                timer_state.release();
                 if (timed_out_early)
                     return false;
                 if (mut) {
@@ -175,7 +193,7 @@ namespace fast_task {
         }
 
         [[nodiscard]] auto async_wait_until(fast_task::unique_lock<mutex>& lock, fast_task::time_point time_point) {
-            return wait_until_awaiter<fast_task::unique_lock<mutex>, fast_task::adopt_lock_t>{{}, lock, nullptr, *this, time_point, {}};
+            return wait_until_awaiter<fast_task::unique_lock<mutex>, fast_task::adopt_lock_t>{{}, {}, lock, nullptr, *this, time_point, {}};
         }
 
         template <class Rep, class Period>
@@ -188,7 +206,7 @@ namespace fast_task {
         }
 
         [[nodiscard]] auto async_wait_until(std::unique_lock<mutex>& lock, fast_task::time_point time_point) {
-            return wait_until_awaiter<std::unique_lock<mutex>, std::adopt_lock_t>{{}, lock, nullptr, *this, time_point, {}};
+            return wait_until_awaiter<std::unique_lock<mutex>, std::adopt_lock_t>{{}, {}, lock, nullptr, *this, time_point, {}};
         }
 
         template <class Rep, class Period>

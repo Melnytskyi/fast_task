@@ -208,7 +208,7 @@ namespace fast_task::file {
     }
     template <> std::vector<uint8_t> io_operation<std::vector<uint8_t>>::get() { return require_done_file(slot_)->take_buffer(); }
     template <> bool io_operation<std::vector<uint8_t>>::enter_wait(const task& t, enter_state& state) { return slot_ ? static_cast<File_*>(slot_)->enter_wait(t, state) : true; }
-    template <> bool io_operation<std::vector<uint8_t>>::enter_wait_until(const task& t, enter_state& state, fast_task::time_point tp) { return slot_ ? static_cast<File_*>(slot_)->enter_wait_until(t, state, tp) : true; }
+    template <> bool io_operation<std::vector<uint8_t>>::enter_wait_until(const task& t, enter_state& state, enter_state& timer_state, fast_task::time_point tp) { return slot_ ? static_cast<File_*>(slot_)->enter_wait_until(t, state, timer_state, tp) : true; }
     template <> bool io_operation<std::vector<uint8_t>>::enter_cancel(const task& t, enter_state& state) { return slot_ ? static_cast<File_*>(slot_)->enter_cancel(t, state) : true; }
 
     // --- io_operation<uint32_t> ---
@@ -220,7 +220,7 @@ namespace fast_task::file {
     }
     template <> uint32_t io_operation<uint32_t>::get() { return require_done_file(slot_)->bytes_transferred(); }
     template <> bool io_operation<uint32_t>::enter_wait(const task& t, enter_state& state) { return slot_ ? static_cast<File_*>(slot_)->enter_wait(t, state) : true; }
-    template <> bool io_operation<uint32_t>::enter_wait_until(const task& t, enter_state& state, fast_task::time_point tp) { return slot_ ? static_cast<File_*>(slot_)->enter_wait_until(t, state, tp) : true; }
+    template <> bool io_operation<uint32_t>::enter_wait_until(const task& t, enter_state& state, enter_state& timer_state, fast_task::time_point tp) { return slot_ ? static_cast<File_*>(slot_)->enter_wait_until(t, state, timer_state, tp) : true; }
     template <> bool io_operation<uint32_t>::enter_cancel(const task& t, enter_state& state) { return slot_ ? static_cast<File_*>(slot_)->enter_cancel(t, state) : true; }
 
     // --- io_operation<void> ---
@@ -229,7 +229,7 @@ namespace fast_task::file {
     template <> bool io_operation<void>::try_get() { return slot_ && static_cast<File_*>(slot_)->is_done(); }
     template <> void io_operation<void>::get() { (void)require_done_file(slot_); }
     template <> bool io_operation<void>::enter_wait(const task& t, enter_state& state) { return slot_ ? static_cast<File_*>(slot_)->enter_wait(t, state) : true; }
-    template <> bool io_operation<void>::enter_wait_until(const task& t, enter_state& state, fast_task::time_point tp) { return slot_ ? static_cast<File_*>(slot_)->enter_wait_until(t, state, tp) : true; }
+    template <> bool io_operation<void>::enter_wait_until(const task& t, enter_state& state, enter_state& timer_state, fast_task::time_point tp) { return slot_ ? static_cast<File_*>(slot_)->enter_wait_until(t, state, timer_state, tp) : true; }
     template <> bool io_operation<void>::enter_cancel(const task& t, enter_state& state) { return slot_ ? static_cast<File_*>(slot_)->enter_cancel(t, state) : true; }
 
     // --- shared file_manager methods ---

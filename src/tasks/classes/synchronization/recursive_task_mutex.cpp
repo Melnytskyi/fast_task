@@ -111,7 +111,7 @@ namespace fast_task {
         return false;
     }
 
-    bool recursive_mutex::enter_wait_until(const task& task, enter_state& state, fast_task::time_point time_point) {
+    bool recursive_mutex::enter_wait_until(const task& task, enter_state& state, enter_state& timer_state, fast_task::time_point time_point) {
         get_data(task).set_time_end(false);
         size_t self_id = task.get_id();
         if ((mut.state.load(std::memory_order_relaxed) & ~native_thread_data) == self_id) {
@@ -121,7 +121,7 @@ namespace fast_task {
             recursive_count.store(count + 1, std::memory_order_relaxed);
             return true;
         }
-        if (mut.enter_wait_until(task, state, time_point)) {
+        if (mut.enter_wait_until(task, state, timer_state, time_point)) {
             if ((mut.state.load(std::memory_order_relaxed) & ~native_thread_data) == self_id)
                 recursive_count.store(0, std::memory_order_relaxed);
             return true;

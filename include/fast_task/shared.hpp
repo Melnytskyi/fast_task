@@ -5,6 +5,13 @@
 #include <fast_task/config.hpp>
 #include <fast_task/version.hpp>
 #include "clock.hpp"
+#if !defined(FT_HAS_CXX20)
+    #if __cplusplus >= 202002L || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002L)
+        #define FT_HAS_CXX20 1
+    #else
+        #define FT_HAS_CXX20 0
+    #endif
+#endif
 #ifdef FT_API_STATIC
     #define FT_API
     #define FT_API_LOCAL

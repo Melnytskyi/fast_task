@@ -4,7 +4,7 @@
 // (See accompanying file LICENSE or copy at
 // http://www.boost.org/LICENSE_1_0.txt)
 
-#include <fast_task/internal/contract.hpp>
+#include <fast_task/shared/contract.hpp>
 #include <new>
 
 #include <tasks/core/execution/context_impl.hpp>

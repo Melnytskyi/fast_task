@@ -759,7 +759,7 @@ TEST(IOFallbackT1, AsyncDnsResolveAndAtomicFileStreams) {
     run_task([&] {
         const std::string content = "atomic_stream_line_1\natomic_stream_line_2";
         {
-            ff::atomic_async_ofstream out(guard.path);
+            ff::atomic_task_ofstream out(guard.path);
             ASSERT_TRUE(out.is_open());
             out.write(content.data(), static_cast<std::streamsize>(content.size()));
             ASSERT_TRUE(out.good());
@@ -769,7 +769,7 @@ TEST(IOFallbackT1, AsyncDnsResolveAndAtomicFileStreams) {
 
         std::string read_back(content.size(), '\0');
         {
-            ff::async_iofstream in(guard.path, std::ios::in | std::ios::binary);
+            ff::task_fstream in(guard.path, std::ios::in | std::ios::binary);
             ASSERT_TRUE(in.is_open());
             in.read(read_back.data(), static_cast<std::streamsize>(read_back.size()));
             EXPECT_EQ(in.gcount(), static_cast<std::streamsize>(content.size()));
@@ -1607,7 +1607,7 @@ TEST(IOFallbackT4, Scenario7_MultiPoolAsyncTcpFileIngestionPipelineWithUdpTeleme
 
     auto watchdog_task = fast_task::task::create([&] {
         fast_task::ticker tk(10ms, fast_task::missed_tick_policy::skip);
-        while (!watchdog_token.is_cancelled()) {
+        while (!watchdog_token.is_canceled()) {
             watchdog_ticks.fetch_add(1, std::memory_order_relaxed);
             tk.tick();
         }

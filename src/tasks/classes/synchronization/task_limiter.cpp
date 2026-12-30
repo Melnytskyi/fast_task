@@ -5,7 +5,7 @@
 // http://www.boost.org/LICENSE_1_0.txt)
 
 #include "sync_destroy_check.hpp"
-#include <fast_task/internal/futex.hpp>
+#include <fast_task/futex.hpp>
 #include <fast_task/interrupt.hpp>
 #include <fast_task/task.hpp>
 #include <tasks/core/execution/task_access.hpp>
@@ -17,7 +17,7 @@ namespace fast_task {
     constexpr size_t LIM_HAS_WAITER = native_thread_data;
 
     namespace {
-        void limiter_release_waiter_bit(void* address, size_t, bool has_remaining) {
+        void limiter_release_waiter_bit(void* address, size_t, bool has_remaining, void*) noexcept {
             auto& state = *reinterpret_cast<std::atomic_size_t*>(address);
             if (has_remaining)
                 state.fetch_or(LIM_HAS_WAITER, std::memory_order_release);
@@ -28,17 +28,17 @@ namespace fast_task {
         size_t limiter_wake_some(std::atomic_size_t& state, size_t count) {
             if (count == 0)
                 return 0;
-            return futex::wake_on_address(&state, limiter_release_waiter_bit, count);
+            return futex::wake_on_address_with(&state, limiter_release_waiter_bit, count);
         }
 
-        bool lim_enter_check_callback(void* addr, void*) {
+        futex::check_result lim_enter_check_callback(void* addr, void*) noexcept {
             auto& state = *reinterpret_cast<std::atomic_size_t*>(addr);
             size_t cur = state.load(std::memory_order_relaxed);
             while (true) {
                 if ((cur & LIM_COUNT_MASK) > 0)
-                    return true;
+                    return futex::check_result::ready;
                 if (state.compare_exchange_weak(cur, cur | LIM_HAS_WAITER, std::memory_order_release, std::memory_order_relaxed))
-                    return false;
+                    return futex::check_result::park;
             }
         }
     }
@@ -163,16 +163,7 @@ namespace fast_task {
                 if (values.lock_check.find(self_id) != holder_set::npos)
                     throw std::logic_error("Dead lock. task try lock already locked task limiter");
             }
-            futex::wait_on_address(&values.state, [](void* addr, void*) {
-                auto& state = *reinterpret_cast<std::atomic_size_t*>(addr);
-                size_t cur = state.load(std::memory_order_relaxed);
-                while (true) {
-                    if ((cur & LIM_COUNT_MASK) > 0)
-                        return true;
-                    if (state.compare_exchange_weak(cur, cur | LIM_HAS_WAITER, std::memory_order_release, std::memory_order_relaxed))
-                        return false;
-                }
-            });
+            futex::wait_on_address(&values.state, &lim_enter_check_callback);
             expected = values.state.load(std::memory_order_relaxed);
         }
     }
@@ -250,15 +241,7 @@ namespace fast_task {
                 if (values.lock_check.find(self_id) != holder_set::npos)
                     return false;
             }
-            if (!futex::wait_on_address_until(&values.state, [](void* addr, void*) {
-                    auto& state = *reinterpret_cast<std::atomic_size_t*>(addr);
-                    size_t cur = state.load(std::memory_order_relaxed);
-                    while (true) {
-                        if ((cur & LIM_COUNT_MASK) > 0)
-                            return true;
-                        if (state.compare_exchange_weak(cur, cur | LIM_HAS_WAITER, std::memory_order_release, std::memory_order_relaxed))
-                            return false;
-                    } }, time_point))
+            if (!futex::wait_on_address_until(&values.state, &lim_enter_check_callback, time_point))
                 return false;
             expected = values.state.load(std::memory_order_relaxed);
         }
@@ -329,9 +312,9 @@ namespace fast_task {
                     values.lock_check.spilled.reserve(needed_spill);
             }
         }
-        auto lock_cb = [](void* addr, const fast_task::task& t, futex::node_data) -> bool {
+        auto lock_cb = [](void* addr, const fast_task::task& t, futex::node_data, void* user_data) noexcept -> bool {
             auto& st = *reinterpret_cast<std::atomic_size_t*>(addr);
-            auto* lim = limiter::from_state_addr(addr);
+            auto* lim = static_cast<limiter*>(user_data);
             const size_t tid = t.get_id();
             size_t cur = st.load(std::memory_order_relaxed);
             while ((cur & LIM_COUNT_MASK) > 0) {
@@ -376,13 +359,13 @@ namespace fast_task {
             &lim_enter_check_callback,
             lock_cb,
             state,
-            nullptr,
+            this,
             {0},
-            [](void* addr, size_t tid, futex::node_data) noexcept { limiter::rollback_unlock(addr, tid); }
-        );
+            [](void* addr, size_t tid, futex::node_data, void*) noexcept { limiter::rollback_unlock(addr, tid); }
+        ) != futex::enter_result::parked;
     }
 
-    bool limiter::enter_wait_until(const task& task, enter_state& state, fast_task::time_point time_point) {
+    bool limiter::enter_wait_until(const task& task, enter_state& state, enter_state& timer_state, fast_task::time_point time_point) {
         interrupt_unsafe_region region;
         get_data(task).set_time_end(false);
         {
@@ -401,9 +384,9 @@ namespace fast_task {
                     values.lock_check.spilled.reserve(needed_spill);
             }
         }
-        auto lock_cb = [](void* addr, const fast_task::task& t, futex::node_data) -> bool {
+        auto lock_cb = [](void* addr, const fast_task::task& t, futex::node_data, void* user_data) noexcept -> bool {
             auto& st = *reinterpret_cast<std::atomic_size_t*>(addr);
-            auto* lim = limiter::from_state_addr(addr);
+            auto* lim = static_cast<limiter*>(user_data);
             const size_t tid = t.get_id();
             size_t cur = st.load(std::memory_order_relaxed);
             while ((cur & LIM_COUNT_MASK) > 0) {
@@ -448,10 +431,11 @@ namespace fast_task {
             &lim_enter_check_callback,
             lock_cb,
             state,
+            timer_state,
             time_point,
-            nullptr,
+            this,
             {0},
-            [](void* addr, size_t tid, futex::node_data) noexcept { limiter::rollback_unlock(addr, tid); }
-        );
+            [](void* addr, size_t tid, futex::node_data, void*) noexcept { limiter::rollback_unlock(addr, tid); }
+        ) != futex::enter_result::parked;
     }
 }

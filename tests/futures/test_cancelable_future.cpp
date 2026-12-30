@@ -22,7 +22,7 @@ TEST_F(CancelableFutureTest, CancelStopsTask) {
         started = true;
         try {
             fast_task::this_task::sleep_for(std::chrono::seconds(5));
-        } catch (const fast_task::task_cancellation&) {
+        } catch (...) {
             throw;
         }
         return 0;
@@ -63,7 +63,7 @@ TEST_F(CancelableFutureTest, VoidCancelStopsTask) {
         started = true;
         try {
             fast_task::this_task::sleep_for(std::chrono::seconds(5));
-        } catch (const fast_task::task_cancellation&) {
+        } catch (...) {
             throw;
         }
     });

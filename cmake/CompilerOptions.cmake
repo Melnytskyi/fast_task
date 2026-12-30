@@ -48,8 +48,6 @@ target_compile_definitions(fast_task_flags INTERFACE FT_HARDENING_LEVEL=${_ft_ha
 
 if(FAST_TASK_EXCEPTION_POLICY STREQUAL "CHECK")
     target_compile_definitions(fast_task_flags INTERFACE FT_EXCEPTION_POLICY_CHECK)
-elseif(FAST_TASK_EXCEPTION_POLICY STREQUAL "PRESERVE")
-    target_compile_definitions(fast_task_flags INTERFACE FT_EXCEPTION_POLICY_PRESERVE)
 elseif(_ft_hardening_level GREATER_EQUAL 3)
     target_compile_definitions(fast_task_flags INTERFACE FT_EXCEPTION_POLICY_CHECK)
 endif()

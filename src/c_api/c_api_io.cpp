@@ -210,11 +210,11 @@ ft_status_t ft_file_io_op_enter_wait(ft_file_io_op_t* op, const ft_task_t* task,
         if (out_ready) *out_ready = r;
     });
 }
-ft_status_t ft_file_io_op_enter_wait_until(ft_file_io_op_t* op, const ft_task_t* task, ft_enter_state_t* state, ft_time_point_ns deadline, bool* out_ready) {
-    if (!op || !task || !state) return FT_STATUS_INVALID_ARGUMENT;
+ft_status_t ft_file_io_op_enter_wait_until(ft_file_io_op_t* op, const ft_task_t* task, ft_enter_state_t* state, ft_enter_state_t* timer_state, ft_time_point_ns deadline, bool* out_ready) {
+    if (!op || !task || !state || !timer_state) return FT_STATUS_INVALID_ARGUMENT;
     return ft_try_status([&]() {
-        bool r = op->is_read ? op->read_op->enter_wait_until(task->value, *as_cpp_enter(state), ns_to_tp(deadline))
-                             : op->write_op->enter_wait_until(task->value, *as_cpp_enter(state), ns_to_tp(deadline));
+        bool r = op->is_read ? op->read_op->enter_wait_until(task->value, *as_cpp_enter(state), *as_cpp_enter(timer_state), ns_to_tp(deadline))
+                             : op->write_op->enter_wait_until(task->value, *as_cpp_enter(state), *as_cpp_enter(timer_state), ns_to_tp(deadline));
         if (out_ready) *out_ready = r;
     });
 }

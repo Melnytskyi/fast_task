@@ -78,21 +78,42 @@ namespace fast_task {
         }
     }
 
-    bool arm_timer_node(timer_node& node, uint64_t tick, const timer_payload& payload, bool replacing) noexcept {
+    bool arm_timer_node_no_notify(timer_node& node, uint64_t tick, const timer_payload& payload, bool replacing) noexcept {
         if (replacing)
             (void)cancel_timer_node(node);
         executors_local* loc = get_loc();
         if (loc && loc->is_serving_timers) {
             if (!loc->local_timers)
                 loc->local_timers = glob.timing.locals.acquire(glob.timing.wheel.epoch());
-            if (loc->local_timers && loc->local_timers->try_arm(node, tick, payload)) {
-                notify_driver_of_timer(tick);
+            if (loc->local_timers && loc->local_timers->try_arm(node, tick, payload))
                 return true;
-            }
         }
-        if (!glob.timing.wheel.arm(node, tick, payload))
+        return glob.timing.wheel.arm(node, tick, payload);
+    }
+
+    bool arm_timer_node(timer_node& node, uint64_t tick, const timer_payload& payload, bool replacing) noexcept {
+        if (!arm_timer_node_no_notify(node, tick, payload, replacing))
             return false;
         notify_driver_of_timer(tick);
+        return true;
+    }
+
+    bool arm_inline_task_timer(const task& t, enter_state& timer_state, fast_task::time_point tp, uint64_t& out_tick) noexcept {
+        if (tp == fast_task::time_point::max())
+            return false;
+        startTimeController();
+        auto& td = get_data(t);
+        const bool is_cold = !can_be_scheduled_task_to_hot();
+        const uint64_t tick = glob.timing.wheel.to_ticks(tp);
+        timer_node* n = timer_state.use<timer_node>();
+        timer_payload payload{
+            &td,
+            td.get_awake_check(),
+            static_cast<uint8_t>(is_cold ? 1u : 0u)
+        };
+        if (!arm_timer_node_no_notify(*n, tick, payload, true))
+            return false;
+        out_tick = tick;
         return true;
     }
 

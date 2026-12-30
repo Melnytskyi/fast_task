@@ -276,7 +276,7 @@ namespace fast_task::interrupt {
                             !loc->context_in_swap &&
                             loc->curr_task != nullptr &&
                             !fast_task::get_data(loc->curr_task).get_is_on_scheduler() &&
-                            fast_task::get_data(loc->curr_task).exdata.load(std::memory_order_acquire) != nullptr &&
+                            fast_task::get_data(loc->curr_task).fiber_hdr.load(std::memory_order_acquire) != nullptr &&
                             data->guard_zones.load(std::memory_order_acquire) == 0;
                         if (!eligible) {
                             if (cb != nullptr && loc != nullptr && loc->is_task_thread &&
@@ -609,7 +609,7 @@ namespace fast_task::interrupt {
         auto& task_obj = fast_task::get_data(loc->curr_task);
         if (task_obj.get_is_on_scheduler())
             return;
-        auto* ex = task_obj.exdata.load(std::memory_order_relaxed);
+        auto* ex = task_obj.fiber_hdr.load(std::memory_order_relaxed);
         if (!ex || !ex->stack_ptr || ex->stack_size == 0)
             return;
 

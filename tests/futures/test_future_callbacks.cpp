@@ -19,11 +19,12 @@ TEST_F(FutureCallbacksTest, WhenReadyCalledAfterCompletion) {
     EXPECT_EQ(received.load(), 7);
 }
 
-TEST_F(FutureCallbacksTest, WhenReadyCalledImmediatelyIfAlreadyReady) {
+TEST_F(FutureCallbacksTest, WhenReadyDispatchesAsyncIfAlreadyReady) {
     auto f = fast_task::future<int>::make_ready(42);
     std::atomic<int> received{0};
-    f->when_ready([&](auto& v) { received = v.get(); });
-    EXPECT_EQ(received.load(), 42);
+    f->when_ready([&](auto& v) { received.store(v.get(), std::memory_order_release); });
+    fast_task::scheduler::await_no_tasks();
+    EXPECT_EQ(received.load(std::memory_order_acquire), 42);
 }
 
 TEST_F(FutureCallbacksTest, VoidWhenReady) {

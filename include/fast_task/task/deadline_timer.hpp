@@ -10,7 +10,7 @@
 #include "fwd.hpp"
 #include <functional>
 
-#if __cplusplus >= 202002
+#if FT_HAS_CXX20
     #include "../coroutine/core.hpp"
     #include "task.hpp"
 #endif
@@ -66,7 +66,7 @@ namespace fast_task {
             return expires_at(fast_task::deadline_after(duration));
         }
 
-#if __cplusplus >= 202002
+#if FT_HAS_CXX20
     private:
         struct wait_awaiter {
             enter_state state;
@@ -78,9 +78,9 @@ namespace fast_task {
                 return timer.timed_out();
             }
 
-            template <std::derived_from<task_promise_base> Promise>
+            template <class Promise>
             bool await_suspend(std::coroutine_handle<Promise> h) {
-                task_obj = h.promise().task_object;
+                task_obj = detail::await_task_for(h);
                 return !timer.enter_wait(task_obj, state, timeout_time);
             }
 

@@ -27,21 +27,31 @@ namespace fast_task {
         task_group(task_group&&) = delete;
         task_group& operator=(task_group&&) = delete;
 
-        ~task_group() {
-            cancel();
-            wait();
+        ~task_group() noexcept {
+            try {
+                std::vector<task> to_finish;
+                {
+                    fast_task::lock_guard<mutex> guard(mut_);
+                    to_finish.swap(tasks_);
+                }
+                for (auto& t : to_finish)
+                    t.notify_cancel();
+                if (!to_finish.empty() && std::uncaught_exceptions() == 0)
+                    task::await_multiple(to_finish, true);
+            } catch (...) {
+            }
         }
 
         template <class Fn>
         void run(Fn&& fn, task_priority priority = task_priority::normal) {
-            task t = task::run(std::forward<Fn>(fn), nullptr, no_deadline, priority);
+            task t = task::run(std::forward<Fn>(fn), nullptr, priority);
             fast_task::lock_guard<mutex> guard(mut_);
             tasks_.push_back(std::move(t));
         }
 
         template <class Fn>
         void run(scheduler::worker_pool& pool, Fn&& fn, task_priority priority = task_priority::normal) {
-            task t = task::create(std::forward<Fn>(fn), nullptr, no_deadline, priority);
+            task t = task::create(std::forward<Fn>(fn), nullptr, priority);
             pool.post(t);
             fast_task::lock_guard<mutex> guard(mut_);
             tasks_.push_back(std::move(t));

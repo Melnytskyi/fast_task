@@ -8,7 +8,7 @@
 #define FAST_TASK_INCLUDE_TASK_SPSC_CHANNEL
 
 #include "../clock.hpp"
-#include "../internal/futex.hpp"
+#include "../futex.hpp"
 #include "channel.hpp"
 #include "enter_state.hpp"
 #include "task.hpp"
@@ -68,30 +68,32 @@ namespace fast_task {
             return (head_.load(std::memory_order_seq_cst) - tail_.load(std::memory_order_seq_cst)) < capacity_;
         }
 
-        static bool check_recv_ready(void* addr, void*) noexcept {
-            auto* fw = reinterpret_cast<futex_word*>(addr);
-            uint64_t prev = fw->bits.fetch_or(detail::channel_has_waiter_bit, std::memory_order_seq_cst);
+        static futex::check_result check_recv_ready(void* addr, void* user_data) noexcept {
+            auto& bits = *reinterpret_cast<std::atomic<uint64_t>*>(addr);
+            auto* self = static_cast<spsc_channel*>(user_data);
+            uint64_t prev = bits.fetch_or(detail::channel_has_waiter_bit, std::memory_order_seq_cst);
             if ((prev & detail::channel_closed_bit) != 0)
-                return true;
-            return fw->owner->has_item();
+                return futex::check_result::ready;
+            return self->has_item() ? futex::check_result::ready : futex::check_result::park;
         }
 
-        static bool check_send_ready(void* addr, void*) noexcept {
-            auto* fw = reinterpret_cast<futex_word*>(addr);
-            uint64_t prev = fw->bits.fetch_or(detail::channel_has_waiter_bit, std::memory_order_seq_cst);
+        static futex::check_result check_send_ready(void* addr, void* user_data) noexcept {
+            auto& bits = *reinterpret_cast<std::atomic<uint64_t>*>(addr);
+            auto* self = static_cast<spsc_channel*>(user_data);
+            uint64_t prev = bits.fetch_or(detail::channel_has_waiter_bit, std::memory_order_seq_cst);
             if ((prev & detail::channel_closed_bit) != 0)
-                return true;
-            return fw->owner->has_space();
+                return futex::check_result::ready;
+            return self->has_space() ? futex::check_result::ready : futex::check_result::park;
         }
 
         void wake_receiver() noexcept {
             if ((recv_futex_.bits.load(std::memory_order_seq_cst) & detail::channel_has_waiter_bit) != 0)
-                futex::wake_on_address(&recv_futex_.bits, detail::channel_release_waiter_bit, 1);
+                futex::wake_on_address(&recv_futex_.bits, 1);
         }
 
         void wake_sender() noexcept {
             if ((send_futex_.bits.load(std::memory_order_seq_cst) & detail::channel_has_waiter_bit) != 0)
-                futex::wake_on_address(&send_futex_.bits, detail::channel_release_waiter_bit, 1);
+                futex::wake_on_address(&send_futex_.bits, 1);
         }
 
     public:
@@ -121,10 +123,12 @@ namespace fast_task {
         }
 
         void close() noexcept {
-            recv_futex_.bits.fetch_or(detail::channel_closed_bit, std::memory_order_seq_cst);
-            send_futex_.bits.fetch_or(detail::channel_closed_bit, std::memory_order_seq_cst);
-            futex::wake_on_address(&recv_futex_.bits, detail::channel_release_waiter_bit, SIZE_MAX);
-            futex::wake_on_address(&send_futex_.bits, detail::channel_release_waiter_bit, SIZE_MAX);
+            const uint64_t rprev = recv_futex_.bits.exchange(detail::channel_closed_bit, std::memory_order_seq_cst);
+            const uint64_t sprev = send_futex_.bits.exchange(detail::channel_closed_bit, std::memory_order_seq_cst);
+            if ((rprev & detail::channel_has_waiter_bit) != 0)
+                futex::wake_on_address(&recv_futex_.bits, SIZE_MAX);
+            if ((sprev & detail::channel_has_waiter_bit) != 0)
+                futex::wake_on_address(&send_futex_.bits, SIZE_MAX);
         }
 
         bool is_closed() const noexcept {
@@ -174,7 +178,7 @@ namespace fast_task {
             if (try_send(value))
                 return true;
             while (!is_closed()) {
-                futex::wait_on_address(&send_futex_.bits, &check_send_ready);
+                futex::wait_on_address(&send_futex_.bits, &check_send_ready, this);
                 if (try_send(value))
                     return true;
             }
@@ -185,7 +189,7 @@ namespace fast_task {
             if (try_send(std::move(value)))
                 return true;
             while (!is_closed()) {
-                futex::wait_on_address(&send_futex_.bits, &check_send_ready);
+                futex::wait_on_address(&send_futex_.bits, &check_send_ready, this);
                 if (try_send(std::move(value)))
                     return true;
             }
@@ -196,7 +200,7 @@ namespace fast_task {
             if (try_send(std::move(value)))
                 return true;
             while (!is_closed()) {
-                if (!futex::wait_on_address_until(&send_futex_.bits, &check_send_ready, time_point))
+                if (!futex::wait_on_address_until(&send_futex_.bits, &check_send_ready, time_point, this))
                     return try_send(std::move(value));
                 if (try_send(std::move(value)))
                     return true;
@@ -231,7 +235,7 @@ namespace fast_task {
             for (;;) {
                 if (is_closed())
                     return try_recv();
-                futex::wait_on_address(&recv_futex_.bits, &check_recv_ready);
+                futex::wait_on_address(&recv_futex_.bits, &check_recv_ready, this);
                 if (auto v = try_recv())
                     return v;
                 if (is_closed())
@@ -245,7 +249,7 @@ namespace fast_task {
             for (;;) {
                 if (is_closed())
                     return try_recv();
-                if (!futex::wait_on_address_until(&recv_futex_.bits, &check_recv_ready, time_point))
+                if (!futex::wait_on_address_until(&recv_futex_.bits, &check_recv_ready, time_point, this))
                     return try_recv();
                 if (auto v = try_recv())
                     return v;
@@ -262,34 +266,34 @@ namespace fast_task {
         bool enter_send(const task& t, enter_state& state) {
             if (has_space() || is_closed())
                 return true;
-            return futex::enter_wait_on_address(t, &send_futex_.bits, &check_send_ready, state);
+            return futex::enter_wait_on_address(t, &send_futex_.bits, &check_send_ready, state, this) != futex::enter_result::parked;
         }
 
-        bool enter_send_until(const task& t, enter_state& state, fast_task::time_point time_point) {
+        bool enter_send_until(const task& t, enter_state& state, enter_state& timer_state, fast_task::time_point time_point) {
             if (has_space() || is_closed())
                 return true;
-            return futex::enter_wait_on_address_until(t, &send_futex_.bits, &check_send_ready, state, time_point);
+            return futex::enter_wait_on_address_until(t, &send_futex_.bits, &check_send_ready, state, timer_state, time_point, this) != futex::enter_result::parked;
         }
 
         bool enter_recv(const task& t, enter_state& state) {
             if (has_item() || is_closed())
                 return true;
-            return futex::enter_wait_on_address(t, &recv_futex_.bits, &check_recv_ready, state);
+            return futex::enter_wait_on_address(t, &recv_futex_.bits, &check_recv_ready, state, this) != futex::enter_result::parked;
         }
 
-        bool enter_recv_until(const task& t, enter_state& state, fast_task::time_point time_point) {
+        bool enter_recv_until(const task& t, enter_state& state, enter_state& timer_state, fast_task::time_point time_point) {
             if (has_item() || is_closed())
                 return true;
-            return futex::enter_wait_on_address_until(t, &recv_futex_.bits, &check_recv_ready, state, time_point);
+            return futex::enter_wait_on_address_until(t, &recv_futex_.bits, &check_recv_ready, state, timer_state, time_point, this) != futex::enter_result::parked;
         }
 
 #if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)
         [[nodiscard]] auto async_send(T value) {
-            return detail::channel_send_awaiter<spsc_channel, T>{{}, *this, std::move(value)};
+            return detail::channel_send_awaiter<spsc_channel, T>(*this, std::move(value));
         }
 
         [[nodiscard]] auto async_send_until(T value, fast_task::time_point time_point) {
-            return detail::channel_send_until_awaiter<spsc_channel, T>{{}, *this, std::move(value), time_point, {}};
+            return detail::channel_send_until_awaiter<spsc_channel, T>(*this, std::move(value), time_point);
         }
 
         template <class Rep, class Period>
@@ -298,11 +302,11 @@ namespace fast_task {
         }
 
         [[nodiscard]] auto async_recv() {
-            return detail::channel_recv_awaiter<spsc_channel, T>{{}, *this};
+            return detail::channel_recv_awaiter<spsc_channel, T>(*this);
         }
 
         [[nodiscard]] auto async_recv_until(fast_task::time_point time_point) {
-            return detail::channel_recv_until_awaiter<spsc_channel, T>{{}, *this, time_point, {}};
+            return detail::channel_recv_until_awaiter<spsc_channel, T>(*this, time_point);
         }
 
         template <class Rep, class Period>

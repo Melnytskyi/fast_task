@@ -419,8 +419,7 @@ namespace fast_task {
                 }
             }
         }
-        if (auto* ex = td.exdata.exchange(nullptr, std::memory_order_acq_rel))
-            release_execution_data(ex);
+        release_fiber_header(td);
         uint32_t acc_pool_slot = task_object::unassigned_pool_slot;
         const bool claimed = td.claim_completion_for_end(&acc_pool_slot);
         if (claimed && acc_pool_slot != task_object::unassigned_pool_slot)

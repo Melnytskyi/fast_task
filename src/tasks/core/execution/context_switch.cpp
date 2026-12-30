@@ -4,7 +4,7 @@
 // (See accompanying file LICENSE or copy at
 // http://www.boost.org/LICENSE_1_0.txt)
 
-#include <fast_task/internal/contract.hpp>
+#include <fast_task/shared/contract.hpp>
 #include <fast_task/native.hpp>
 #include <fast_task/task.hpp>
 #include <tasks/core/execution/executors_local.hpp>
@@ -27,26 +27,23 @@ namespace fast_task {
             }
             pre_switch_loc->context_in_swap = true;
             preserve_interrupt_data();
-            auto& ex_data = get_execution_data(&task_data);
+            auto* ex_data = get_fiber_header(&task_data);
+            assert(ex_data != nullptr && "stackful swapCtx requires active fiber_stack_header");
 #ifdef FT_ENABLE_PREEMPTIVE_SCHEDULER
             if (pre_switch_loc->pending_unlock_spin != nullptr) {
-                auto& interrupt_data = ex_data.interrupt_data;
+                auto& interrupt_data = ex_data->interrupt_data;
                 if (interrupt_data > 0)
                     --interrupt_data;
             }
 #endif
 
-            auto& stack_current_context = ex_data.context;
-            ++ex_data.context_switch_count;
+            task_data.context_switch_count.fetch_add(1, std::memory_order_relaxed);
 
 #ifdef FT_EXCEPTION_POLICY_CHECK
             if (std::uncaught_exceptions()) {
                 assert(false && "Unexpected exception during context switch");
                 std::abort();
             }
-#elif defined(FT_EXCEPTION_POLICY_PRESERVE)
-            if (std::uncaught_exceptions())
-                ex_data.switch_preserve = std::current_exception();
 #endif
 #ifdef FT_ASAN_FIBER_SWITCH
             void* asan_fiber_fake = nullptr;
@@ -55,20 +52,21 @@ namespace fast_task {
                 if (io::has_tl_io_batch())
                     io::flush_tl_io_batch();
 #ifdef FT_ASAN_FIBER_SWITCH
-                __sanitizer_start_switch_fiber(&asan_fiber_fake, ex_data.asan_caller_stack_bottom, ex_data.asan_caller_stack_size);
+                __sanitizer_start_switch_fiber(&asan_fiber_fake, ex_data->asan_caller_stack_bottom, ex_data->asan_caller_stack_size);
 #endif
-                stack_current_context = std::move(stack_current_context).resume();
+                ex_data->context = std::move(ex_data->context).resume();
 #ifdef FT_ASAN_FIBER_SWITCH
                 const void* prev_bottom = nullptr;
                 size_t prev_size = 0;
                 __sanitizer_finish_switch_fiber(asan_fiber_fake, &prev_bottom, &prev_size);
-                ex_data.asan_caller_stack_bottom = prev_bottom;
-                ex_data.asan_caller_stack_size = prev_size;
+                ex_data->asan_caller_stack_bottom = prev_bottom;
+                ex_data->asan_caller_stack_size = prev_size;
 #endif
             } catch (const boost::context::detail::forced_unwind&) {
 #ifdef FT_ASAN_FIBER_SWITCH
                 if (auto* post_loc = get_loc(); post_loc && post_loc->curr_task) {
-                    __sanitizer_finish_switch_fiber(asan_fiber_fake, &ex_data.asan_caller_stack_bottom, &ex_data.asan_caller_stack_size);
+                    if (auto* post_hdr = get_fiber_header(post_loc->curr_task))
+                        __sanitizer_finish_switch_fiber(asan_fiber_fake, &post_hdr->asan_caller_stack_bottom, &post_hdr->asan_caller_stack_size);
                 }
 #endif
                 flush_interrupt_data();
@@ -78,10 +76,6 @@ namespace fast_task {
                     post_switch_loc->context_in_swap = false;
                 throw;
             }
-#if defined(FT_EXCEPTION_POLICY_PRESERVE)
-            if (!from_preempt && ex_data.switch_preserve)
-                std::rethrow_exception(std::move(ex_data.switch_preserve));
-#endif
             restore_interrupt_data();
             task_data.increment_awake_check();
             get_loc()->context_in_swap = false;
@@ -92,10 +86,6 @@ namespace fast_task {
                     throw invalid_switch();
                 }
 #endif
-                constexpr auto timeout_disabled = fast_task::time_point::min().time_since_epoch().count();
-                if (ex_data.timeout != timeout_disabled)
-                    if (ex_data.timeout <= fast_task::clock::now().time_since_epoch().count())
-                        throw task_cancellation();
                 timer_reinit();
             }
         } else {
@@ -138,18 +128,17 @@ namespace fast_task {
 
     boost::context::continuation context_exec(boost::context::continuation&& sink) {
         auto& task_obj = get_data(get_loc()->curr_task);
-        auto& ex = get_execution_data(&task_obj);
+        auto* ex = get_fiber_header(&task_obj);
 #ifdef FT_ASAN_FIBER_SWITCH
         const void* prev_bottom = nullptr;
         size_t prev_size = 0;
         __sanitizer_finish_switch_fiber(nullptr, &prev_bottom, &prev_size);
-        ex.asan_caller_stack_bottom = prev_bottom;
-        ex.asan_caller_stack_size = prev_size;
+        ex->asan_caller_stack_bottom = prev_bottom;
+        ex->asan_caller_stack_size = prev_size;
 #endif
-        auto& stack_current_context = ex.context;
-        stack_current_context = std::move(sink);
+        ex->context = std::move(sink);
         try {
-            if (!checkCancellation()) {
+            if (!task_obj.get_cancellation_requested()) {
                 flush_interrupt_data();
                 timer_reinit();
                 auto vtable = task_obj.vtable;
@@ -160,8 +149,6 @@ namespace fast_task {
             } else {
                 task_obj.set_is_restartable(false);
             }
-        } catch (const task_cancellation& cancel) {
-            forceCancelCancellation(cancel);
         } catch (const boost::context::detail::forced_unwind&) {
             stop_timer();
             flush_interrupt_data();
@@ -172,25 +159,24 @@ namespace fast_task {
         stop_timer();
         flush_interrupt_data();
 #ifdef FT_ASAN_FIBER_SWITCH
-        __sanitizer_start_switch_fiber(nullptr, ex.asan_caller_stack_bottom, ex.asan_caller_stack_size);
+        __sanitizer_start_switch_fiber(nullptr, ex->asan_caller_stack_bottom, ex->asan_caller_stack_size);
 #endif
-        return std::move(stack_current_context);
+        return std::move(ex->context);
     }
 
     boost::context::continuation context_ex_handle(boost::context::continuation&& sink) {
         auto& task_obj = get_data(get_loc()->curr_task);
-        auto& ex = get_execution_data(&task_obj);
+        auto* ex = get_fiber_header(&task_obj);
 #ifdef FT_ASAN_FIBER_SWITCH
         const void* prev_bottom = nullptr;
         size_t prev_size = 0;
         __sanitizer_finish_switch_fiber(nullptr, &prev_bottom, &prev_size);
-        ex.asan_caller_stack_bottom = prev_bottom;
-        ex.asan_caller_stack_size = prev_size;
+        ex->asan_caller_stack_bottom = prev_bottom;
+        ex->asan_caller_stack_size = prev_size;
 #endif
-        auto& stack_current_context = ex.context;
-        stack_current_context = std::move(sink);
+        ex->context = std::move(sink);
         try {
-            if (!checkCancellation()) {
+            if (!task_obj.get_cancellation_requested()) {
                 flush_interrupt_data();
                 timer_reinit();
                 auto vtable = task_obj.vtable;
@@ -201,8 +187,6 @@ namespace fast_task {
             } else {
                 task_obj.set_is_restartable(false);
             }
-        } catch (task_cancellation& cancel) {
-            forceCancelCancellation(cancel);
         } catch (const boost::context::detail::forced_unwind&) {
             stop_timer();
             flush_interrupt_data();
@@ -223,8 +207,8 @@ namespace fast_task {
         get_loc()->ex_ptr = nullptr;
         task_obj.set_is_restartable(false);
 #ifdef FT_ASAN_FIBER_SWITCH
-        __sanitizer_start_switch_fiber(nullptr, ex.asan_caller_stack_bottom, ex.asan_caller_stack_size);
+        __sanitizer_start_switch_fiber(nullptr, ex->asan_caller_stack_bottom, ex->asan_caller_stack_size);
 #endif
-        return std::move(stack_current_context);
+        return std::move(ex->context);
     }
 }

@@ -77,7 +77,7 @@ struct cancel_worker_ctx {
 static void cancellable_worker_fn(void* ud) {
     struct cancel_worker_ctx* ctx = (struct cancel_worker_ctx*)ud;
     FT_CHECK(ft_cancellation_token_wait(ctx->tok) == FT_STATUS_OK);
-    if (ft_cancellation_token_is_cancelled(ctx->tok))
+    if (ft_cancellation_token_is_canceled(ctx->tok))
         atomic_store(ctx->observed_cancel, 1);
 }
 
@@ -177,7 +177,7 @@ int main(void) {
 
     /* 5) Deadline timer + cancellation token */
     ft_deadline_timer_t* timer = ft_deadline_timer_create_for(5LL * 1000LL * 1000LL);
-    FT_CHECK(ft_deadline_timer_wait(timer) == FT_TIMER_TIMEOUTED);
+    FT_CHECK(ft_deadline_timer_wait(timer) == FT_TIMER_TIMED_OUT);
     ft_deadline_timer_destroy(timer);
 
     ft_cancellation_source_t* csrc = ft_cancellation_source_create();
@@ -185,7 +185,7 @@ int main(void) {
     atomic_int seen_cancel = 0;
     struct cancel_worker_ctx cwctx = {ctok, &seen_cancel};
     ft_task_t* ctask = ft_task_create(
-        cancellable_worker_fn, &cwctx, NULL, NULL, FT_NO_DEADLINE, FT_PRIORITY_NORMAL, false
+        cancellable_worker_fn, &cwctx, NULL, NULL, FT_PRIORITY_NORMAL, false
     );
     FT_CHECK(ft_worker_pool_post(pool, ctask) == FT_STATUS_OK);
     FT_CHECK(ft_cancellation_source_request_cancel(csrc));

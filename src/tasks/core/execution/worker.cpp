@@ -13,17 +13,19 @@
 #include <tasks/core/runtime/runtime.hpp>
 
 namespace fast_task {
-    task_object::execution_data* acquire_execution_data() noexcept {
+#ifdef BOOST_USE_WINFIB
+    task_object::fiber_stack_header* acquire_winfib_header() noexcept {
         try {
-            return pool_new_small<task_object::execution_data>();
+            return pool_new_small<task_object::fiber_stack_header>();
         } catch (...) {
             return nullptr;
         }
     }
 
-    void release_execution_data(task_object::execution_data* data) noexcept {
-        pool_delete_small(data);
+    void release_winfib_header(task_object::fiber_stack_header* hdr) noexcept {
+        pool_delete_small(hdr);
     }
+#endif
 
     inline static constexpr std::chrono::nanoseconds priority_quantum_basic[] = {
         std::chrono::nanoseconds(FT_PREEMPT_BACKGROUND_BASIC_QUANTUM_NS),
@@ -53,12 +55,6 @@ namespace fast_task {
         if (current_available_quantum > priority_quantum_max[(size_t)priority])
             current_available_quantum = priority_quantum_max[(size_t)priority];
         return current_available_quantum > std::chrono::nanoseconds(0) ? current_available_quantum : std::chrono::nanoseconds(0);
-    }
-
-    void task_switch(task_priority priority, std::chrono::nanoseconds& current_available_quantum, std::chrono::nanoseconds elapsed) {
-        if (priority == task_priority::semi_realtime)
-            return;
-        current_available_quantum -= elapsed;
     }
 
     std::chrono::nanoseconds init_quantum(task_priority priority) {

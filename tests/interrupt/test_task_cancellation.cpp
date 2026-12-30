@@ -9,19 +9,14 @@
 
 class TaskCancellationTest : public SchedulerFixture {};
 
-TEST_F(TaskCancellationTest, CheckCancellationThrows) {
+TEST_F(TaskCancellationTest, CheckCancellationReturnsTrue) {
     std::atomic<bool> caught{false};
     std::atomic<bool> started{false};
     auto t = fast_task::task::create([&] {
         started = true;
-        try {
-            while (!fast_task::this_task::is_cancellation_requested())
-                fast_task::this_task::yield();
-            fast_task::this_task::check_cancellation();
-        } catch (const fast_task::task_cancellation&) {
-            caught = true;
-            throw;
-        }
+        while (!fast_task::this_task::check_cancellation())
+            fast_task::this_task::yield();
+        caught = true;
     },
                                      nullptr);
     fast_task::scheduler::start(t);
@@ -76,14 +71,9 @@ TEST_F(TaskCancellationTest, NotifyCancelFromOutside) {
     auto t = fast_task::task::create(
         [&] {
             started = true;
-            try {
-                while (!fast_task::this_task::is_cancellation_requested())
-                    fast_task::this_task::yield();
-                fast_task::this_task::check_cancellation();
-            } catch (const fast_task::task_cancellation&) {
-                was_cancelled = true;
-                throw;
-            }
+            while (!fast_task::this_task::check_cancellation())
+                fast_task::this_task::yield();
+            was_cancelled = true;
         },
         nullptr
     );
@@ -105,14 +95,9 @@ TEST_F(TaskCancellationTest, AwaitNotifyCancelReturnsWhenCancelled) {
     auto t = fast_task::task::create(
         [&] {
             started = true;
-            while (!fast_task::this_task::is_cancellation_requested())
+            while (!fast_task::this_task::check_cancellation())
                 fast_task::this_task::yield();
-            try {
-                fast_task::this_task::check_cancellation();
-            } catch (const fast_task::task_cancellation&) {
-                passed = true;
-                throw;
-            }
+            passed = true;
         },
         nullptr
     );

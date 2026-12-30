@@ -77,7 +77,6 @@ TEST(PreemptionTest, CpuBoundTaskIsPreemptedOnSingleWorker) {
             }
         },
         nullptr,
-        fast_task::time_point::min(),
         fast_task::task_priority::background
     );
 
@@ -86,7 +85,6 @@ TEST(PreemptionTest, CpuBoundTaskIsPreemptedOnSingleWorker) {
             other_ran.store(true, std::memory_order_release);
         },
         nullptr,
-        fast_task::time_point::min(),
         fast_task::task_priority::high
     );
 
@@ -146,7 +144,6 @@ TEST(PreemptionTest, InterruptUnsafeRegionDefersPreemption) {
             }
         },
         nullptr,
-        fast_task::time_point::min(),
         fast_task::task_priority::background
     );
 
@@ -155,7 +152,6 @@ TEST(PreemptionTest, InterruptUnsafeRegionDefersPreemption) {
             other_ran.store(true, std::memory_order_release);
         },
         nullptr,
-        fast_task::time_point::min(),
         fast_task::task_priority::high
     );
 
@@ -207,7 +203,6 @@ TEST(PreemptionTest, SemiRealtimeTaskIsNotPreempted) {
             ran_during_rt.store(other_ran.load(std::memory_order_acquire), std::memory_order_release);
         },
         nullptr,
-        fast_task::time_point::min(),
         fast_task::task_priority::semi_realtime
     );
 
@@ -216,7 +211,6 @@ TEST(PreemptionTest, SemiRealtimeTaskIsNotPreempted) {
             other_ran.store(true, std::memory_order_release);
         },
         nullptr,
-        fast_task::time_point::min(),
         fast_task::task_priority::high
     );
 
@@ -259,7 +253,6 @@ TEST(PreemptionTest, CooperativeOnlyPolicyDisablesPreemption) {
             ran_during_spin.store(other_ran.load(std::memory_order_acquire), std::memory_order_release);
         },
         nullptr,
-        fast_task::time_point::min(),
         fast_task::task_priority::background
     );
 
@@ -268,7 +261,6 @@ TEST(PreemptionTest, CooperativeOnlyPolicyDisablesPreemption) {
             other_ran.store(true, std::memory_order_release);
         },
         nullptr,
-        fast_task::time_point::min(),
         fast_task::task_priority::high
     );
 
@@ -324,7 +316,6 @@ TEST(PreemptionTest, RegistersAndSimdPreservedAcrossPreemptionAndMigration) {
                 actual[i] = res;
             },
             nullptr,
-            fast_task::time_point::min(),
             fast_task::task_priority::background
         );
         pool.post(t);
@@ -488,7 +479,6 @@ TEST(PreemptionTest, PartB_GuardZonesBalancedAfterContendedFutexUnderPreemption)
             }
         },
         nullptr,
-        fast_task::time_point::min(),
         fast_task::task_priority::background
     );
     auto other = fast_task::task::create(
@@ -496,7 +486,6 @@ TEST(PreemptionTest, PartB_GuardZonesBalancedAfterContendedFutexUnderPreemption)
             preempted_other_ran.store(true, std::memory_order_release);
         },
         nullptr,
-        fast_task::time_point::min(),
         fast_task::task_priority::high
     );
 
@@ -531,21 +520,16 @@ TEST(PreemptionTest, PreemptedExpiredTaskCancelsAtCooperativePointWithoutCrash) 
                 for (int i = 0; i < 2048; ++i)
                     sink = sink + static_cast<uint64_t>(i);
             }
-            try {
-                fast_task::this_task::check_cancellation();
-            } catch (const fast_task::task_cancellation&) {
+            if (fast_task::this_task::check_cancellation())
                 saw_cancellation.store(true, std::memory_order_release);
-            }
             completed.store(true, std::memory_order_release);
         },
         nullptr,
-        fast_task::clock::now() + std::chrono::milliseconds(40),
         fast_task::task_priority::background
     );
     auto peer = fast_task::task::create(
         [] { fast_task::this_task::yield(); },
         nullptr,
-        fast_task::time_point::min(),
         fast_task::task_priority::high
     );
 
@@ -553,6 +537,8 @@ TEST(PreemptionTest, PreemptedExpiredTaskCancelsAtCooperativePointWithoutCrash) 
     while (!started.load(std::memory_order_acquire))
         std::this_thread::yield();
     pool.post(peer);
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    timed_task.notify_cancel();
 
     timed_task.await_task();
     peer.await_task();
@@ -613,7 +599,6 @@ TEST(PreemptionTest, HighFrequencyDeepStackAndFloatingPointPreservation) {
                 actual[i] = acc;
             },
             nullptr,
-            fast_task::time_point::min(),
             fast_task::task_priority::background
         );
         pool.post(t);

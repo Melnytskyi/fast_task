@@ -50,7 +50,7 @@ extern "C" {
 
 typedef enum ft_status {
     FT_STATUS_OK = 0,
-    FT_STATUS_CANCELLED = 1,
+    FT_STATUS_CANCELED = 1,
     FT_STATUS_TIMED_OUT = 2,
     FT_STATUS_WOULD_BLOCK = 3,
     FT_STATUS_INVALID_ARGUMENT = 4,
@@ -173,6 +173,7 @@ typedef struct ft_net_state {
     _Alignas(max_align_t) unsigned char data[384];
 #endif
     void (*destruct)(void*);
+    uint8_t state_kind;
 } ft_net_state_t;
 
 FT_API void ft_net_state_init(ft_net_state_t* state);
@@ -213,7 +214,6 @@ FT_API ft_task_t* ft_task_create(
     void* user_data,
     void (*destroy_user_data)(void* user_data),
     void (*on_exception)(void* user_data, const char* what),
-    ft_time_point_ns timeout,
     ft_task_priority_t priority,
     bool is_on_scheduler
 );
@@ -222,7 +222,6 @@ FT_API ft_task_t* ft_task_run(
     void* user_data,
     void (*destroy_user_data)(void* user_data),
     void (*on_exception)(void* user_data, const char* what),
-    ft_time_point_ns timeout,
     ft_task_priority_t priority,
     bool is_on_scheduler
 );
@@ -243,8 +242,6 @@ FT_API void ft_task_release(ft_task_t* task);
 
 FT_API void ft_task_set_priority(const ft_task_t* task, ft_task_priority_t priority);
 FT_API ft_task_priority_t ft_task_get_priority(const ft_task_t* task);
-FT_API void ft_task_set_timeout(const ft_task_t* task, ft_time_point_ns timeout);
-FT_API ft_time_point_ns ft_task_get_timeout(const ft_task_t* task);
 FT_API size_t ft_task_counter_interrupt(const ft_task_t* task);
 FT_API size_t ft_task_counter_context_switch(const ft_task_t* task);
 FT_API bool ft_task_has_wait_timed_out(const ft_task_t* task);
@@ -265,7 +262,7 @@ FT_API ft_status_t ft_task_reset_awake(const ft_task_t* task);
 FT_API ft_status_t ft_task_end_dummy(const ft_task_t* task, void (*fn)(void* user_data, void* ctx), void* ctx);
 
 FT_API ft_status_t ft_task_enter_wait(const ft_task_t* awaited, const ft_task_t* waiter, ft_enter_state_t* state, bool* out_ready);
-FT_API ft_status_t ft_task_enter_wait_until(const ft_task_t* awaited, const ft_task_t* waiter, ft_enter_state_t* state, ft_time_point_ns deadline, bool* out_ready);
+FT_API ft_status_t ft_task_enter_wait_until(const ft_task_t* awaited, const ft_task_t* waiter, ft_enter_state_t* state, ft_enter_state_t* timer_state, ft_time_point_ns deadline, bool* out_ready);
 FT_API ft_status_t ft_task_enter_cancel(const ft_task_t* awaited, const ft_task_t* waiter, ft_enter_state_t* state, bool* out_ready);
 
 FT_API ft_coro_resume_hook_token_t ft_install_coro_resume_hook(const ft_task_t* task, bool (*fn)(void*), void* ctx, ft_status_t* out_status);
@@ -279,9 +276,9 @@ FT_API ft_status_t ft_this_task_sleep_for(int64_t duration_ns);
 FT_API ft_status_t ft_this_task_switch_to(ft_worker_pool_t* pool);
 FT_API void ft_this_task_set_pool(ft_worker_pool_t* pool);
 FT_API ft_worker_pool_t* ft_this_task_current_pool(void);
-FT_API ft_status_t ft_this_task_check_cancellation(void);
+FT_API bool ft_this_task_check_cancellation(void);
 FT_API bool ft_this_task_is_cancellation_requested(void);
-FT_API ft_status_t ft_this_task_self_cancel(void);
+FT_API void ft_this_task_self_cancel(void);
 FT_API ft_status_t ft_this_task_transfer_to(const ft_task_t* target, bool* out_transferred);
 FT_API void ft_this_task_the_coroutine_ended(const ft_task_t* task);
 FT_API ft_status_t ft_this_task_enter_sleep_until(ft_enter_state_t* state, ft_time_point_ns deadline, bool* out_ready);
@@ -550,7 +547,7 @@ FT_API bool ft_mutex_is_locked(ft_mutex_t* mtx);
 FT_API bool ft_mutex_is_own(ft_mutex_t* mtx);
 FT_API ft_status_t ft_mutex_lifecycle_lock(ft_mutex_t* mtx, const ft_task_t* task);
 FT_API ft_status_t ft_mutex_enter_wait(ft_mutex_t* mtx, const ft_task_t* task, ft_enter_state_t* state, bool* out_acquired);
-FT_API ft_status_t ft_mutex_enter_wait_until(ft_mutex_t* mtx, const ft_task_t* task, ft_enter_state_t* state, ft_time_point_ns deadline, bool* out_acquired);
+FT_API ft_status_t ft_mutex_enter_wait_until(ft_mutex_t* mtx, const ft_task_t* task, ft_enter_state_t* state, ft_enter_state_t* timer_state, ft_time_point_ns deadline, bool* out_acquired);
 
 FT_API ft_recursive_mutex_t* ft_recursive_mutex_create(void);
 FT_API void ft_recursive_mutex_destroy(ft_recursive_mutex_t* mtx);
@@ -563,7 +560,7 @@ FT_API bool ft_recursive_mutex_is_locked(ft_recursive_mutex_t* mtx);
 FT_API bool ft_recursive_mutex_is_own(ft_recursive_mutex_t* mtx);
 FT_API ft_status_t ft_recursive_mutex_lifecycle_lock(ft_recursive_mutex_t* mtx, const ft_task_t* task);
 FT_API ft_status_t ft_recursive_mutex_enter_wait(ft_recursive_mutex_t* mtx, const ft_task_t* task, ft_enter_state_t* state, bool* out_acquired);
-FT_API ft_status_t ft_recursive_mutex_enter_wait_until(ft_recursive_mutex_t* mtx, const ft_task_t* task, ft_enter_state_t* state, ft_time_point_ns deadline, bool* out_acquired);
+FT_API ft_status_t ft_recursive_mutex_enter_wait_until(ft_recursive_mutex_t* mtx, const ft_task_t* task, ft_enter_state_t* state, ft_enter_state_t* timer_state, ft_time_point_ns deadline, bool* out_acquired);
 
 FT_API ft_rw_mutex_t* ft_rw_mutex_create(void);
 FT_API void ft_rw_mutex_destroy(ft_rw_mutex_t* mtx);
@@ -578,9 +575,9 @@ FT_API bool ft_rw_mutex_try_write_lock_until(ft_rw_mutex_t* mtx, ft_time_point_n
 FT_API bool ft_rw_mutex_try_write_lock_for(ft_rw_mutex_t* mtx, int64_t duration_ns);
 FT_API ft_status_t ft_rw_mutex_write_unlock(ft_rw_mutex_t* mtx);
 FT_API ft_status_t ft_rw_mutex_enter_read_wait(ft_rw_mutex_t* mtx, const ft_task_t* task, ft_enter_state_t* state, bool* out_acquired);
-FT_API ft_status_t ft_rw_mutex_enter_read_wait_until(ft_rw_mutex_t* mtx, const ft_task_t* task, ft_enter_state_t* state, ft_time_point_ns deadline, bool* out_acquired);
+FT_API ft_status_t ft_rw_mutex_enter_read_wait_until(ft_rw_mutex_t* mtx, const ft_task_t* task, ft_enter_state_t* state, ft_enter_state_t* timer_state, ft_time_point_ns deadline, bool* out_acquired);
 FT_API ft_status_t ft_rw_mutex_enter_write_wait(ft_rw_mutex_t* mtx, const ft_task_t* task, ft_enter_state_t* state, bool* out_acquired);
-FT_API ft_status_t ft_rw_mutex_enter_write_wait_until(ft_rw_mutex_t* mtx, const ft_task_t* task, ft_enter_state_t* state, ft_time_point_ns deadline, bool* out_acquired);
+FT_API ft_status_t ft_rw_mutex_enter_write_wait_until(ft_rw_mutex_t* mtx, const ft_task_t* task, ft_enter_state_t* state, ft_enter_state_t* timer_state, ft_time_point_ns deadline, bool* out_acquired);
 
 FT_API ft_condition_variable_t* ft_condition_variable_create(void);
 FT_API void ft_condition_variable_destroy(ft_condition_variable_t* cv);
@@ -591,7 +588,7 @@ FT_API ft_status_t ft_condition_variable_wait(ft_condition_variable_t* cv, ft_mu
 FT_API ft_status_t ft_condition_variable_wait_until(ft_condition_variable_t* cv, ft_mutex_t* locked_mtx, ft_time_point_ns deadline, bool* out_not_timed_out);
 FT_API ft_status_t ft_condition_variable_wait_for(ft_condition_variable_t* cv, ft_mutex_t* locked_mtx, int64_t duration_ns, bool* out_not_timed_out);
 FT_API ft_status_t ft_condition_variable_enter_wait(ft_condition_variable_t* cv, ft_mutex_t* locked_mtx, const ft_task_t* task, ft_enter_state_t* state, bool* out_ready);
-FT_API ft_status_t ft_condition_variable_enter_wait_until(ft_condition_variable_t* cv, ft_mutex_t* locked_mtx, const ft_task_t* task, ft_enter_state_t* state, ft_time_point_ns deadline, bool* out_ready);
+FT_API ft_status_t ft_condition_variable_enter_wait_until(ft_condition_variable_t* cv, ft_mutex_t* locked_mtx, const ft_task_t* task, ft_enter_state_t* state, ft_enter_state_t* timer_state, ft_time_point_ns deadline, bool* out_ready);
 
 FT_API ft_condition_variable_any_t* ft_condition_variable_any_create(void);
 FT_API void ft_condition_variable_any_destroy(ft_condition_variable_any_t* cv);
@@ -612,7 +609,7 @@ FT_API void ft_semaphore_release(ft_semaphore_t* sem);
 FT_API void ft_semaphore_release_all(ft_semaphore_t* sem);
 FT_API bool ft_semaphore_is_locked(ft_semaphore_t* sem);
 FT_API ft_status_t ft_semaphore_enter_wait(ft_semaphore_t* sem, const ft_task_t* task, ft_enter_state_t* state, bool* out_acquired);
-FT_API ft_status_t ft_semaphore_enter_wait_until(ft_semaphore_t* sem, const ft_task_t* task, ft_enter_state_t* state, ft_time_point_ns deadline, bool* out_acquired);
+FT_API ft_status_t ft_semaphore_enter_wait_until(ft_semaphore_t* sem, const ft_task_t* task, ft_enter_state_t* state, ft_enter_state_t* timer_state, ft_time_point_ns deadline, bool* out_acquired);
 
 FT_API ft_limiter_t* ft_limiter_create(void);
 FT_API void ft_limiter_destroy(ft_limiter_t* lim);
@@ -624,7 +621,7 @@ FT_API bool ft_limiter_try_lock_for(ft_limiter_t* lim, int64_t duration_ns);
 FT_API ft_status_t ft_limiter_unlock(ft_limiter_t* lim);
 FT_API bool ft_limiter_is_locked(ft_limiter_t* lim);
 FT_API ft_status_t ft_limiter_enter_wait(ft_limiter_t* lim, const ft_task_t* task, ft_enter_state_t* state, bool* out_acquired);
-FT_API ft_status_t ft_limiter_enter_wait_until(ft_limiter_t* lim, const ft_task_t* task, ft_enter_state_t* state, ft_time_point_ns deadline, bool* out_acquired);
+FT_API ft_status_t ft_limiter_enter_wait_until(ft_limiter_t* lim, const ft_task_t* task, ft_enter_state_t* state, ft_enter_state_t* timer_state, ft_time_point_ns deadline, bool* out_acquired);
 
 FT_API ft_latch_t* ft_latch_create(ptrdiff_t expected, ft_status_t* out_status);
 FT_API void ft_latch_destroy(ft_latch_t* latch);
@@ -634,7 +631,7 @@ FT_API ft_status_t ft_latch_wait(ft_latch_t* latch);
 FT_API ft_status_t ft_latch_wait_until(ft_latch_t* latch, ft_time_point_ns deadline, bool* out_ready);
 FT_API ft_status_t ft_latch_wait_for(ft_latch_t* latch, int64_t duration_ns, bool* out_ready);
 FT_API ft_status_t ft_latch_enter_wait(ft_latch_t* latch, const ft_task_t* task, ft_enter_state_t* state, bool* out_ready);
-FT_API ft_status_t ft_latch_enter_wait_until(ft_latch_t* latch, const ft_task_t* task, ft_enter_state_t* state, ft_time_point_ns deadline, bool* out_ready);
+FT_API ft_status_t ft_latch_enter_wait_until(ft_latch_t* latch, const ft_task_t* task, ft_enter_state_t* state, ft_enter_state_t* timer_state, ft_time_point_ns deadline, bool* out_ready);
 
 FT_API ft_barrier_t* ft_barrier_create(ptrdiff_t expected, void (*on_complete)(void* user_data), void* user_data, ft_status_t* out_status);
 FT_API void ft_barrier_destroy(ft_barrier_t* bar);
@@ -677,10 +674,10 @@ FT_API ft_status_t ft_queue_wait(ft_queue_t* q);
 FT_API ft_status_t ft_queue_wait_until(ft_queue_t* q, ft_time_point_ns deadline, bool* out_drained);
 FT_API ft_status_t ft_queue_wait_for(ft_queue_t* q, int64_t duration_ns, bool* out_drained);
 FT_API ft_status_t ft_queue_enter_wait(ft_queue_t* q, const ft_task_t* task, ft_enter_state_t* state, bool* out_ready);
-FT_API ft_status_t ft_queue_enter_wait_until(ft_queue_t* q, const ft_task_t* task, ft_enter_state_t* state, ft_time_point_ns deadline, bool* out_ready);
+FT_API ft_status_t ft_queue_enter_wait_until(ft_queue_t* q, const ft_task_t* task, ft_enter_state_t* state, ft_enter_state_t* timer_state, ft_time_point_ns deadline, bool* out_ready);
 
 typedef enum ft_deadline_timer_status {
-    FT_TIMER_TIMEOUTED = 0,
+    FT_TIMER_TIMED_OUT = 0,
     FT_TIMER_CANCELED = 1,
     FT_TIMER_SHUTDOWN = 2,
     FT_TIMER_STATUS_MAX_ENUM = 0x7FFFFFFF
@@ -702,17 +699,20 @@ FT_API ft_status_t ft_deadline_timer_enter_wait(ft_deadline_timer_t* timer, cons
 FT_API ft_deadline_timer_status_t ft_deadline_timer_get_status(ft_deadline_timer_t* timer, const ft_task_t* task, ft_time_point_ns timeout_time);
 
 FT_API ft_cancellation_source_t* ft_cancellation_source_create(void);
+FT_API ft_cancellation_source_t* ft_cancellation_source_create_child(const ft_cancellation_token_t* parent);
 FT_API void ft_cancellation_source_destroy(ft_cancellation_source_t* src);
 FT_API bool ft_cancellation_source_request_cancel(ft_cancellation_source_t* src);
-FT_API bool ft_cancellation_source_is_cancelled(const ft_cancellation_source_t* src);
+FT_API void ft_cancellation_source_cancel_at(ft_cancellation_source_t* src, ft_time_point_ns deadline);
+FT_API void ft_cancellation_source_cancel_after_ns(ft_cancellation_source_t* src, int64_t duration_ns);
+FT_API bool ft_cancellation_source_is_canceled(const ft_cancellation_source_t* src);
 FT_API ft_cancellation_token_t* ft_cancellation_source_token(const ft_cancellation_source_t* src);
 FT_API void ft_cancellation_token_destroy(ft_cancellation_token_t* tok);
 FT_API ft_cancellation_token_t* ft_cancellation_token_clone(const ft_cancellation_token_t* tok);
-FT_API bool ft_cancellation_token_can_be_cancelled(const ft_cancellation_token_t* tok);
-FT_API bool ft_cancellation_token_is_cancelled(const ft_cancellation_token_t* tok);
+FT_API bool ft_cancellation_token_can_be_canceled(const ft_cancellation_token_t* tok);
+FT_API bool ft_cancellation_token_is_canceled(const ft_cancellation_token_t* tok);
 FT_API ft_status_t ft_cancellation_token_wait(const ft_cancellation_token_t* tok);
-FT_API ft_status_t ft_cancellation_token_wait_until(const ft_cancellation_token_t* tok, ft_time_point_ns deadline, bool* out_cancelled);
-FT_API ft_status_t ft_cancellation_token_wait_for(const ft_cancellation_token_t* tok, int64_t duration_ns, bool* out_cancelled);
+FT_API ft_status_t ft_cancellation_token_wait_until(const ft_cancellation_token_t* tok, ft_time_point_ns deadline, bool* out_canceled);
+FT_API ft_status_t ft_cancellation_token_wait_for(const ft_cancellation_token_t* tok, int64_t duration_ns, bool* out_canceled);
 FT_API ft_status_t ft_cancellation_token_enter_wait(const ft_cancellation_token_t* tok, const ft_task_t* task, ft_enter_state_t* state, bool* out_ready);
 FT_API ft_cancellation_callback_t* ft_cancellation_callback_register(const ft_cancellation_token_t* tok, void (*fn)(void* user_data), void* user_data);
 FT_API void ft_cancellation_callback_destroy(ft_cancellation_callback_t* cb);
@@ -796,7 +796,7 @@ FT_API ft_status_t ft_future_wait_for(ft_future_t* fut, int64_t duration_ns, boo
 FT_API ft_status_t ft_future_get(ft_future_t* fut, void** out_value);
 FT_API ft_status_t ft_future_take(ft_future_t* fut, void** out_value);
 FT_API ft_status_t ft_future_enter_wait(ft_future_t* fut, const ft_task_t* task, ft_enter_state_t* state, bool* out_ready);
-FT_API ft_status_t ft_future_enter_wait_until(ft_future_t* fut, const ft_task_t* task, ft_enter_state_t* state, ft_time_point_ns deadline, bool* out_ready);
+FT_API ft_status_t ft_future_enter_wait_until(ft_future_t* fut, const ft_task_t* task, ft_enter_state_t* state, ft_enter_state_t* timer_state, ft_time_point_ns deadline, bool* out_ready);
 
 FT_API ft_channel_t* ft_channel_create(size_t capacity, void (*destroy_item)(void*));
 FT_API void ft_channel_destroy(ft_channel_t* ch);
@@ -938,7 +938,7 @@ FT_API bool ft_file_io_op_get_error(ft_file_io_op_t* op, ft_file_io_error_t* out
 FT_API ft_status_t ft_file_io_op_get_read(ft_file_io_op_t* op, uint8_t* dst, size_t dst_cap, size_t* out_len);
 FT_API ft_status_t ft_file_io_op_get_write(ft_file_io_op_t* op);
 FT_API ft_status_t ft_file_io_op_enter_wait(ft_file_io_op_t* op, const ft_task_t* task, ft_enter_state_t* state, bool* out_ready);
-FT_API ft_status_t ft_file_io_op_enter_wait_until(ft_file_io_op_t* op, const ft_task_t* task, ft_enter_state_t* state, ft_time_point_ns deadline, bool* out_ready);
+FT_API ft_status_t ft_file_io_op_enter_wait_until(ft_file_io_op_t* op, const ft_task_t* task, ft_enter_state_t* state, ft_enter_state_t* timer_state, ft_time_point_ns deadline, bool* out_ready);
 FT_API ft_status_t ft_file_io_op_enter_cancel(ft_file_io_op_t* op, const ft_task_t* task, ft_enter_state_t* state, bool* out_ready);
 
 /* -------------------------------------------------------------------------- */

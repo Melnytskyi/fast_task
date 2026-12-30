@@ -98,12 +98,11 @@ set(FAST_TASK_EXCEPTION_POLICY "NONE" CACHE
 STRING 
 "Sets the exception handling policy for context switches:
   - NONE: No checks.
-  - CHECK: abort if a context switch occurs in catch block or in other exception handling stage. (Has performance cost)
-  - PRESERVE: Preserve the exception on context switch and rethrow when switched back. (Has performance cost)")
+  - CHECK: abort if a context switch occurs in catch block or in other exception handling stage. (Has performance cost)")
 
-set_property(CACHE FAST_TASK_EXCEPTION_POLICY PROPERTY STRINGS "NONE" "CHECK" "PRESERVE")
-if(NOT FAST_TASK_EXCEPTION_POLICY MATCHES "^(NONE|CHECK|PRESERVE)$")
-  message(FATAL_ERROR "FAST_TASK_EXCEPTION_POLICY must be one of: NONE, CHECK, PRESERVE (got '${FAST_TASK_EXCEPTION_POLICY}').")
+set_property(CACHE FAST_TASK_EXCEPTION_POLICY PROPERTY STRINGS "NONE" "CHECK")
+if(NOT FAST_TASK_EXCEPTION_POLICY MATCHES "^(NONE|CHECK)$")
+  message(FATAL_ERROR "FAST_TASK_EXCEPTION_POLICY must be one of: NONE, CHECK (got '${FAST_TASK_EXCEPTION_POLICY}').")
 endif()
 
 

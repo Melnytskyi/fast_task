@@ -81,8 +81,10 @@ namespace {
 static_assert(fast_task::bounded_channel<int>::is_lock_free, "int bounded_channel must be lock-free");
 static_assert(fast_task::bounded_channel<std::unique_ptr<int>>::is_lock_free, "unique_ptr bounded_channel must be lock-free");
 static_assert(!fast_task::bounded_channel<throwing_value>::is_lock_free, "throwing type must select blocking bounded_channel");
-static_assert(fast_task::unbounded_channel<int>::uses_fast_spin, "int unbounded_channel must use fast spin path");
-static_assert(!fast_task::unbounded_channel<throwing_value>::uses_fast_spin, "throwing type must select blocking unbounded_channel");
+
+template <>
+struct fast_task::foreign_coro_traits<foreign_coro::promise_type>
+    : fast_task::resume_on_scheduler_foreign_coro_traits<foreign_coro::promise_type> {};
 
 class ChannelTest : public SchedulerFixture {};
 
@@ -488,12 +490,13 @@ TEST_F(ChannelTest, CoroutineAsyncSendRecvTimeoutAndCancel) {
         send_coro->await_task();
         EXPECT_THROW((void)send_coro.sync_get(), fast_task::no_return_value);
 
-        // set_timeout expired while waiting in async_send_for -> cleanup_aborted_coroutine + on_destruct
+        // notify_cancel while waiting in async_send_for -> cleanup_aborted_coroutine + on_destruct
         auto timed_send_coro = [](fast_task::bounded_channel<int>& channel) -> fast_task::task_coro<bool> {
             co_return co_await channel.async_send_for(3, std::chrono::milliseconds(40));
         }(ch);
-        timed_send_coro->set_timeout(fast_task::deadline_after(std::chrono::milliseconds(15)));
         fast_task::scheduler::start(timed_send_coro.get_task());
+        fast_task::native::this_thread::sleep_for(std::chrono::milliseconds(10));
+        timed_send_coro->notify_cancel();
         timed_send_coro->await_task();
         EXPECT_THROW((void)timed_send_coro.sync_get(), fast_task::no_return_value);
     }

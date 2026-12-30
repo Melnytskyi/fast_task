@@ -10,7 +10,7 @@
 #include <atomic>
 #include <cstdint>
 
-#include <fast_task/internal/futex.hpp>
+#include <fast_task/futex.hpp>
 #include <fast_task/native/spin_lock.hpp>
 #include <fast_task/shared.hpp>
 #include <fast_task/task.hpp>
@@ -51,15 +51,15 @@ namespace fast_task {
 
             union {
                 void* next_wait_addr;
-                bool (*check_callback)(void*, void*);
+                futex::check_callback check_callback;
             };
 
             union {
-                bool (*next_wait_addr_check_callback)(void*, bool mark_request);
-                bool (*lock_callback)(void*, const task& task_obj, futex::node_data);
+                futex::is_unlocked_callback next_wait_addr_check_callback;
+                futex::lock_callback lock_callback;
             };
 
-            void (*rollback_callback)(void* address, size_t task_id, futex::node_data) noexcept = nullptr;
+            futex::rollback_callback rollback_callback = nullptr;
             void* check_data = nullptr;
         };
 

@@ -47,19 +47,6 @@ namespace fast_task {
     struct FT_API no_return_value final : public exception {
         const char* what() const noexcept override;
     };
-
-    //this exception should never be caught by the user code
-    class FT_API task_cancellation {
-        bool in_landing = false;
-        friend void forceCancelCancellation(const task_cancellation& cancel_token);
-
-    public:
-        task_cancellation();
-        task_cancellation(const task_cancellation& other);
-        task_cancellation& operator=(const task_cancellation& other) noexcept;
-        ~task_cancellation();
-        bool _in_landing();
-    };
 }
 
 #endif /* FAST_TASK_INCLUDE_EXCEPTIONS */

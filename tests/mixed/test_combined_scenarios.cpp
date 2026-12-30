@@ -37,30 +37,16 @@ TEST_F(CombinedScenariosTest, TaskQueryMixedTasksAndCoroutines) {
     EXPECT_EQ(count.load(), 3);
 }
 
-TEST_F(CombinedScenariosTest, DeadlineTimerCancelsBlockedTask) {
-    GTEST_SKIP() << "Skipped: library limitation — task deadline does not cancel a task on wait, but would only prevent it from being scheduled after the wait is over. This is a known issue and will be fixed in a future .";
-    fast_task::mutex mtx;
+TEST_F(CombinedScenariosTest, CancellationTokenWakesBlockedTask) {
+    fast_task::cancellation_source src = fast_task::cancellation_source::with_timeout(std::chrono::milliseconds(30));
+    auto tok = src.token();
     std::atomic<bool> cancelled{false};
-
-    auto deadline = fast_task::clock::now() + std::chrono::milliseconds(50);
-    auto t = fast_task::task::create(
-        [&] {
-            try {
-                fast_task::unique_lock<fast_task::mutex> lock(mtx);
-            } catch (const fast_task::task_cancellation&) {
-                cancelled = true;
-                throw;
-            }
-        },
-        nullptr,
-        deadline
-    );
-
-    fast_task::unique_lock<fast_task::mutex> native_lock(mtx);
-    fast_task::scheduler::start(t);
+    auto t = fast_task::task::run([&] {
+        tok.wait();
+        cancelled.store(tok.is_canceled(), std::memory_order_release);
+    });
     t.await_task();
-
-    EXPECT_TRUE(cancelled.load());
+    EXPECT_TRUE(cancelled.load(std::memory_order_acquire));
 }
 
 fast_task::task_coro<int> nested_inner(int v) {

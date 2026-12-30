@@ -14,7 +14,7 @@
     #include "task.hpp"
     #include <optional>
 
-    #if __cplusplus >= 202002
+    #if FT_HAS_CXX20
         #include "../coroutine/core.hpp"
     #endif
 namespace fast_task {
@@ -132,31 +132,27 @@ namespace fast_task {
                 throw std::runtime_error("Task has been canceled. Can not receive result.");
             if (!result.has_value())
                 throw std::runtime_error("Future has no result.");
-            return std::move(*result);
+            T val = std::move(*result);
+            result.reset();
+            return val;
         }
 
         template <class FN>
         void when_ready(FN&& fn)
             requires std::is_same_v<std::invoke_result_t<FN, future&>, void>
         {
-            if (task_.is_ended())
-                fn(*this);
-            else
-                task_.callback(task::create([fut = this->shared_from_this(), fn = std::forward<FN>(fn)]() mutable {
-                    fn(*fut);
-                }));
+            task_.callback(task::create([fut = this->shared_from_this(), fn = std::forward<FN>(fn)]() mutable {
+                fn(*fut);
+            }));
         }
 
         template <class FN>
         void when_ready(FN&& fn)
             requires std::is_invocable_v<FN>
         {
-            if (task_.is_ended())
+            task_.callback(task::create([fn = std::forward<FN>(fn)]() mutable {
                 fn();
-            else
-                task_.callback(task::create([fn = std::forward<FN>(fn)]() mutable {
-                    fn();
-                }));
+            }));
         }
 
         void callback(const task& task) {
@@ -219,8 +215,8 @@ namespace fast_task {
             return task_.enter_wait(t, state);
         }
 
-        bool enter_wait_until(const task& t, enter_state& state, fast_task::time_point time) {
-            return task_.enter_wait_until(t, state, time);
+        bool enter_wait_until(const task& t, enter_state& state, enter_state& timer_state, fast_task::time_point time) {
+            return task_.enter_wait_until(t, state, timer_state, time);
         }
     };
 
@@ -298,24 +294,18 @@ namespace fast_task {
         void when_ready(FN&& fn)
             requires std::is_same_v<std::invoke_result_t<FN, future&>, void>
         {
-            if (task_.is_ended())
-                fn(*this);
-            else
-                task_.callback(task::create([fut = this->shared_from_this(), fn = std::forward<FN>(fn)]() mutable {
-                    fn(*fut);
-                }));
+            task_.callback(task::create([fut = this->shared_from_this(), fn = std::forward<FN>(fn)]() mutable {
+                fn(*fut);
+            }));
         }
 
         template <class FN>
         void when_ready(FN&& fn)
             requires std::is_invocable_v<FN>
         {
-            if (task_.is_ended())
+            task_.callback(task::create([fn = std::forward<FN>(fn)]() mutable {
                 fn();
-            else
-                task_.callback(task::create([fn = std::forward<FN>(fn)]() mutable {
-                    fn();
-                }));
+            }));
         }
 
         void callback(const task& task);
@@ -340,7 +330,7 @@ namespace fast_task {
         bool is_canceled() const;
         void cancel();
         bool enter_wait(const task&, enter_state& t);
-        bool enter_wait_until(const task&, enter_state& t, fast_task::time_point time);
+        bool enter_wait_until(const task&, enter_state& t, enter_state& timer_state, fast_task::time_point time);
     };
 
     template <class T>
@@ -551,8 +541,8 @@ namespace fast_task {
 
             std::vector<future_ptr<Result>> futures;
             futures.reserve(container.size());
-            for (auto& item : container)
-                futures.push_back(future<Result>::start([item, fn = fn]() mutable { return fn(item); }));
+            for (const auto& item : container)
+                futures.push_back(future<Result>::start([&item, &fn] { return fn(item); }));
 
             std::vector<Result> res;
             res.reserve(container.size());
@@ -574,8 +564,8 @@ namespace fast_task {
 
             std::vector<future_ptr<Result>> futures;
             futures.reserve(container.size());
-            for (auto& item : container)
-                futures.push_back(future<Result>::start(queue, [item, fn = fn]() mutable { return fn(item); }));
+            for (const auto& item : container)
+                futures.push_back(future<Result>::start(queue, [&item, &fn] { return fn(item); }));
 
             std::vector<Result> res;
             res.reserve(container.size());
@@ -596,10 +586,10 @@ namespace fast_task {
                 return future<std::vector<Ret>>::make_ready({});
             return future<std::vector<Ret>>::start([fut = futures] {
                 std::vector<Ret> res;
-                res.resize(fut.size());
-                for (size_t pos = 0; pos < fut.size(); ++pos) {
-                    if (fut[pos])
-                        res[pos] = fut[pos]->take();
+                res.reserve(fut.size());
+                for (const auto& f : fut) {
+                    if (f)
+                        res.push_back(f->take());
                 }
                 return res;
             });
@@ -611,10 +601,10 @@ namespace fast_task {
                 return future<std::vector<Ret>>::make_ready({});
             return future<std::vector<Ret>>::start(queue, [fut = futures] {
                 std::vector<Ret> res;
-                res.resize(fut.size());
-                for (size_t pos = 0; pos < fut.size(); ++pos) {
-                    if (fut[pos])
-                        res[pos] = fut[pos]->take();
+                res.reserve(fut.size());
+                for (const auto& f : fut) {
+                    if (f)
+                        res.push_back(f->take());
                 }
                 return res;
             });
@@ -626,10 +616,10 @@ namespace fast_task {
                 return future<std::vector<Ret>>::make_ready({});
             return future<std::vector<Ret>>::start([fut = std::move(futures)] {
                 std::vector<Ret> res;
-                res.resize(fut.size());
-                for (size_t pos = 0; pos < fut.size(); ++pos) {
-                    if (fut[pos])
-                        res[pos] = fut[pos]->take();
+                res.reserve(fut.size());
+                for (const auto& f : fut) {
+                    if (f)
+                        res.push_back(f->take());
                 }
                 return res;
             });
@@ -641,10 +631,10 @@ namespace fast_task {
                 return future<std::vector<Ret>>::make_ready({});
             return future<std::vector<Ret>>::start(queue, [fut = std::move(futures)] {
                 std::vector<Ret> res;
-                res.resize(fut.size());
-                for (size_t pos = 0; pos < fut.size(); ++pos) {
-                    if (fut[pos])
-                        res[pos] = fut[pos]->take();
+                res.reserve(fut.size());
+                for (const auto& f : fut) {
+                    if (f)
+                        res.push_back(f->take());
                 }
                 return res;
             });
@@ -705,7 +695,7 @@ namespace fast_task {
         return future<std::remove_reference_t<std::remove_cv_t<T>>>::make_ready(std::forward<T>(value));
     }
 
-    #if __cplusplus >= 202002
+    #if FT_HAS_CXX20
     namespace detail {
         template <class T>
         struct future_mov_result_awaiter {
@@ -721,22 +711,7 @@ namespace fast_task {
                 if constexpr (std::derived_from<Promise, task_promise_base>) {
                     return !t->enter_wait(h.promise().task_object, state);
                 } else {
-                    static task_vtable vt = {
-                        nullptr, //no special treatment for the on_await
-                        nullptr, //no special treatment for the on_cancel, the flag set automatically
-                        [](void* handle_addr) {
-                            std::coroutine_handle<>::from_address(handle_addr).resume();
-                        },
-                        nullptr,
-                        nullptr,
-                        false
-                    };
-                    auto bridge_task = fast_task::task(
-                        h.address(),
-                        &vt,
-                        false,
-                        true
-                    );
+                    auto bridge_task = detail::await_task_for(h);
                     if (!t || t->is_ready())
                         return false;
                     t->callback(bridge_task);
@@ -765,22 +740,7 @@ namespace fast_task {
                 if constexpr (std::derived_from<Promise, task_promise_base>) {
                     return !t->enter_wait(h.promise().task_object, state);
                 } else {
-                    static task_vtable vt = {
-                        nullptr, //no special treatment for the on_await
-                        nullptr, //no special treatment for the on_cancel, the flag set automatically
-                        [](void* handle_addr) {
-                            std::coroutine_handle<>::from_address(handle_addr).resume();
-                        },
-                        nullptr,
-                        nullptr,
-                        false
-                    };
-                    auto bridge_task = fast_task::task(
-                        h.address(),
-                        &vt,
-                        false,
-                        true
-                    );
+                    auto bridge_task = detail::await_task_for(h);
                     if (!t || t->is_ready())
                         return false;
                     t->callback(bridge_task);

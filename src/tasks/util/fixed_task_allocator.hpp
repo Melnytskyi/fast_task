@@ -8,7 +8,7 @@
 #ifndef FAST_TASK_FIXED_TASK_ALLOCATOR
     #define FAST_TASK_FIXED_TASK_ALLOCATOR
 
-    #include <fast_task/internal/task_object.hpp>
+    #include <tasks/core/task_object.hpp>
     #include <fast_task/shared.hpp>
     #include <tasks/util/fixed_pool_allocator.hpp>
 

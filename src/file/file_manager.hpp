@@ -22,12 +22,14 @@
 #endif
 
 namespace fast_task::file {
+#ifndef _WIN32
     namespace user_flags {
         enum _ : uint16_t {
-            FILE_FLAG_DELETE_ON_CLOSE = 1,
-            FILE_FLAG_NO_BUFFERING = 2
+            delete_on_close = 1,
+            no_buffering = 2
         };
     }
+#endif
 
     class FT_API_LOCAL file_manager final : public file_pending_state {
 #ifdef _WIN32

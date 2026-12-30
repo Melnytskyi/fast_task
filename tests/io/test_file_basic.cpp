@@ -178,7 +178,7 @@ TEST_F(FileBasicTest, OpenThrowingVsAsExpectedAndStreamDefaultMode) {
 
         const std::string path_s = tmp_path.string();
         {
-            ff::async_iofstream rw(path_s.c_str());
+            ff::task_fstream rw(path_s.c_str());
             ASSERT_TRUE(rw.is_open());
             rw << "abc123";
             rw.flush();

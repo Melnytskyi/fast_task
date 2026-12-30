@@ -1,7 +1,7 @@
 #ifndef INCLUDE_SHARED_PRIMITIVES
 #define INCLUDE_SHARED_PRIMITIVES
 #include "../clock.hpp"
-#include "../internal/contract.hpp"
+#include "contract.hpp"
 #include <stdexcept>
 #include <utility>
 

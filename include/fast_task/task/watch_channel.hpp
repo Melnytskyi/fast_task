@@ -8,7 +8,7 @@
 #define FAST_TASK_INCLUDE_TASK_WATCH_CHANNEL
 
 #include "../clock.hpp"
-#include "../internal/futex.hpp"
+#include "../futex.hpp"
 #include "../native/spin_lock.hpp"
 #include "enter_state.hpp"
 #include "task.hpp"
@@ -20,6 +20,7 @@
 
 #if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)
     #include "../coroutine/core.hpp"
+    #include "detail/coro_enter_awaiter.hpp"
     #include <concepts>
     #include <coroutine>
 #endif
@@ -31,25 +32,17 @@ namespace fast_task {
         inline constexpr uint64_t watch_version_shift = 2;
         inline constexpr uint64_t watch_version_inc = 1ull << watch_version_shift;
 
-        inline void watch_release_waiter_bit(void* addr, size_t, bool has_remaining) noexcept {
-            auto& ver = *reinterpret_cast<std::atomic<uint64_t>*>(addr);
-            if (has_remaining)
-                ver.fetch_or(watch_waiter_bit, std::memory_order_release);
-            else
-                ver.fetch_and(~watch_waiter_bit, std::memory_order_release);
-        }
-
-        inline bool watch_check_changed(void* addr, void* user_data) noexcept {
+        inline futex::check_result watch_check_changed(void* addr, void* user_data) noexcept {
             auto& ver = *reinterpret_cast<std::atomic<uint64_t>*>(addr);
             const uint64_t seen_version = *reinterpret_cast<const uint64_t*>(user_data);
             uint64_t cur = ver.load(std::memory_order_acquire);
             for (;;) {
                 if ((cur & watch_closed_bit) != 0 || (cur >> watch_version_shift) != seen_version)
-                    return true;
+                    return futex::check_result::ready;
                 if (ver.compare_exchange_weak(
                         cur, cur | watch_waiter_bit, std::memory_order_seq_cst, std::memory_order_acquire
                     ))
-                    return false;
+                    return futex::check_result::park;
             }
         }
 
@@ -159,29 +152,28 @@ namespace fast_task {
             uint64_t raw = state_->version.load(std::memory_order_acquire);
             if ((raw & detail::watch_closed_bit) != 0 || (raw >> detail::watch_version_shift) != seen_version_)
                 return true;
-            return futex::enter_wait_on_address(t, &state_->version, &detail::watch_check_changed, state, &seen_version_);
+            return futex::enter_wait_on_address(t, &state_->version, &detail::watch_check_changed, state, &seen_version_) != futex::enter_result::parked;
         }
 
-        bool enter_changed_until(const task& t, enter_state& state, fast_task::time_point time_point) {
+        bool enter_changed_until(const task& t, enter_state& state, enter_state& timer_state, fast_task::time_point time_point) {
             if (!state_)
                 return true;
             uint64_t raw = state_->version.load(std::memory_order_acquire);
             if ((raw & detail::watch_closed_bit) != 0 || (raw >> detail::watch_version_shift) != seen_version_)
                 return true;
-            return futex::enter_wait_on_address_until(t, &state_->version, &detail::watch_check_changed, state, time_point, &seen_version_);
+            return futex::enter_wait_on_address_until(t, &state_->version, &detail::watch_check_changed, state, timer_state, time_point, &seen_version_) != futex::enter_result::parked;
         }
 
 #if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)
     private:
-        struct changed_awaiter {
-            enter_state state;
+        struct changed_policy {
+            static constexpr bool timed = false;
             watch_receiver& rx;
-            task task_obj{};
-            std::coroutine_handle<> foreign_h{};
-            coro_resume_hook_token hook_tok{};
             bool result = false;
 
-            bool try_resolve() noexcept {
+            explicit changed_policy(watch_receiver& r) noexcept : rx(r) {}
+
+            bool try_resolve(bool) noexcept {
                 if (!rx.state_) {
                     result = false;
                     return true;
@@ -200,70 +192,16 @@ namespace fast_task {
                 return false;
             }
 
-            static bool on_wake(void* ctx) noexcept {
-                auto* self = static_cast<changed_awaiter*>(ctx);
-                self->state.release();
-                for (;;) {
-                    if (self->try_resolve()) {
-                        self->hook_tok = {};
-                        return true;
-                    }
-                    if (!self->rx.enter_changed(self->task_obj, self->state))
-                        return false;
-                    self->state.release();
-                }
+            bool enter(const task& t, enter_state& st) {
+                return rx.enter_changed(t, st);
             }
 
-            static void foreign_on_start(void* ctx) {
-                auto* self = static_cast<changed_awaiter*>(ctx);
-                auto handle = self->foreign_h;
-                task keep = std::move(self->task_obj);
-                keep.end_dummy([](void*) {});
-                handle.resume();
-            }
-
-            bool await_ready() noexcept {
-                return try_resolve();
-            }
-
-            template <class Promise>
-            bool await_suspend(std::coroutine_handle<Promise> h) {
-                if constexpr (std::derived_from<Promise, task_promise_base>) {
-                    task_obj = h.promise().task_object;
-                } else {
-                    foreign_h = h;
-                    static task_vtable vt = {
-                        nullptr,
-                        nullptr,
-                        &foreign_on_start,
-                        nullptr,
-                        nullptr,
-                        false
-                    };
-                    task_obj = task(this, &vt, true, true);
-                }
-                hook_tok = install_coro_resume_hook(task_obj, &on_wake, this);
-                for (;;) {
-                    if (try_resolve()) {
-                        uninstall_coro_resume_hook(task_obj, hook_tok);
-                        hook_tok = {};
-                        return false;
-                    }
-                    if (!rx.enter_changed(task_obj, state))
-                        return true;
-                    state.release();
-                }
-            }
-
-            bool await_resume() noexcept {
-                state.release();
-                return result;
-            }
+            bool take_result() const noexcept { return result; }
         };
 
     public:
         [[nodiscard]] auto async_changed() {
-            return changed_awaiter{{}, *this};
+            return detail::coro_enter_awaiter<changed_policy>(*this);
         }
 #endif
     };
@@ -298,13 +236,22 @@ namespace fast_task {
             uint64_t prev = 0;
             {
                 fast_task::lock_guard<typename detail::watch_state<T>::lock_t> guard(state_->lock);
-                if ((state_->version.load(std::memory_order_acquire) & detail::watch_closed_bit) != 0)
+                prev = state_->version.load(std::memory_order_acquire);
+                if ((prev & detail::watch_closed_bit) != 0)
                     return false;
                 state_->value = value;
-                prev = state_->version.fetch_add(detail::watch_version_inc, std::memory_order_seq_cst);
+                while (!state_->version.compare_exchange_weak(
+                    prev,
+                    (prev + detail::watch_version_inc) & ~detail::watch_waiter_bit,
+                    std::memory_order_seq_cst,
+                    std::memory_order_acquire
+                )) {
+                    if ((prev & detail::watch_closed_bit) != 0)
+                        return false;
+                }
             }
             if ((prev & detail::watch_waiter_bit) != 0)
-                futex::wake_on_address(&state_->version, &detail::watch_release_waiter_bit, SIZE_MAX);
+                futex::wake_on_address(&state_->version, SIZE_MAX);
             return true;
         }
 
@@ -314,13 +261,22 @@ namespace fast_task {
             uint64_t prev = 0;
             {
                 fast_task::lock_guard<typename detail::watch_state<T>::lock_t> guard(state_->lock);
-                if ((state_->version.load(std::memory_order_acquire) & detail::watch_closed_bit) != 0)
+                prev = state_->version.load(std::memory_order_acquire);
+                if ((prev & detail::watch_closed_bit) != 0)
                     return false;
                 state_->value = std::move(value);
-                prev = state_->version.fetch_add(detail::watch_version_inc, std::memory_order_seq_cst);
+                while (!state_->version.compare_exchange_weak(
+                    prev,
+                    (prev + detail::watch_version_inc) & ~detail::watch_waiter_bit,
+                    std::memory_order_seq_cst,
+                    std::memory_order_acquire
+                )) {
+                    if ((prev & detail::watch_closed_bit) != 0)
+                        return false;
+                }
             }
             if ((prev & detail::watch_waiter_bit) != 0)
-                futex::wake_on_address(&state_->version, &detail::watch_release_waiter_bit, SIZE_MAX);
+                futex::wake_on_address(&state_->version, SIZE_MAX);
             return true;
         }
 
@@ -332,9 +288,16 @@ namespace fast_task {
         void close() noexcept {
             if (!state_)
                 return;
-            uint64_t prev = state_->version.fetch_or(detail::watch_closed_bit, std::memory_order_acq_rel);
+            uint64_t prev = state_->version.load(std::memory_order_acquire);
+            while (!state_->version.compare_exchange_weak(
+                prev,
+                (prev | detail::watch_closed_bit) & ~detail::watch_waiter_bit,
+                std::memory_order_acq_rel,
+                std::memory_order_acquire
+            )) {
+            }
             if ((prev & detail::watch_waiter_bit) != 0)
-                futex::wake_on_address(&state_->version, &detail::watch_release_waiter_bit, SIZE_MAX);
+                futex::wake_on_address(&state_->version, SIZE_MAX);
         }
 
         bool is_closed() const noexcept {

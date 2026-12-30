@@ -173,21 +173,15 @@ int main() {
 
         fast_task::task token_waiter = fast_task::task::create([&] {
             token.wait();
-            saw_token_cancel.store(token.is_cancelled(), std::memory_order_release);
+            saw_token_cancel.store(token.is_canceled(), std::memory_order_release);
             latched.count_down();
         });
 
         fast_task::task cancellable = fast_task::task::create([&] {
             task_started.store(true, std::memory_order_release);
-            try {
-                while (true) {
-                    fast_task::this_task::check_cancellation();
-                    fast_task::this_task::yield();
-                }
-            } catch (const fast_task::task_cancellation&) {
-                saw_task_cancel.store(true, std::memory_order_release);
-                throw;
-            }
+            while (!fast_task::this_task::check_cancellation())
+                fast_task::this_task::yield();
+            saw_task_cancel.store(true, std::memory_order_release);
         });
 
         pool.post(waiter);

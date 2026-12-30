@@ -12,7 +12,7 @@
  *   - Throwing defaults with non-throwing `.as_expected()` and `as_expected` overloads
  *   - Lazy zero-allocation `async_*` awaiters and `.with_timeout()` modifiers
  *   - Directly `co_await`-able movable `make_*` operations (`io_operation<T>`)
- *   - `async_iofstream(const char*)` default read/write open mode
+ *   - `task_fstream(const char*)` default read/write open mode
  *   - `address::resolve(host, port)`, `tcp_listener`, `tcp_socket`, `udp_socket`, `udp_peer`
  */
 
@@ -80,7 +80,7 @@ static fast_task::task_coro<void> file_example_coro(const std::filesystem::path&
     /* 4) C++ iostream wrapper works seamlessly inside tasks */
     const std::string stream_path = path.string() + ".stream";
     {
-        ff::async_iofstream stream(stream_path.c_str());
+        ff::task_fstream stream(stream_path.c_str());
         FT_CHECK(stream.is_open());
         stream << "stream_line";
         stream.flush();

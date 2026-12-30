@@ -185,7 +185,7 @@ namespace fast_task::file {
         try_get_t try_get();
         T get();
         bool enter_wait(const task& t, enter_state& state);
-        bool enter_wait_until(const task& t, enter_state& state, fast_task::time_point tp);
+        bool enter_wait_until(const task& t, enter_state& state, enter_state& timer_state, fast_task::time_point tp);
 
         bool enter_cancel(const task& t, enter_state& state);
 
@@ -245,7 +245,7 @@ namespace fast_task::file {
     template <>
     FT_API bool io_operation<std::vector<uint8_t>>::enter_wait(const task& t, enter_state& state);
     template <>
-    FT_API bool io_operation<std::vector<uint8_t>>::enter_wait_until(const task& t, enter_state& state, fast_task::time_point tp);
+    FT_API bool io_operation<std::vector<uint8_t>>::enter_wait_until(const task& t, enter_state& state, enter_state& timer_state, fast_task::time_point tp);
     template <>
     FT_API bool io_operation<std::vector<uint8_t>>::enter_cancel(const task& t, enter_state& state);
     template <>
@@ -259,7 +259,7 @@ namespace fast_task::file {
     template <>
     FT_API bool io_operation<uint32_t>::enter_wait(const task& t, enter_state& state);
     template <>
-    FT_API bool io_operation<uint32_t>::enter_wait_until(const task& t, enter_state& state, fast_task::time_point tp);
+    FT_API bool io_operation<uint32_t>::enter_wait_until(const task& t, enter_state& state, enter_state& timer_state, fast_task::time_point tp);
     template <>
     FT_API bool io_operation<uint32_t>::enter_cancel(const task& t, enter_state& state);
     template <>
@@ -273,7 +273,7 @@ namespace fast_task::file {
     template <>
     FT_API bool io_operation<void>::enter_wait(const task& t, enter_state& state);
     template <>
-    FT_API bool io_operation<void>::enter_wait_until(const task& t, enter_state& state, fast_task::time_point tp);
+    FT_API bool io_operation<void>::enter_wait_until(const task& t, enter_state& state, enter_state& timer_state, fast_task::time_point tp);
     template <>
     FT_API bool io_operation<void>::enter_cancel(const task& t, enter_state& state);
 

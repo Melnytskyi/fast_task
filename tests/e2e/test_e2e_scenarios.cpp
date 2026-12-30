@@ -216,7 +216,7 @@ TEST(E2EScenarios, Scenario2_PriorityRequestRouterWithRateLimiterAndDeadlines) {
             }
             counter.fetch_add(1, std::memory_order_relaxed);
             all_done.count_down();
-        }, nullptr, fast_task::no_deadline, prio));
+        }, nullptr, prio));
     };
 
     for (int i = 0; i < kBackground; ++i)
@@ -232,7 +232,7 @@ TEST(E2EScenarios, Scenario2_PriorityRequestRouterWithRateLimiterAndDeadlines) {
         if (dt.wait() == fast_task::deadline_timer::status::timed_out)
             timed_out_count.fetch_add(1, std::memory_order_relaxed);
         all_done.count_down();
-    }, nullptr, fast_task::no_deadline, fast_task::task_priority::high));
+    }, nullptr, fast_task::task_priority::high));
 
     // Request cancelled via deadline_timer::cancel()
     fast_task::deadline_timer cancel_dt(5000ms);
@@ -240,13 +240,13 @@ TEST(E2EScenarios, Scenario2_PriorityRequestRouterWithRateLimiterAndDeadlines) {
         if (cancel_dt.wait() == fast_task::deadline_timer::status::canceled)
             canceled_count.fetch_add(1, std::memory_order_relaxed);
         all_done.count_down();
-    }, nullptr, fast_task::no_deadline, fast_task::task_priority::high));
+    }, nullptr, fast_task::task_priority::high));
 
     router_pool.post(fast_task::task::create([&] {
         fast_task::this_task::sleep_for(20ms);
         cancel_dt.cancel();
         all_done.count_down();
-    }, nullptr, fast_task::no_deadline, fast_task::task_priority::normal));
+    }, nullptr, fast_task::task_priority::normal));
 
     router_pool.resume();
     all_done.wait();
@@ -391,7 +391,7 @@ TEST(E2EScenarios, Scenario4_PeriodicWatchdogTelemetryPauseResumeCancellation) {
 
     auto telemetry_task = fast_task::task::create([&] {
         fast_task::ticker tk(10ms, fast_task::missed_tick_policy::skip);
-        while (!token.is_cancelled()) {
+        while (!token.is_canceled()) {
             const auto rts = fast_task::scheduler::get_runtime_stats();
             size_t cur = max_pools_seen.load(std::memory_order_relaxed);
             while (rts.active_pools > cur &&
@@ -504,7 +504,6 @@ TEST(E2EScenarios, Scenario5_ParallelDivideConquerTransferToAndCoroutines) {
                 hop_done.count_down();
             },
             nullptr,
-            fast_task::no_deadline,
             fast_task::task_priority::normal,
             true
         );
@@ -514,7 +513,6 @@ TEST(E2EScenarios, Scenario5_ParallelDivideConquerTransferToAndCoroutines) {
                 transfer2_ok = fast_task::this_task::transfer_to(hop3);
             },
             nullptr,
-            fast_task::no_deadline,
             fast_task::task_priority::normal,
             true
         );
@@ -524,7 +522,6 @@ TEST(E2EScenarios, Scenario5_ParallelDivideConquerTransferToAndCoroutines) {
                 transfer1_ok = fast_task::this_task::transfer_to(hop2);
             },
             nullptr,
-            fast_task::no_deadline,
             fast_task::task_priority::normal,
             true
         );
@@ -633,7 +630,7 @@ TEST(E2EScenarios, Scenario6_GlobalLazyFixedCoexistenceAndRepeatedShutdownCycles
                 fast_task::this_task::yield();
                 total_executed.fetch_add(1, std::memory_order_relaxed);
                 cycle_latch.count_down();
-            }, nullptr, fast_task::no_deadline, (i & 1) ? fast_task::task_priority::high : fast_task::task_priority::normal));
+            }, nullptr, (i & 1) ? fast_task::task_priority::high : fast_task::task_priority::normal));
             dynamic_pool.post(fast_task::task::create([&] {
                 fast_task::this_task::sleep_for(2ms);
                 total_executed.fetch_add(1, std::memory_order_relaxed);

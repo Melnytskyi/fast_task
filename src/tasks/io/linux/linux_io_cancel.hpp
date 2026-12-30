@@ -25,7 +25,7 @@
 #include <tasks/io/linux/linux_state.hpp>
 #include <tasks/io/linux_io.hpp>
 #include <tasks/io/worker_io.hpp>
-#if FT_ENABLE_IO_URING
+#if FT_HAS_IO_URING
     #include <tasks/io/linux/worker_uring.hpp>
 #endif
 
@@ -127,7 +127,7 @@ namespace fast_task::io::detail {
         auto submit_cancel = [&]() {
             target_is_local_ring = false;
             cancel_sent_to_worker_ring = false;
-#if FT_ENABLE_IO_URING
+#if FT_HAS_IO_URING
             if (linux_io_engine* owner = target->owner_engine(); linux_io_access::is_worker_engine_ptr(owner)) {
                 bool submitted_local = false;
                 if (worker_uring_try_submit_cancel(owner, target, &cancel_req, submitted_local)) {
@@ -199,7 +199,7 @@ namespace fast_task::io::detail {
                     break;
                 continue;
             }
-#if FT_ENABLE_IO_URING
+#if FT_HAS_IO_URING
             if (linux_io_access::is_worker_engine_ptr(target->owner_engine()) ||
                 linux_io_access::is_worker_engine_ptr(cancel_req.owner_engine())) {
                 const auto wait_deadline = fast_task::clock::now() + std::chrono::milliseconds(1);
@@ -245,7 +245,7 @@ namespace fast_task::io::detail {
         } catch (...) {
             return;
         }
-#if FT_ENABLE_IO_URING
+#if FT_HAS_IO_URING
         if (auto* owner = ns->owner_engine(); linux_io_access::is_worker_engine_ptr(owner)) {
             bool submitted_local = false;
             if (worker_uring_try_submit_cancel(owner, ns, creq, submitted_local))

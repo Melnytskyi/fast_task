@@ -6,7 +6,7 @@
 
 #include <fast_task/debug.hpp>
 #include <fast_task/file.hpp>
-#include <fast_task/internal/futex.hpp>
+#include <fast_task/futex.hpp>
 #include <fast_task/native/mutex.hpp>
 
 #include <atomic>
@@ -329,39 +329,32 @@ namespace fast_task::debug {
                     info.completed = task_data->get_completed();
                     info.stored_exception = false;
 
-                    auto* ex = task_data->exdata.load(std::memory_order_acquire);
-    #if defined(FT_EXCEPTION_POLICY_PRESERVE)
-                    if (ex)
-                        info.stored_exception = static_cast<bool>(ex->switch_preserve);
-    #endif
+                    auto* ex = task_data->fiber_hdr.load(std::memory_order_acquire);
                     info.counter = task_data->link_counter.load(std::memory_order_relaxed);
                     info.tls_info = nullptr;
                     info.waiting_tasks_ids = collect_futex_waiters(task_data, reg);
 
                     info.awake_check = task_data->get_awake_check();
                     info.pool_slot = task_data->get_pool_index();
+                    info.counter_context_switch = task_data->context_switch_count.load(std::memory_order_relaxed);
+    #ifdef FT_ENABLE_PREEMPTIVE_SCHEDULER
+                    info.counter_interrupt = task_data->interrupt_count.load(std::memory_order_relaxed);
+    #else
+                    info.counter_interrupt = 0;
+    #endif
+                    info.priority = task_data->get_priority();
                     if (ex) {
-                        info.timeout_timestamp = ex->timeout;
                         if (ex->context)
                             info.call_stack = capture_stack_trace(ex->context);
     #ifdef FT_ENABLE_PREEMPTIVE_SCHEDULER
-                        info.counter_interrupt = ex->interrupt_count;
                         info.current_available_quantum_ns = static_cast<uint64_t>(ex->current_available_quantum.count());
-                        info.priority = task_data->get_priority();
                         info.interrupt_data = ex->interrupt_data;
     #else
-                        info.counter_interrupt = 0;
                         info.current_available_quantum_ns = 0;
-                        info.priority = task_data->get_priority();
                         info.interrupt_data = 0;
     #endif
-                        info.counter_context_switch = ex->context_switch_count;
                     } else {
-                        info.timeout_timestamp = fast_task::no_deadline.time_since_epoch().count();
-                        info.counter_interrupt = 0;
-                        info.counter_context_switch = 0;
                         info.current_available_quantum_ns = 0;
-                        info.priority = task_data->get_priority();
                         info.interrupt_data = 0;
                     }
 
@@ -429,11 +422,11 @@ namespace fast_task::debug {
 
         static void collect_queue_inst(program_state_dump& dump, debug_registry& reg) {
             size_t i = 0;
-            dump.queries = array<raw_queue_info>(reg.queue_instances.size());
+            dump.queues = array<raw_queue_info>(reg.queue_instances.size());
             for (auto&& [mutd, ddata] : reg.queue_instances) {
                 (void)mutd;
                 auto& [id, trace, created_by_id, created_by_is_native] = ddata;
-                raw_queue_info& info = dump.queries[i++];
+                raw_queue_info& info = dump.queues[i++];
                 info.queue_id = id;
                 info.internal_condition_id = FT_DEBUG_OPTIONAL;
                 info.current_in_run = 0;
@@ -492,9 +485,9 @@ namespace fast_task::debug {
         if (task) {
             std::optional<raw_stack_trace> res;
             scheduler::request_stw([&]() {
-                if (get_data(task).exdata)
-                    if (get_execution_data(task).context)
-                        res = capture_stack_trace(get_execution_data(task).context);
+                if (auto* ex = get_fiber_header(task))
+                    if (ex->context)
+                        res = capture_stack_trace(ex->context);
             });
             return res;
         } else
@@ -776,7 +769,6 @@ namespace fast_task::debug {
           counter(other.counter),
           waiting_tasks_ids(other.waiting_tasks_ids),
           tls_info(other.tls_info),
-          timeout_timestamp(other.timeout_timestamp),
           call_stack(other.call_stack),
           counter_interrupt(other.counter_interrupt),
           counter_context_switch(other.counter_context_switch),
@@ -808,7 +800,6 @@ namespace fast_task::debug {
           counter(other.counter),
           waiting_tasks_ids(std::move(other.waiting_tasks_ids)),
           tls_info(other.tls_info),
-          timeout_timestamp(other.timeout_timestamp),
           call_stack(std::move(other.call_stack)),
           counter_interrupt(other.counter_interrupt),
           counter_context_switch(other.counter_context_switch),
@@ -852,7 +843,6 @@ namespace fast_task::debug {
             counter = other.counter;
             waiting_tasks_ids = std::move(other.waiting_tasks_ids);
             tls_info = other.tls_info;
-            timeout_timestamp = other.timeout_timestamp;
             call_stack = std::move(other.call_stack);
             counter_interrupt = other.counter_interrupt;
             counter_context_switch = other.counter_context_switch;
@@ -1288,51 +1278,53 @@ namespace fast_task::debug {
         init_call_stack = nullptr;
     }
 
-    void FT_API dump_stack_(file::async_iofstream& ii, raw_stack_trace& trace, size_t t_count) {
-        std::string space(t_count, '\t');
-        ii << space << "Trace: " << std::endl;
-        space += '\t';
-        for (auto& it : trace.entries)
-            ii << space << it.symbol() << ':' << it.line() << '.' << it.column() << (it.is_inline() ? " (inline)" : "") << std::endl;
-    }
-
-    void FT_API dump_await_(file::async_iofstream& ii, array<awake_item>& items, size_t t_count) {
-        std::string space(t_count, '\t');
-        ii << space << "Await items: " << std::endl;
-        space += '\t';
-        for (auto& it : items)
-            if (it.native_awake)
-                ii << space << "native thread" << std::endl;
-            else
-                ii << space << "id-" << it.id << ", awake_check-" << it.awake_check << std::endl;
-    }
-
-    void FT_API dump_rw_await_(file::async_iofstream& ii, array<awake_item>& items, array<uint8_t>& keys, size_t t_count) {
-        std::string space(t_count, '\t');
-        ii << space << "Await items: " << std::endl;
-        space += '\t';
-        auto key_it = keys.begin();
-        auto key_end = keys.end();
-        for (auto& it : items) {
-            const char* role = (key_it != key_end && *key_it == 1) ? "reader" : "writer";
-            if (key_it != key_end)
-                ++key_it;
-            if (it.native_awake)
-                ii << space << role << " (native thread)" << std::endl;
-            else
-                ii << space << role << ", id-" << it.id << ", awake_check-" << it.awake_check << std::endl;
+    namespace {
+        void dump_stack_(file::task_fstream& ii, raw_stack_trace& trace, size_t t_count) {
+            std::string space(t_count, '\t');
+            ii << space << "Trace: " << std::endl;
+            space += '\t';
+            for (auto& it : trace.entries)
+                ii << space << it.symbol() << ':' << it.line() << '.' << it.column() << (it.is_inline() ? " (inline)" : "") << std::endl;
         }
-    }
 
-    void FT_API dump_task_ids_(file::async_iofstream& ii, array<uintptr_t>& items, size_t t_count) {
-        std::string space(t_count + 1, '\t');
-        for (auto& id : items)
-            ii << space << id << std::endl;
-    }
+        void dump_await_(file::task_fstream& ii, array<awake_item>& items, size_t t_count) {
+            std::string space(t_count, '\t');
+            ii << space << "Await items: " << std::endl;
+            space += '\t';
+            for (auto& it : items)
+                if (it.native_awake)
+                    ii << space << "native thread" << std::endl;
+                else
+                    ii << space << "id-" << it.id << ", awake_check-" << it.awake_check << std::endl;
+        }
+
+        void dump_rw_await_(file::task_fstream& ii, array<awake_item>& items, array<uint8_t>& keys, size_t t_count) {
+            std::string space(t_count, '\t');
+            ii << space << "Await items: " << std::endl;
+            space += '\t';
+            auto key_it = keys.begin();
+            auto key_end = keys.end();
+            for (auto& it : items) {
+                const char* role = (key_it != key_end && *key_it == 1) ? "reader" : "writer";
+                if (key_it != key_end)
+                    ++key_it;
+                if (it.native_awake)
+                    ii << space << role << " (native thread)" << std::endl;
+                else
+                    ii << space << role << ", id-" << it.id << ", awake_check-" << it.awake_check << std::endl;
+            }
+        }
+
+        void dump_task_ids_(file::task_fstream& ii, array<uintptr_t>& items, size_t t_count) {
+            std::string space(t_count + 1, '\t');
+            for (auto& id : items)
+                ii << space << id << std::endl;
+        }
+    } // namespace
 
     void FT_API save_program_state_dump(const char* path) {
         auto dump = dump_program_state();
-        file::async_iofstream ii(path, std::ios_base::trunc | std::ios_base::out);
+        file::task_fstream ii(path, std::ios_base::trunc | std::ios_base::out);
 
         ii << "Program dump: " << std::endl;
         ii << "\tStart: " << std::chrono::system_clock::time_point(std::chrono::system_clock::duration(dump.start_timestamp)) << std::endl;
@@ -1377,7 +1369,7 @@ namespace fast_task::debug {
             if (it.owner_id != FT_DEBUG_OPTIONAL)
                 ii << (it.owner_is_native ? " thread" : " task") << std::endl;
         }
-        for (auto& it : dump.queries) {
+        for (auto& it : dump.queues) {
             ii << "\tQueue " << it.queue_id << std::endl;
             ii << "\t\tCreated by: " << it.created_by_id << (it.created_by_is_native ? " thread" : " task") << std::endl;
             if (it.init_call_stack)
@@ -1418,7 +1410,7 @@ namespace fast_task::debug {
             ii << "\t\tAllow threshold: " << it.allow_threshold << std::endl;
             ii << "\t\tMax threshold: " << it.max_threshold << std::endl;
         }
-        auto hi_current = fast_task::clock::now();
+        [[maybe_unused]] auto hi_current = fast_task::clock::now();
         for (auto& it : dump.tasks) {
             ii << "\tTask: " << it.task_id << std::endl;
             ii << "\t\tCreated by: " << it.created_by_id << (it.created_by_is_native ? " thread" : " task") << std::endl;
@@ -1464,7 +1456,6 @@ namespace fast_task::debug {
             ii << "\t\t\tException is stored: " << it.stored_exception << std::endl;
             dump_await_(ii, it.waiting_tasks_ids, 2);
 
-            ii << "\t\tCounted: " << it.counter << std::endl;
             ii << "\t\tTLS: unsupported" << std::endl;
             ii << "\t\tUsage counter: " << it.counter << std::endl;
 
@@ -1495,20 +1486,13 @@ namespace fast_task::debug {
                 break;
             }
             ii << "\t\tCounter interrupt: " << it.counter_interrupt << std::endl;
-            ii << "\t\tCounter constext switch: " << it.counter_context_switch << std::endl;
+            ii << "\t\tCounter context switch: " << it.counter_context_switch << std::endl;
             ii << "\t\tAwake check: " << it.awake_check << std::endl;
             ii << "\t\tPool slot: " << static_cast<unsigned>(it.pool_slot) << std::endl;
             ii << "\t\tPreempt available quantum ns: " << it.current_available_quantum_ns << std::endl;
             ii << "\t\tInterrupt data: " << it.interrupt_data << std::endl;
-            ii << "\t\tStart overriden: " << (it.on_start_override ? "true" : "false") << std::endl;
+            ii << "\t\tStart overridden: " << (it.on_start_override ? "true" : "false") << std::endl;
             //TODO SHOW VTABLE
-
-            // time_point::min() is "no deadline" and time_point::max() is
-            // "deadline far in the future"; both would print nonsense through
-            // hh_mm_ss, so they are skipped instead of being formatted.
-            if (it.timeout_timestamp != fast_task::no_deadline.time_since_epoch().count() &&
-                it.timeout_timestamp != fast_task::time_point::max().time_since_epoch().count())
-                ii << "\t\tTimeouts in: " << std::chrono::hh_mm_ss{fast_task::time_point(fast_task::clock::duration(it.timeout_timestamp)) - hi_current} << '\n';
         }
     }
 
@@ -1533,19 +1517,19 @@ namespace fast_task::debug {
             );
         });
     }
-}
 #if PLATFORM_LINUX
-__attribute__((used, retain))
+    __attribute__((used, retain))
 #endif
-std::vector<fast_task::task_object*> FT_API collect_task_objects() {
-    std::vector<fast_task::task_object*> collect;
-    fast_task::glob.allocators.gba.iterate_all(
-        [](fast_task::task_object* obj, void* d) {
-            auto dat = reinterpret_cast<std::vector<fast_task::task_object*>*>(d);
-            if (!obj->is_released() && !obj->is_ended())
-                dat->push_back(obj);
-        },
-        &collect
-    );
-    return collect;
+    std::vector<fast_task::task_object*> FT_API collect_task_objects() {
+        std::vector<fast_task::task_object*> collect;
+        fast_task::glob.allocators.gba.iterate_all(
+            [](fast_task::task_object* obj, void* d) {
+                auto dat = reinterpret_cast<std::vector<fast_task::task_object*>*>(d);
+                if (!obj->is_released() && !obj->is_ended())
+                    dat->push_back(obj);
+            },
+            &collect
+        );
+        return collect;
+    }
 }

@@ -15,7 +15,7 @@
 #include <system_error>
 #include <unistd.h>
 
-#include <fast_task/internal/futex.hpp>
+#include <fast_task/futex.hpp>
 #include <tasks/core/execution/executors_local.hpp>
 #include <tasks/core/runtime/runtime.hpp>
 #include <tasks/io/io_config.hpp>
@@ -106,37 +106,29 @@ namespace fast_task::io {
     }
 
     namespace {
-        void release_flight_waiter_bit(void* addr, size_t, bool has_remaining) noexcept {
-            auto& st = *reinterpret_cast<std::atomic<uint16_t>*>(addr);
-            if (has_remaining)
-                st.fetch_or(2u, std::memory_order_release);
-            else
-                st.fetch_and(static_cast<uint16_t>(~2u), std::memory_order_release);
-        }
-
-        bool check_not_in_flight(void* addr, void*) noexcept {
+        futex::check_result check_not_in_flight(void* addr, void*) noexcept {
             auto& st = *reinterpret_cast<std::atomic<uint16_t>*>(addr);
             uint16_t cur = st.load(std::memory_order_acquire);
             for (;;) {
                 if ((cur & 1u) == 0)
-                    return true;
+                    return futex::check_result::ready;
                 if ((cur & 2u) != 0)
-                    return false;
+                    return futex::check_result::park;
                 if (st.compare_exchange_weak(
                         cur,
                         static_cast<uint16_t>(cur | 2u),
                         std::memory_order_acq_rel,
                         std::memory_order_acquire
                     ))
-                    return false;
+                    return futex::check_result::park;
             }
         }
     }
 
     void io_request::mark_completed() noexcept {
-        const uint16_t prev = flight_state.fetch_and(static_cast<uint16_t>(~in_flight_bit), std::memory_order_acq_rel);
+        const uint16_t prev = flight_state.exchange(0, std::memory_order_acq_rel);
         if ((prev & waiter_bit) != 0)
-            fast_task::futex::wake_on_address(&flight_state, &release_flight_waiter_bit, SIZE_MAX);
+            fast_task::futex::wake_on_address(&flight_state, SIZE_MAX);
     }
 
     bool io_request::wait_completed_until(fast_task::time_point deadline) noexcept {
@@ -190,11 +182,11 @@ namespace fast_task::io {
 
 #if FT_HAS_IO_URING
                 if (allow_spawn) {
-                    // Defer SQE flush when more ready tasks sit in this worker's local deque so
-                    // multiple concurrent coroutines coalesce into a single io_uring_enter (F-4).
+                    // Defer SQE flush on serving workers so concurrent coroutines coalesce and
+                    // a single suspending op fuses submit+get_events+wait into one io_uring_enter.
                     bool effective_deferred = deferred;
-                    if (!effective_deferred) {
-                        if (auto* loc = get_loc(); loc && loc->is_task_thread && !loc->local_tasks.empty())
+                    if (!effective_deferred && !is_resubmit) {
+                        if (auto* loc = get_loc(); loc && loc->is_task_thread && loc->driver_polling_enabled)
                             effective_deferred = true;
                     }
                     const auto t1 = worker_uring_try_submit(handle, effective_deferred, is_resubmit);
@@ -407,6 +399,7 @@ namespace fast_task::io {
             break;
         case io_op::close:
             req.opcode = detail::operations::close;
+            worker_io::notify_fixed_fd_closed(desc.fd);
             break;
         case io_op::poll_add:
             req.opcode = detail::operations::poll_add;
@@ -458,6 +451,7 @@ namespace fast_task::io {
     void cleanup_fd(int fd) {
         if (fd < 0)
             return;
+        worker_io::notify_fixed_fd_closed(fd);
         if (auto lease = detail::acquire_backend(detail::reactor_context(), false))
             static_cast<detail::linux_io_backend*>(lease.get())->cleanup_fd(fd);
     }

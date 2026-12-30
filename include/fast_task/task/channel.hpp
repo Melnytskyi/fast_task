@@ -8,7 +8,7 @@
 #define FAST_TASK_INCLUDE_TASK_CHANNEL
 
 #include "../clock.hpp"
-#include "../internal/futex.hpp"
+#include "../futex.hpp"
 #include "../native/spin_lock.hpp"
 #include "enter_state.hpp"
 #include "mutex.hpp"
@@ -48,10 +48,9 @@ namespace fast_task {
         detail::bounded_channel_lockfree<T>,
         detail::bounded_channel_blocking<T>>;
 
-    // Automatically selects chunked spin-lock + futex fast path for nothrow-movable &
-    // nothrow-destructible T, or fast_task::mutex blocking fallback otherwise.
+    // Chunked spin-lock + futex unbounded MPMC channel.
     template <class T>
-    using unbounded_channel = detail::unbounded_channel_impl<T, channel_lock_free_eligible_v<T>>;
+    using unbounded_channel = detail::unbounded_channel_impl<T>;
 }
 
 #endif /* FAST_TASK_INCLUDE_TASK_CHANNEL */

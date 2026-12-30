@@ -11,7 +11,7 @@
 #include <vector>
 
 #include <fast_task.hpp>
-#include <fast_task/internal/task_object.hpp>
+#include <tasks/core/task_object.hpp>
 #include <helpers.hpp>
 
 namespace {
@@ -150,17 +150,18 @@ TEST(TaskObjectLockAndWake, LayoutAOffsetsAndControlPacking) {
 
     static_assert(sizeof(task_object) == 128);
     static_assert(alignof(task_object) == 64);
-    static_assert(offsetof(task_object, exdata) == 0);
+    static_assert(offsetof(task_object, fiber_hdr) == 0);
     static_assert(offsetof(task_object, control) == 8);
-    static_assert(offsetof(task_object, tls_data) == 16);
+    static_assert(offsetof(task_object, tls_slot) == 16);
     static_assert(offsetof(task_object, active_timer_node) == 24);
     static_assert(offsetof(task_object, vtable) == 32);
     static_assert(offsetof(task_object, on_start_override) == 40);
     static_assert(offsetof(task_object, link_counter) == 48);
     static_assert(offsetof(task_object, priority) == 52);
-    static_assert(offsetof(task_object, reserved_pad) == 53);
+    static_assert(offsetof(task_object, exec_mode) == 53);
     static_assert(offsetof(task_object, arena_offset_pages) == 54);
-    static_assert(offsetof(task_object, reserved_cl0) == 56);
+    static_assert(offsetof(task_object, context_switch_count) == 56);
+    static_assert(offsetof(task_object, interrupt_count) == 60);
     static_assert(offsetof(task_object, sbo_buffer) == 64);
     static_assert(sizeof(task_object::sbo_buffer) == 64);
     static_assert(task_object::pool_gen_mask == 0x000FFFFFu);

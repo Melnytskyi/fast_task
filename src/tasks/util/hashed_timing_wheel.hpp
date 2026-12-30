@@ -11,7 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <fast_task/native/spin_lock.hpp>
-#include <fast_task/internal/task_object.hpp>
+#include <tasks/core/task_object.hpp>
 #include <fast_task/task.hpp>
 #include <mutex>
 #include <tasks/util/fixed_pool_allocator.hpp>

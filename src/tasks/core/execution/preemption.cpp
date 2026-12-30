@@ -31,9 +31,11 @@ namespace fast_task {
         const task_priority prio = task_obj.get_priority();
         if (prio == task_priority::semi_realtime)
             return;
-        auto& exec = get_execution_data(&task_obj);
-        exec.priority = prio;
-        std::chrono::nanoseconds interval = next_quantum(prio, exec.current_available_quantum);
+        auto* exec = get_fiber_header(&task_obj);
+        if (!exec)
+            return;
+        exec->priority = prio;
+        std::chrono::nanoseconds interval = next_quantum(prio, exec->current_available_quantum);
         if (interval <= std::chrono::nanoseconds::zero())
             return;
         interrupt::itimerval timer;
@@ -74,8 +76,7 @@ namespace fast_task {
             }
 
             ++glob.interrupts;
-            auto curr_task = loc->curr_task;
-            ++get_execution_data(curr_task).interrupt_count;
+            task_data.interrupt_count.fetch_add(1, std::memory_order_relaxed);
             loc->yield_request = true;
             swapCtxFromPreempt();
         } catch (const boost::context::detail::forced_unwind&) {
@@ -96,14 +97,18 @@ namespace fast_task {
         auto* loc = get_loc();
         if (!loc || !loc->curr_task)
             return;
-        get_execution_data(loc->curr_task).interrupt_data = interrupt_unsafe_region::lock_swap(0);
+        if (auto* hdr = get_fiber_header(loc->curr_task))
+            hdr->interrupt_data = interrupt_unsafe_region::lock_swap(0);
+        else
+            interrupt_unsafe_region::lock_swap(0);
     }
 
     void restore_interrupt_data() {
         auto* loc = get_loc();
         if (!loc || !loc->curr_task)
             return;
-        interrupt_unsafe_region::lock_swap(get_execution_data(loc->curr_task).interrupt_data);
+        if (auto* hdr = get_fiber_header(loc->curr_task))
+            interrupt_unsafe_region::lock_swap(hdr->interrupt_data);
     }
 
     void flush_interrupt_data() {

@@ -9,465 +9,104 @@
 
 #include "../mutex.hpp"
 #include "../../clock.hpp"
-#include "../../internal/futex.hpp"
+#include "../../futex.hpp"
 #include "../../native/spin_lock.hpp"
 #include "../enter_state.hpp"
 #include "../task.hpp"
+#include "coro_enter_awaiter.hpp"
 namespace fast_task {
     namespace detail {
         inline constexpr uint64_t channel_closed_bit = 1ull << 0;
         inline constexpr uint64_t channel_has_waiter_bit = 1ull << 1;
 
-        inline void channel_release_waiter_bit(void* addr, size_t, bool has_remaining) noexcept {
-            auto& bits = *reinterpret_cast<std::atomic<uint64_t>*>(addr);
-            if (has_remaining)
-                bits.fetch_or(channel_has_waiter_bit, std::memory_order_release);
-            else
-                bits.fetch_and(~channel_has_waiter_bit, std::memory_order_release);
-        }
-
 #if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)
-        template <class Channel, class T>
-        struct channel_send_awaiter {
-            enter_state state;
+        template <class Channel, class T, bool Timed>
+        struct channel_send_policy {
+            static constexpr bool timed = Timed;
             Channel& ch;
             T value;
-            task task_obj{};
-            std::coroutine_handle<> foreign_h{};
-            coro_resume_hook_token hook_tok{};
-            std::exception_ptr ex{};
-            bool done = false;
+            fast_task::time_point deadline{};
             bool result = false;
 
-            bool try_resolve() noexcept {
-                try {
-                    if (ch.try_send(std::move(value))) {
-                        done = true;
-                        result = true;
-                        return true;
-                    }
-                    if (ch.is_closed()) {
-                        done = true;
-                        result = false;
-                        return true;
-                    }
-                    return false;
-                } catch (...) {
-                    ex = std::current_exception();
-                    done = true;
-                    result = false;
-                    return true;
-                }
-            }
+            channel_send_policy(Channel& c, T&& v, fast_task::time_point dl = {}) noexcept(std::is_nothrow_move_constructible_v<T>)
+                : ch(c), value(std::move(v)), deadline(dl) {}
 
-            static bool on_wake(void* ctx) noexcept {
-                auto* self = static_cast<channel_send_awaiter*>(ctx);
-                self->state.release();
-                for (;;) {
-                    if (self->try_resolve()) {
-                        self->hook_tok = {};
-                        return true;
-                    }
-                    if (!self->ch.enter_send(self->task_obj, self->state))
-                        return false;
-                    self->state.release();
-                }
-            }
-
-            static void foreign_on_start(void* ctx) {
-                auto* self = static_cast<channel_send_awaiter*>(ctx);
-                auto handle = self->foreign_h;
-                task keep = std::move(self->task_obj);
-                keep.end_dummy([](void*) {});
-                handle.resume();
-            }
-
-            bool await_ready() {
+            bool try_resolve(bool timed_out_flag) {
                 if (ch.try_send(std::move(value))) {
-                    done = true;
                     result = true;
                     return true;
                 }
                 if (ch.is_closed()) {
-                    done = true;
                     result = false;
                     return true;
                 }
-                return false;
-            }
-
-            template <class Promise>
-            bool await_suspend(std::coroutine_handle<Promise> h) {
-                if constexpr (std::derived_from<Promise, task_promise_base>) {
-                    task_obj = h.promise().task_object;
-                } else {
-                    foreign_h = h;
-                    static task_vtable vt = {
-                        nullptr,
-                        nullptr,
-                        &foreign_on_start,
-                        nullptr,
-                        nullptr,
-                        false
-                    };
-                    task_obj = task(this, &vt, true, true);
-                }
-                hook_tok = install_coro_resume_hook(task_obj, &on_wake, this);
-                for (;;) {
-                    if (try_resolve()) {
-                        uninstall_coro_resume_hook(task_obj, hook_tok);
-                        hook_tok = {};
-                        return false;
-                    }
-                    if (!ch.enter_send(task_obj, state))
-                        return true;
-                    state.release();
-                }
-            }
-
-            bool await_resume() {
-                state.release();
-                if (ex)
-                    std::rethrow_exception(ex);
-                return result;
-            }
-        };
-
-        template <class Channel, class T>
-        struct channel_send_until_awaiter {
-            enter_state state;
-            Channel& ch;
-            T value;
-            fast_task::time_point deadline;
-            task task_obj;
-            std::coroutine_handle<> foreign_h{};
-            coro_resume_hook_token hook_tok{};
-            std::exception_ptr ex{};
-            bool done = false;
-            bool result = false;
-
-            bool try_resolve(bool timed_out_flag) noexcept {
-                try {
-                    if (ch.try_send(std::move(value))) {
-                        done = true;
-                        result = true;
-                        return true;
-                    }
-                    if (timed_out_flag || ch.is_closed() || fast_task::is_no_deadline(deadline) || fast_task::clock::now() >= deadline) {
-                        done = true;
-                        result = false;
-                        return true;
-                    }
-                    return false;
-                } catch (...) {
-                    ex = std::current_exception();
-                    done = true;
-                    result = false;
-                    return true;
-                }
-            }
-
-            static bool on_wake(void* ctx) noexcept {
-                auto* self = static_cast<channel_send_until_awaiter*>(ctx);
-                self->state.release();
-                bool timed_out = self->task_obj.has_wait_timed_out();
-                for (;;) {
-                    if (self->try_resolve(timed_out)) {
-                        self->hook_tok = {};
-                        return true;
-                    }
-                    self->task_obj.reset_awake();
-                    if (!self->ch.enter_send_until(self->task_obj, self->state, self->deadline))
-                        return false;
-                    self->state.release();
-                    timed_out = self->task_obj.has_wait_timed_out();
-                }
-            }
-
-            static void foreign_on_start(void* ctx) {
-                auto* self = static_cast<channel_send_until_awaiter*>(ctx);
-                auto handle = self->foreign_h;
-                task keep = std::move(self->task_obj);
-                keep.end_dummy([](void*) {});
-                handle.resume();
-            }
-
-            bool await_ready() {
-                if (ch.try_send(std::move(value))) {
-                    done = true;
-                    result = true;
-                    return true;
-                }
-                if (ch.is_closed() || fast_task::is_no_deadline(deadline) || fast_task::clock::now() >= deadline) {
-                    done = true;
-                    result = false;
-                    return true;
-                }
-                return false;
-            }
-
-            template <class Promise>
-            bool await_suspend(std::coroutine_handle<Promise> h) {
-                if constexpr (std::derived_from<Promise, task_promise_base>) {
-                    task_obj = h.promise().task_object;
-                } else {
-                    foreign_h = h;
-                    static task_vtable vt = {
-                        nullptr,
-                        nullptr,
-                        &foreign_on_start,
-                        nullptr,
-                        nullptr,
-                        false
-                    };
-                    task_obj = task(this, &vt, true, true);
-                }
-                hook_tok = install_coro_resume_hook(task_obj, &on_wake, this);
-                bool timed_out = false;
-                for (;;) {
-                    if (try_resolve(timed_out)) {
-                        uninstall_coro_resume_hook(task_obj, hook_tok);
-                        hook_tok = {};
-                        return false;
-                    }
-                    task_obj.reset_awake();
-                    if (!ch.enter_send_until(task_obj, state, deadline))
-                        return true;
-                    state.release();
-                    timed_out = task_obj.has_wait_timed_out();
-                }
-            }
-
-            bool await_resume() {
-                state.release();
-                if (ex)
-                    std::rethrow_exception(ex);
-                return result;
-            }
-        };
-
-        template <class Channel, class T>
-        struct channel_recv_awaiter {
-            enter_state state;
-            Channel& ch;
-            std::optional<T> result{};
-            task task_obj{};
-            std::coroutine_handle<> foreign_h{};
-            coro_resume_hook_token hook_tok{};
-            std::exception_ptr ex{};
-            bool done = false;
-
-            bool try_resolve() noexcept {
-                try {
-                    result = ch.try_recv();
-                    if (result.has_value()) {
-                        done = true;
-                        return true;
-                    }
-                    if (ch.is_closed()) {
-                        result = ch.try_recv();
-                        done = true;
-                        return true;
-                    }
-                    return false;
-                } catch (...) {
-                    ex = std::current_exception();
-                    done = true;
-                    return true;
-                }
-            }
-
-            static bool on_wake(void* ctx) noexcept {
-                auto* self = static_cast<channel_recv_awaiter*>(ctx);
-                self->state.release();
-                for (;;) {
-                    if (self->try_resolve()) {
-                        self->hook_tok = {};
-                        return true;
-                    }
-                    if (!self->ch.enter_recv(self->task_obj, self->state))
-                        return false;
-                    self->state.release();
-                }
-            }
-
-            static void foreign_on_start(void* ctx) {
-                auto* self = static_cast<channel_recv_awaiter*>(ctx);
-                auto handle = self->foreign_h;
-                task keep = std::move(self->task_obj);
-                keep.end_dummy([](void*) {});
-                handle.resume();
-            }
-
-            bool await_ready() {
-                result = ch.try_recv();
-                if (result.has_value()) {
-                    done = true;
-                    return true;
-                }
-                if (ch.is_closed()) {
-                    result = ch.try_recv();
-                    done = true;
-                    return true;
-                }
-                return false;
-            }
-
-            template <class Promise>
-            bool await_suspend(std::coroutine_handle<Promise> h) {
-                if constexpr (std::derived_from<Promise, task_promise_base>) {
-                    task_obj = h.promise().task_object;
-                } else {
-                    foreign_h = h;
-                    static task_vtable vt = {
-                        nullptr,
-                        nullptr,
-                        &foreign_on_start,
-                        nullptr,
-                        nullptr,
-                        false
-                    };
-                    task_obj = task(this, &vt, true, true);
-                }
-                hook_tok = install_coro_resume_hook(task_obj, &on_wake, this);
-                for (;;) {
-                    if (try_resolve()) {
-                        uninstall_coro_resume_hook(task_obj, hook_tok);
-                        hook_tok = {};
-                        return false;
-                    }
-                    if (!ch.enter_recv(task_obj, state))
-                        return true;
-                    state.release();
-                }
-            }
-
-            std::optional<T> await_resume() {
-                state.release();
-                if (ex)
-                    std::rethrow_exception(ex);
-                return std::move(result);
-            }
-        };
-
-        template <class Channel, class T>
-        struct channel_recv_until_awaiter {
-            enter_state state;
-            Channel& ch;
-            fast_task::time_point deadline;
-            task task_obj;
-            std::optional<T> result{};
-            std::coroutine_handle<> foreign_h{};
-            coro_resume_hook_token hook_tok{};
-            std::exception_ptr ex{};
-            bool done = false;
-
-            bool try_resolve(bool timed_out_flag) noexcept {
-                try {
-                    result = ch.try_recv();
-                    if (result.has_value()) {
-                        done = true;
-                        return true;
-                    }
-                    if (ch.is_closed()) {
-                        result = ch.try_recv();
-                        done = true;
-                        return true;
-                    }
+                if constexpr (Timed) {
                     if (timed_out_flag || fast_task::is_no_deadline(deadline) || fast_task::clock::now() >= deadline) {
-                        done = true;
+                        result = false;
                         return true;
                     }
-                    return false;
-                } catch (...) {
-                    ex = std::current_exception();
-                    done = true;
-                    return true;
-                }
-            }
-
-            static bool on_wake(void* ctx) noexcept {
-                auto* self = static_cast<channel_recv_until_awaiter*>(ctx);
-                self->state.release();
-                bool timed_out = self->task_obj.has_wait_timed_out();
-                for (;;) {
-                    if (self->try_resolve(timed_out)) {
-                        self->hook_tok = {};
-                        return true;
-                    }
-                    self->task_obj.reset_awake();
-                    if (!self->ch.enter_recv_until(self->task_obj, self->state, self->deadline))
-                        return false;
-                    self->state.release();
-                    timed_out = self->task_obj.has_wait_timed_out();
-                }
-            }
-
-            static void foreign_on_start(void* ctx) {
-                auto* self = static_cast<channel_recv_until_awaiter*>(ctx);
-                auto handle = self->foreign_h;
-                task keep = std::move(self->task_obj);
-                keep.end_dummy([](void*) {});
-                handle.resume();
-            }
-
-            bool await_ready() {
-                result = ch.try_recv();
-                if (result.has_value()) {
-                    done = true;
-                    return true;
-                }
-                if (ch.is_closed()) {
-                    result = ch.try_recv();
-                    done = true;
-                    return true;
-                }
-                if (fast_task::is_no_deadline(deadline) || fast_task::clock::now() >= deadline) {
-                    done = true;
-                    return true;
                 }
                 return false;
             }
 
-            template <class Promise>
-            bool await_suspend(std::coroutine_handle<Promise> h) {
-                if constexpr (std::derived_from<Promise, task_promise_base>) {
-                    task_obj = h.promise().task_object;
-                } else {
-                    foreign_h = h;
-                    static task_vtable vt = {
-                        nullptr,
-                        nullptr,
-                        &foreign_on_start,
-                        nullptr,
-                        nullptr,
-                        false
-                    };
-                    task_obj = task(this, &vt, true, true);
-                }
-                hook_tok = install_coro_resume_hook(task_obj, &on_wake, this);
-                bool timed_out = false;
-                for (;;) {
-                    if (try_resolve(timed_out)) {
-                        uninstall_coro_resume_hook(task_obj, hook_tok);
-                        hook_tok = {};
-                        return false;
-                    }
-                    task_obj.reset_awake();
-                    if (!ch.enter_recv_until(task_obj, state, deadline))
-                        return true;
-                    state.release();
-                    timed_out = task_obj.has_wait_timed_out();
-                }
+            bool enter(const task& t, enter_state& st, enter_state& timer_st) requires Timed {
+                return ch.enter_send_until(t, st, timer_st, deadline);
             }
 
-            std::optional<T> await_resume() {
-                state.release();
-                if (ex)
-                    std::rethrow_exception(ex);
-                return std::move(result);
+            bool enter(const task& t, enter_state& st) requires (!Timed) {
+                return ch.enter_send(t, st);
             }
+
+            bool take_result() const noexcept { return result; }
         };
+
+        template <class Channel, class T, bool Timed>
+        struct channel_recv_policy {
+            static constexpr bool timed = Timed;
+            Channel& ch;
+            fast_task::time_point deadline{};
+            std::optional<T> result{};
+
+            explicit channel_recv_policy(Channel& c, fast_task::time_point dl = {}) noexcept
+                : ch(c), deadline(dl) {}
+
+            bool try_resolve(bool timed_out_flag) {
+                result = ch.try_recv();
+                if (result.has_value())
+                    return true;
+                if (ch.is_closed()) {
+                    result = ch.try_recv();
+                    return true;
+                }
+                if constexpr (Timed) {
+                    if (timed_out_flag || fast_task::is_no_deadline(deadline) || fast_task::clock::now() >= deadline)
+                        return true;
+                }
+                return false;
+            }
+
+            bool enter(const task& t, enter_state& st, enter_state& timer_st) requires Timed {
+                return ch.enter_recv_until(t, st, timer_st, deadline);
+            }
+
+            bool enter(const task& t, enter_state& st) requires (!Timed) {
+                return ch.enter_recv(t, st);
+            }
+
+            std::optional<T> take_result() noexcept { return std::move(result); }
+        };
+
+        template <class Channel, class T>
+        using channel_send_awaiter = coro_enter_awaiter<channel_send_policy<Channel, T, false>>;
+
+        template <class Channel, class T>
+        using channel_send_until_awaiter = coro_enter_awaiter<channel_send_policy<Channel, T, true>>;
+
+        template <class Channel, class T>
+        using channel_recv_awaiter = coro_enter_awaiter<channel_recv_policy<Channel, T, false>>;
+
+        template <class Channel, class T>
+        using channel_recv_until_awaiter = coro_enter_awaiter<channel_recv_policy<Channel, T, true>>;
 #endif
 
         // =========================================================================
@@ -490,7 +129,7 @@ namespace fast_task {
                 if (self().try_send(value))
                     return true;
                 while (!self().is_closed()) {
-                    futex::wait_on_address(&self().send_futex_.bits, &Derived::check_send_ready);
+                    futex::wait_on_address(&self().send_futex_.bits, &Derived::check_send_ready, &self());
                     if (self().try_send(value))
                         return true;
                 }
@@ -501,7 +140,7 @@ namespace fast_task {
                 if (self().try_send(std::move(value)))
                     return true;
                 while (!self().is_closed()) {
-                    futex::wait_on_address(&self().send_futex_.bits, &Derived::check_send_ready);
+                    futex::wait_on_address(&self().send_futex_.bits, &Derived::check_send_ready, &self());
                     if (self().try_send(std::move(value)))
                         return true;
                 }
@@ -512,7 +151,7 @@ namespace fast_task {
                 if (self().try_send(std::move(value)))
                     return true;
                 while (!self().is_closed()) {
-                    if (!futex::wait_on_address_until(&self().send_futex_.bits, &Derived::check_send_ready, time_point))
+                    if (!futex::wait_on_address_until(&self().send_futex_.bits, &Derived::check_send_ready, time_point, &self()))
                         return self().try_send(std::move(value));
                     if (self().try_send(std::move(value)))
                         return true;
@@ -531,7 +170,7 @@ namespace fast_task {
                 for (;;) {
                     if (self().is_closed())
                         return self().try_recv();
-                    futex::wait_on_address(&self().recv_futex_.bits, &Derived::check_recv_ready);
+                    futex::wait_on_address(&self().recv_futex_.bits, &Derived::check_recv_ready, &self());
                     if (auto v = self().try_recv())
                         return v;
                     if (self().is_closed())
@@ -545,7 +184,7 @@ namespace fast_task {
                 for (;;) {
                     if (self().is_closed())
                         return self().try_recv();
-                    if (!futex::wait_on_address_until(&self().recv_futex_.bits, &Derived::check_recv_ready, time_point))
+                    if (!futex::wait_on_address_until(&self().recv_futex_.bits, &Derived::check_recv_ready, time_point, &self()))
                         return self().try_recv();
                     if (auto v = self().try_recv())
                         return v;
@@ -561,11 +200,11 @@ namespace fast_task {
 
 #if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)
             [[nodiscard]] auto async_send(T value) {
-                return channel_send_awaiter<Derived, T>{{}, self(), std::move(value)};
+                return channel_send_awaiter<Derived, T>(self(), std::move(value));
             }
 
             [[nodiscard]] auto async_send_until(T value, fast_task::time_point time_point) {
-                return channel_send_until_awaiter<Derived, T>{{}, self(), std::move(value), time_point, {}};
+                return channel_send_until_awaiter<Derived, T>(self(), std::move(value), time_point);
             }
 
             template <class Rep, class Period>
@@ -574,11 +213,11 @@ namespace fast_task {
             }
 
             [[nodiscard]] auto async_recv() {
-                return channel_recv_awaiter<Derived, T>{{}, self()};
+                return channel_recv_awaiter<Derived, T>(self());
             }
 
             [[nodiscard]] auto async_recv_until(fast_task::time_point time_point) {
-                return channel_recv_until_awaiter<Derived, T>{{}, self(), time_point, {}};
+                return channel_recv_until_awaiter<Derived, T>(self(), time_point);
             }
 
             template <class Rep, class Period>
@@ -649,30 +288,32 @@ namespace fast_task {
                 }
             }
 
-            static bool check_recv_ready(void* addr, void*) noexcept {
-                auto* fw = reinterpret_cast<futex_word*>(addr);
-                uint64_t prev = fw->bits.fetch_or(channel_has_waiter_bit, std::memory_order_seq_cst);
+            static futex::check_result check_recv_ready(void* addr, void* user_data) noexcept {
+                auto& bits = *reinterpret_cast<std::atomic<uint64_t>*>(addr);
+                auto* self = static_cast<bounded_channel_lockfree*>(user_data);
+                uint64_t prev = bits.fetch_or(channel_has_waiter_bit, std::memory_order_seq_cst);
                 if ((prev & channel_closed_bit) != 0)
-                    return true;
-                return fw->owner->has_ready_item();
+                    return futex::check_result::ready;
+                return self->has_ready_item() ? futex::check_result::ready : futex::check_result::park;
             }
 
-            static bool check_send_ready(void* addr, void*) noexcept {
-                auto* fw = reinterpret_cast<futex_word*>(addr);
-                uint64_t prev = fw->bits.fetch_or(channel_has_waiter_bit, std::memory_order_seq_cst);
+            static futex::check_result check_send_ready(void* addr, void* user_data) noexcept {
+                auto& bits = *reinterpret_cast<std::atomic<uint64_t>*>(addr);
+                auto* self = static_cast<bounded_channel_lockfree*>(user_data);
+                uint64_t prev = bits.fetch_or(channel_has_waiter_bit, std::memory_order_seq_cst);
                 if ((prev & channel_closed_bit) != 0)
-                    return true;
-                return fw->owner->has_free_slot();
+                    return futex::check_result::ready;
+                return self->has_free_slot() ? futex::check_result::ready : futex::check_result::park;
             }
 
             void wake_one_receiver() noexcept {
                 if ((recv_futex_.bits.load(std::memory_order_seq_cst) & channel_has_waiter_bit) != 0)
-                    futex::wake_on_address(&recv_futex_.bits, channel_release_waiter_bit, 1);
+                    futex::wake_on_address(&recv_futex_.bits, 1);
             }
 
             void wake_one_sender() noexcept {
                 if ((send_futex_.bits.load(std::memory_order_seq_cst) & channel_has_waiter_bit) != 0)
-                    futex::wake_on_address(&send_futex_.bits, channel_release_waiter_bit, 1);
+                    futex::wake_on_address(&send_futex_.bits, 1);
             }
 
             template <class... Args>
@@ -728,10 +369,12 @@ namespace fast_task {
             }
 
             void close() noexcept {
-                recv_futex_.bits.fetch_or(channel_closed_bit, std::memory_order_seq_cst);
-                send_futex_.bits.fetch_or(channel_closed_bit, std::memory_order_seq_cst);
-                futex::wake_on_address(&recv_futex_.bits, channel_release_waiter_bit, SIZE_MAX);
-                futex::wake_on_address(&send_futex_.bits, channel_release_waiter_bit, SIZE_MAX);
+                const uint64_t rprev = recv_futex_.bits.exchange(channel_closed_bit, std::memory_order_seq_cst);
+                const uint64_t sprev = send_futex_.bits.exchange(channel_closed_bit, std::memory_order_seq_cst);
+                if ((rprev & channel_has_waiter_bit) != 0)
+                    futex::wake_on_address(&recv_futex_.bits, SIZE_MAX);
+                if ((sprev & channel_has_waiter_bit) != 0)
+                    futex::wake_on_address(&send_futex_.bits, SIZE_MAX);
             }
 
             bool is_closed() const noexcept {
@@ -796,25 +439,25 @@ namespace fast_task {
             bool enter_send(const task& t, enter_state& state) {
                 if (has_free_slot() || is_closed())
                     return true;
-                return futex::enter_wait_on_address(t, &send_futex_.bits, &check_send_ready, state);
+                return futex::enter_wait_on_address(t, &send_futex_.bits, &check_send_ready, state, this) != futex::enter_result::parked;
             }
 
-            bool enter_send_until(const task& t, enter_state& state, fast_task::time_point time_point) {
+            bool enter_send_until(const task& t, enter_state& state, enter_state& timer_state, fast_task::time_point time_point) {
                 if (has_free_slot() || is_closed())
                     return true;
-                return futex::enter_wait_on_address_until(t, &send_futex_.bits, &check_send_ready, state, time_point);
+                return futex::enter_wait_on_address_until(t, &send_futex_.bits, &check_send_ready, state, timer_state, time_point, this) != futex::enter_result::parked;
             }
 
             bool enter_recv(const task& t, enter_state& state) {
                 if (has_ready_item() || is_closed())
                     return true;
-                return futex::enter_wait_on_address(t, &recv_futex_.bits, &check_recv_ready, state);
+                return futex::enter_wait_on_address(t, &recv_futex_.bits, &check_recv_ready, state, this) != futex::enter_result::parked;
             }
 
-            bool enter_recv_until(const task& t, enter_state& state, fast_task::time_point time_point) {
+            bool enter_recv_until(const task& t, enter_state& state, enter_state& timer_state, fast_task::time_point time_point) {
                 if (has_ready_item() || is_closed())
                     return true;
-                return futex::enter_wait_on_address_until(t, &recv_futex_.bits, &check_recv_ready, state, time_point);
+                return futex::enter_wait_on_address_until(t, &recv_futex_.bits, &check_recv_ready, state, timer_state, time_point, this) != futex::enter_result::parked;
             }
         };
 
@@ -843,28 +486,30 @@ namespace fast_task {
                 return (recv_futex_.bits.load(std::memory_order_acquire) & channel_closed_bit) != 0;
             }
 
-            static bool check_recv_ready(void* addr, void*) noexcept {
-                auto* fw = reinterpret_cast<futex_word*>(addr);
-                fw->bits.fetch_or(channel_has_waiter_bit, std::memory_order_seq_cst);
-                fast_task::lock_guard<fast_task::native::spin_lock> guard(fw->owner->mut_);
-                return fw->owner->count_ > 0 || fw->owner->closed_locked();
+            static futex::check_result check_recv_ready(void* addr, void* user_data) noexcept {
+                auto& bits = *reinterpret_cast<std::atomic<uint64_t>*>(addr);
+                auto* self = static_cast<bounded_channel_blocking*>(user_data);
+                bits.fetch_or(channel_has_waiter_bit, std::memory_order_seq_cst);
+                fast_task::lock_guard<fast_task::native::spin_lock> guard(self->mut_);
+                return (self->count_ > 0 || self->closed_locked()) ? futex::check_result::ready : futex::check_result::park;
             }
 
-            static bool check_send_ready(void* addr, void*) noexcept {
-                auto* fw = reinterpret_cast<futex_word*>(addr);
-                fw->bits.fetch_or(channel_has_waiter_bit, std::memory_order_seq_cst);
-                fast_task::lock_guard<fast_task::native::spin_lock> guard(fw->owner->mut_);
-                return fw->owner->count_ < fw->owner->capacity_ || fw->owner->closed_locked();
+            static futex::check_result check_send_ready(void* addr, void* user_data) noexcept {
+                auto& bits = *reinterpret_cast<std::atomic<uint64_t>*>(addr);
+                auto* self = static_cast<bounded_channel_blocking*>(user_data);
+                bits.fetch_or(channel_has_waiter_bit, std::memory_order_seq_cst);
+                fast_task::lock_guard<fast_task::native::spin_lock> guard(self->mut_);
+                return (self->count_ < self->capacity_ || self->closed_locked()) ? futex::check_result::ready : futex::check_result::park;
             }
 
             void wake_one_receiver() noexcept {
                 if ((recv_futex_.bits.load(std::memory_order_seq_cst) & channel_has_waiter_bit) != 0)
-                    futex::wake_on_address(&recv_futex_.bits, channel_release_waiter_bit, 1);
+                    futex::wake_on_address(&recv_futex_.bits, 1);
             }
 
             void wake_one_sender() noexcept {
                 if ((send_futex_.bits.load(std::memory_order_seq_cst) & channel_has_waiter_bit) != 0)
-                    futex::wake_on_address(&send_futex_.bits, channel_release_waiter_bit, 1);
+                    futex::wake_on_address(&send_futex_.bits, 1);
             }
 
         public:
@@ -888,13 +533,17 @@ namespace fast_task {
             }
 
             void close() {
+                uint64_t rprev = 0;
+                uint64_t sprev = 0;
                 {
                     fast_task::lock_guard<fast_task::native::spin_lock> guard(mut_);
-                    recv_futex_.bits.fetch_or(channel_closed_bit, std::memory_order_seq_cst);
-                    send_futex_.bits.fetch_or(channel_closed_bit, std::memory_order_seq_cst);
+                    rprev = recv_futex_.bits.exchange(channel_closed_bit, std::memory_order_seq_cst);
+                    sprev = send_futex_.bits.exchange(channel_closed_bit, std::memory_order_seq_cst);
                 }
-                futex::wake_on_address(&recv_futex_.bits, channel_release_waiter_bit, SIZE_MAX);
-                futex::wake_on_address(&send_futex_.bits, channel_release_waiter_bit, SIZE_MAX);
+                if ((rprev & channel_has_waiter_bit) != 0)
+                    futex::wake_on_address(&recv_futex_.bits, SIZE_MAX);
+                if ((sprev & channel_has_waiter_bit) != 0)
+                    futex::wake_on_address(&send_futex_.bits, SIZE_MAX);
             }
 
             bool is_closed() const noexcept {
@@ -953,19 +602,19 @@ namespace fast_task {
             }
 
             bool enter_send(const task& t, enter_state& state) {
-                return futex::enter_wait_on_address(t, &send_futex_.bits, &check_send_ready, state);
+                return futex::enter_wait_on_address(t, &send_futex_.bits, &check_send_ready, state, this) != futex::enter_result::parked;
             }
 
-            bool enter_send_until(const task& t, enter_state& state, fast_task::time_point time_point) {
-                return futex::enter_wait_on_address_until(t, &send_futex_.bits, &check_send_ready, state, time_point);
+            bool enter_send_until(const task& t, enter_state& state, enter_state& timer_state, fast_task::time_point time_point) {
+                return futex::enter_wait_on_address_until(t, &send_futex_.bits, &check_send_ready, state, timer_state, time_point, this) != futex::enter_result::parked;
             }
 
             bool enter_recv(const task& t, enter_state& state) {
-                return futex::enter_wait_on_address(t, &recv_futex_.bits, &check_recv_ready, state);
+                return futex::enter_wait_on_address(t, &recv_futex_.bits, &check_recv_ready, state, this) != futex::enter_result::parked;
             }
 
-            bool enter_recv_until(const task& t, enter_state& state, fast_task::time_point time_point) {
-                return futex::enter_wait_on_address_until(t, &recv_futex_.bits, &check_recv_ready, state, time_point);
+            bool enter_recv_until(const task& t, enter_state& state, enter_state& timer_state, fast_task::time_point time_point) {
+                return futex::enter_wait_on_address_until(t, &recv_futex_.bits, &check_recv_ready, state, timer_state, time_point, this) != futex::enter_result::parked;
             }
         };
 
@@ -975,7 +624,7 @@ namespace fast_task {
         // futex bucket lock without risking deadlock/illegal swapCtx).
         // + futex parking on empty + enter_recv for foreign coroutines.
         // =========================================================================
-        template <class T, bool FastSpin>
+        template <class T>
         class unbounded_channel_impl {
             inline static constexpr size_t block_size = 64;
 
@@ -1024,22 +673,22 @@ namespace fast_task {
                 }
             }
 
-            static bool check_recv_ready(void* addr, void*) noexcept {
-                auto* fw = reinterpret_cast<futex_word*>(addr);
-                uint64_t prev = fw->bits.fetch_or(channel_has_waiter_bit, std::memory_order_seq_cst);
+            static futex::check_result check_recv_ready(void* addr, void* user_data) noexcept {
+                auto& bits = *reinterpret_cast<std::atomic<uint64_t>*>(addr);
+                auto* self = static_cast<unbounded_channel_impl*>(user_data);
+                uint64_t prev = bits.fetch_or(channel_has_waiter_bit, std::memory_order_seq_cst);
                 if ((prev & channel_closed_bit) != 0)
-                    return true;
-                return fw->owner->count_.load(std::memory_order_seq_cst) != 0;
+                    return futex::check_result::ready;
+                return self->count_.load(std::memory_order_seq_cst) != 0 ? futex::check_result::ready : futex::check_result::park;
             }
 
             void wake_one_receiver() noexcept {
                 if ((recv_futex_.bits.load(std::memory_order_seq_cst) & channel_has_waiter_bit) != 0)
-                    futex::wake_on_address(&recv_futex_.bits, channel_release_waiter_bit, 1);
+                    futex::wake_on_address(&recv_futex_.bits, 1);
             }
 
         public:
             static constexpr bool is_lock_free = false;
-            static constexpr bool uses_fast_spin = FastSpin;
 
             unbounded_channel_impl() {
                 recv_futex_.owner = this;
@@ -1063,11 +712,13 @@ namespace fast_task {
             }
 
             void close() {
+                uint64_t rprev = 0;
                 {
                     fast_task::lock_guard<lock_t> guard(lock_);
-                    recv_futex_.bits.fetch_or(channel_closed_bit, std::memory_order_seq_cst);
+                    rprev = recv_futex_.bits.exchange(channel_closed_bit, std::memory_order_seq_cst);
                 }
-                futex::wake_on_address(&recv_futex_.bits, channel_release_waiter_bit, SIZE_MAX);
+                if ((rprev & channel_has_waiter_bit) != 0)
+                    futex::wake_on_address(&recv_futex_.bits, SIZE_MAX);
             }
 
             bool is_closed() const noexcept {
@@ -1150,7 +801,7 @@ namespace fast_task {
                 for (;;) {
                     if (is_closed())
                         return try_recv();
-                    futex::wait_on_address(&recv_futex_.bits, &check_recv_ready);
+                    futex::wait_on_address(&recv_futex_.bits, &check_recv_ready, this);
                     if (auto v = try_recv())
                         return v;
                     if (is_closed())
@@ -1164,7 +815,7 @@ namespace fast_task {
                 for (;;) {
                     if (is_closed())
                         return try_recv();
-                    if (!futex::wait_on_address_until(&recv_futex_.bits, &check_recv_ready, time_point))
+                    if (!futex::wait_on_address_until(&recv_futex_.bits, &check_recv_ready, time_point, this))
                         return try_recv();
                     if (auto v = try_recv())
                         return v;
@@ -1182,22 +833,22 @@ namespace fast_task {
             bool enter_recv(const task& t, enter_state& state) {
                 if (count_.load(std::memory_order_acquire) != 0 || is_closed())
                     return true;
-                return futex::enter_wait_on_address(t, &recv_futex_.bits, &check_recv_ready, state);
+                return futex::enter_wait_on_address(t, &recv_futex_.bits, &check_recv_ready, state, this) != futex::enter_result::parked;
             }
 
-            bool enter_recv_until(const task& t, enter_state& state, fast_task::time_point time_point) {
+            bool enter_recv_until(const task& t, enter_state& state, enter_state& timer_state, fast_task::time_point time_point) {
                 if (count_.load(std::memory_order_acquire) != 0 || is_closed())
                     return true;
-                return futex::enter_wait_on_address_until(t, &recv_futex_.bits, &check_recv_ready, state, time_point);
+                return futex::enter_wait_on_address_until(t, &recv_futex_.bits, &check_recv_ready, state, timer_state, time_point, this) != futex::enter_result::parked;
             }
 
 #if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)
             [[nodiscard]] auto async_recv() {
-                return channel_recv_awaiter<unbounded_channel_impl, T>{{}, *this};
+                return channel_recv_awaiter<unbounded_channel_impl, T>(*this);
             }
 
             [[nodiscard]] auto async_recv_until(fast_task::time_point time_point) {
-                return channel_recv_until_awaiter<unbounded_channel_impl, T>{{}, *this, time_point, {}};
+                return channel_recv_until_awaiter<unbounded_channel_impl, T>(*this, time_point);
             }
 
             template <class Rep, class Period>

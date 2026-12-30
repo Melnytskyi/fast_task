@@ -92,10 +92,30 @@ namespace fast_task {
                 this_task::sleep_until(target);
         }
 
-#if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)
+#if FT_HAS_CXX20
+    private:
+        struct tick_awaiter {
+            enter_state state{};
+            ticker& self;
+            fast_task::time_point target{};
+
+            bool await_ready() noexcept {
+                target = self.advance_deadline();
+                return target <= fast_task::clock::now();
+            }
+
+            template <class Promise>
+            bool await_suspend(std::coroutine_handle<Promise> h) {
+                (void)detail::await_task_for(h);
+                return !this_task::enter_sleep_until(state, target);
+            }
+
+            void await_resume() noexcept {}
+        };
+
+    public:
         [[nodiscard]] auto async_tick() {
-            const auto target = advance_deadline();
-            return this_task::async_sleep_until(target);
+            return tick_awaiter{{}, *this};
         }
 #endif
     };

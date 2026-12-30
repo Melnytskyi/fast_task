@@ -19,7 +19,11 @@
 namespace fast_task::file {
     // Drop-in std::iostream adapter for stackful tasks backed by fast_task::file::file_handle.
     namespace detail {
-        inline open_mode to_open_mode(std::ios_base::openmode mode) {
+        // Wrapped in a class template so MSVC DLL builds defer vtable/symbol generation
+        // to each consumer TU instead of exporting std::iostream / std::streambuf subclasses.
+        template <bool _mock>
+        struct force_static_iofstream {
+            inline static open_mode to_open_mode(std::ios_base::openmode mode) {
             if ((mode & std::ios_base::in) && (mode & std::ios_base::out)) {
                 return open_mode::read_write;
             } else if (mode & std::ios_base::app) {
@@ -33,7 +37,7 @@ namespace fast_task::file {
             }
         }
 
-        inline on_open_action to_open_action(std::ios_base::openmode mode) {
+        inline static on_open_action to_open_action(std::ios_base::openmode mode) {
 #ifdef _MSC_VER
             if ((mode & std::ios_base::trunc) && (mode & std::ios_base::_Nocreate)) {
                 return on_open_action::truncate_exists;
@@ -55,7 +59,7 @@ namespace fast_task::file {
         }
 
 #ifdef _WIN32
-        inline share_mode to_protection_mode(std::ios_base::openmode op_mod, int mode) {
+        inline static share_mode to_protection_mode(std::ios_base::openmode op_mod, int mode) {
             share_mode protection_mode;
             if (mode & _SH_DENYRW) {
                 protection_mode.read = false;
@@ -82,29 +86,26 @@ namespace fast_task::file {
             return protection_mode;
         }
 
-        inline constexpr auto default_prot = std::ios_base::_Default_open_prot;
+        inline static constexpr auto default_prot = std::ios_base::_Default_open_prot;
 #else
-        inline share_mode to_protection_mode(std::ios_base::openmode op_mod, [[maybe_unused]] int mode) {
+        inline static share_mode to_protection_mode(std::ios_base::openmode op_mod, [[maybe_unused]] int mode) {
             share_mode protection_mode;
             protection_mode.read = bool(op_mod & std::ios_base::in);
             protection_mode.write = false;
             return protection_mode;
         }
 
-        inline constexpr auto default_prot = 0;
+        inline static constexpr auto default_prot = 0;
 #endif
-        inline file_flags to_flags(std::ios_base::openmode op_mod) {
+        inline static file_flags to_flags(std::ios_base::openmode op_mod) {
             file_flags flags{};
             if (op_mod & std::ios_base::ate)
                 flags.at_end = true;
 
             return flags;
         }
-    } // namespace detail
 
-    using detail::default_prot;
-
-    class async_filebuf : public std::streambuf {
+        class task_filebuf : public std::streambuf {
     private:
         static constexpr size_t buffer_size = 4096;
         file_handle& _handle;
@@ -157,14 +158,14 @@ namespace fast_task::file {
         }
 
         int_type overflow(int_type c) override {
+            if (flush_buffer() == -1) {
+                return traits_type::eof();
+            }
             if (c != traits_type::eof()) {
                 *pptr() = traits_type::to_char_type(c);
                 pbump(1);
             }
-            if (flush_buffer() == -1) {
-                return traits_type::eof();
-            }
-            return c;
+            return traits_type::not_eof(c);
         }
 
         int flush_buffer() {
@@ -218,13 +219,13 @@ namespace fast_task::file {
         }
 
     public:
-        explicit async_filebuf(file_handle& fh)
+        explicit task_filebuf(file_handle& fh)
             : _handle(fh) {
             setg(read_buffer, read_buffer, read_buffer);
             setp(write_buffer, write_buffer + buffer_size);
         }
 
-        ~async_filebuf() {
+        ~task_filebuf() {
             try {
                 flush_buffer();
             } catch (...) {
@@ -232,58 +233,58 @@ namespace fast_task::file {
         }
     };
 
-    class async_iofstream : public std::iostream {
+    class task_fstream : public std::iostream {
         file_handle handle;
-        std::unique_ptr<async_filebuf> buf;
+        std::unique_ptr<task_filebuf> buf;
 
     public:
-        explicit async_iofstream(
+        explicit task_fstream(
             const char* str,
             ios_base::openmode mode = ios_base::in | ios_base::out,
             int prot = default_prot
         )
-            : async_iofstream(std::filesystem::path(str), mode, prot) {}
+            : task_fstream(std::filesystem::path(str), mode, prot) {}
 
-        explicit async_iofstream(
+        explicit task_fstream(
             const std::string& str,
             ios_base::openmode mode = ios_base::in | ios_base::out,
             int prot = default_prot
         )
-            : async_iofstream(std::filesystem::path(str), mode, prot) {}
+            : task_fstream(std::filesystem::path(str), mode, prot) {}
 
-        explicit async_iofstream(
+        explicit task_fstream(
             const wchar_t* str,
             ios_base::openmode mode = ios_base::in | ios_base::out,
             int prot = default_prot
         )
-            : async_iofstream(std::filesystem::path(str), mode, prot) {}
+            : task_fstream(std::filesystem::path(str), mode, prot) {}
 
-        explicit async_iofstream(
+        explicit task_fstream(
             const std::wstring& str,
             ios_base::openmode mode = ios_base::in | ios_base::out,
             int prot = default_prot
         )
-            : async_iofstream(std::filesystem::path(str), mode, prot) {}
+            : task_fstream(std::filesystem::path(str), mode, prot) {}
 
-        explicit async_iofstream(
+        explicit task_fstream(
             const std::filesystem::path& path,
             ios_base::openmode mode = ios_base::in | ios_base::out,
             int prot = default_prot
         ) : std::iostream(nullptr) {
             try {
-                handle = file_handle::open(path, detail::to_open_mode(mode), detail::to_open_action(mode), detail::to_flags(mode), detail::to_protection_mode(mode, prot));
+                handle = file_handle::open(path, to_open_mode(mode), to_open_action(mode), to_flags(mode), to_protection_mode(mode, prot));
             } catch (...) {
                 handle = file_handle{};
             }
             if (handle.is_open()) {
-                buf = std::make_unique<async_filebuf>(handle);
+                buf = std::make_unique<task_filebuf>(handle);
                 set_rdbuf(buf.get());
                 clear();
             } else
                 setstate(std::ios_base::badbit);
         }
 
-        explicit async_iofstream(
+        explicit task_fstream(
             const std::filesystem::path& path,
             open_mode open,
             on_open_action action,
@@ -297,14 +298,14 @@ namespace fast_task::file {
                 handle = file_handle{};
             }
             if (handle.is_open()) {
-                buf = std::make_unique<async_filebuf>(handle);
+                buf = std::make_unique<task_filebuf>(handle);
                 set_rdbuf(buf.get());
                 clear();
             } else
                 setstate(std::ios_base::badbit);
         }
 
-        ~async_iofstream() {
+        ~task_fstream() {
             if (buf) {
                 try {
                     if (handle.is_open())
@@ -321,16 +322,16 @@ namespace fast_task::file {
         }
     };
 
-    class atomic_async_ofstream : public std::iostream {
+    class atomic_task_ofstream : public std::iostream {
         file_handle handle;
         std::filesystem::path real_path;
-        std::unique_ptr<async_filebuf> buf;
+        std::unique_ptr<task_filebuf> buf;
         std::filesystem::path temp_path;
         int uncaught_on_entry = 0;
         bool finalized = false;
 
     public:
-        explicit atomic_async_ofstream(
+        explicit atomic_task_ofstream(
             const std::filesystem::path& path,
             file_flags flags = {},
             share_mode share = {}
@@ -349,7 +350,7 @@ namespace fast_task::file {
                 }
             }
             if (handle.is_open()) {
-                buf = std::make_unique<async_filebuf>(handle);
+                buf = std::make_unique<task_filebuf>(handle);
                 set_rdbuf(buf.get());
                 clear();
             } else {
@@ -419,7 +420,7 @@ namespace fast_task::file {
             }
         }
 
-        ~atomic_async_ofstream() {
+        ~atomic_task_ofstream() {
             if (!finalized) {
                 if (std::uncaught_exceptions() > uncaught_on_entry || fail() || bad())
                     abort();
@@ -437,6 +438,13 @@ namespace fast_task::file {
             return handle.is_open();
         }
     };
+        }; // struct force_static_iofstream
+    } // namespace detail
+
+    inline constexpr auto default_prot = detail::force_static_iofstream<true>::default_prot;
+    using task_filebuf = detail::force_static_iofstream<true>::task_filebuf;
+    using task_fstream = detail::force_static_iofstream<true>::task_fstream;
+    using atomic_task_ofstream = detail::force_static_iofstream<true>::atomic_task_ofstream;
 } // namespace fast_task::file
 
 #endif /* FAST_TASK_INCLUDE_FILE_STREAM */

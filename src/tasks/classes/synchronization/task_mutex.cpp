@@ -5,8 +5,8 @@
 // http://www.boost.org/LICENSE_1_0.txt)
 
 #include "sync_destroy_check.hpp"
-#include <fast_task/internal/futex.hpp>
-#include <fast_task/internal/task_object.hpp>
+#include <fast_task/futex.hpp>
+#include <tasks/core/task_object.hpp>
 #include <fast_task/interrupt.hpp>
 #include <fast_task/task.hpp>
 #include <tasks/core/execution/task_access.hpp>
@@ -20,18 +20,18 @@ namespace fast_task {
     constexpr size_t HAS_WAITER = native_thread_data;
 
     namespace {
-        bool mutex_enter_check_callback(void* addr, void*) {
+        futex::check_result mutex_enter_check_callback(void* addr, void*) noexcept {
             auto& state = *reinterpret_cast<std::atomic_size_t*>(addr);
             size_t cur = state.load(std::memory_order_relaxed);
             while (true) {
                 if ((cur & OWNER_MASK) == UNLOCKED)
-                    return true;
+                    return futex::check_result::ready;
                 if (state.compare_exchange_weak(cur, cur | HAS_WAITER, std::memory_order_release, std::memory_order_relaxed))
-                    return false;
+                    return futex::check_result::park;
             }
         }
 
-        bool mutex_enter_lock_callback(void* addr, const task& t, futex::node_data) {
+        bool mutex_enter_lock_callback(void* addr, const task& t, futex::node_data, void*) noexcept {
             auto& state = *reinterpret_cast<std::atomic_size_t*>(addr);
             size_t self_id = t.get_id();
             size_t expected = state.load(std::memory_order_relaxed);
@@ -43,18 +43,18 @@ namespace fast_task {
         }
 
         void mutex_wake_waiters(std::atomic_size_t& state) noexcept {
-            futex::wake_on_address(
+            futex::wake_on_address_with(
                 &state,
-                [](void* a, size_t, bool has_remaining) {
+                [](void* a, size_t, bool has_remaining, void*) noexcept {
                     reinterpret_cast<std::atomic_size_t*>(a)->store(has_remaining ? HAS_WAITER : UNLOCKED, std::memory_order_release);
                 },
-                [](void* a) {
+                [](void* a, void*) noexcept {
                     reinterpret_cast<std::atomic_size_t*>(a)->fetch_and(OWNER_MASK, std::memory_order_release);
                 }
             );
         }
 
-        void mutex_enter_rollback_callback(void* addr, size_t task_id, futex::node_data) noexcept {
+        void mutex_enter_rollback_callback(void* addr, size_t task_id, futex::node_data, void*) noexcept {
             auto& state = *reinterpret_cast<std::atomic_size_t*>(addr);
             size_t cached = state.load(std::memory_order_relaxed);
             if ((cached & OWNER_MASK) != task_id)
@@ -205,10 +205,10 @@ namespace fast_task {
             nullptr,
             {0},
             &mutex_enter_rollback_callback
-        );
+        ) != futex::enter_result::parked;
     }
 
-    bool mutex::enter_wait_until(const task& task, enter_state& es, fast_task::time_point time_point) {
+    bool mutex::enter_wait_until(const task& task, enter_state& es, enter_state& timer_state, fast_task::time_point time_point) {
         interrupt_unsafe_region region;
         size_t self_id = task.get_id();
         get_data(task).set_time_end(false);
@@ -228,11 +228,12 @@ namespace fast_task {
             &mutex_enter_check_callback,
             &mutex_enter_lock_callback,
             es,
+            timer_state,
             time_point,
             nullptr,
             {0},
             &mutex_enter_rollback_callback
-        );
+        ) != futex::enter_result::parked;
     }
 
     namespace {
@@ -240,23 +241,23 @@ namespace fast_task {
         constexpr uint8_t SLIM_LOCKED = 1;
         constexpr uint8_t SLIM_CONTENDED = 2;
 
-        bool slim_check_callback(void* addr, void*) noexcept {
+        futex::check_result slim_check_callback(void* addr, void*) noexcept {
             auto& st = *reinterpret_cast<std::atomic<uint8_t>*>(addr);
             uint8_t cur = st.load(std::memory_order_relaxed);
             while (true) {
                 if (cur == SLIM_UNLOCKED)
-                    return true;
+                    return futex::check_result::ready;
                 if (cur == SLIM_CONTENDED ||
                     st.compare_exchange_weak(cur, SLIM_CONTENDED, std::memory_order_release, std::memory_order_relaxed))
-                    return false;
+                    return futex::check_result::park;
             }
         }
 
-        bool slim_lock_callback(void* addr, const task&, futex::node_data) noexcept {
+        bool slim_lock_callback(void* addr, const task&, futex::node_data, void*) noexcept {
             return reinterpret_cast<std::atomic<uint8_t>*>(addr)->exchange(SLIM_CONTENDED, std::memory_order_acquire) == SLIM_UNLOCKED;
         }
 
-        void slim_rollback_callback(void* addr, size_t, futex::node_data) noexcept {
+        void slim_rollback_callback(void* addr, size_t, futex::node_data, void*) noexcept {
             auto& st = *reinterpret_cast<std::atomic<uint8_t>*>(addr);
             if (st.exchange(SLIM_UNLOCKED, std::memory_order_release) == SLIM_CONTENDED)
                 futex::wake_on_address(addr, 1);
@@ -336,10 +337,10 @@ namespace fast_task {
             nullptr,
             {0},
             &slim_rollback_callback
-        );
+        ) != futex::enter_result::parked;
     }
 
-    bool slim_mutex::enter_wait_until(const task& task_obj, enter_state& es, fast_task::time_point time_point) {
+    bool slim_mutex::enter_wait_until(const task& task_obj, enter_state& es, enter_state& timer_state, fast_task::time_point time_point) {
         get_data(task_obj).set_time_end(false);
         uint8_t expected = SLIM_UNLOCKED;
         if (state.compare_exchange_strong(expected, SLIM_LOCKED, std::memory_order_acquire, std::memory_order_relaxed))
@@ -350,10 +351,11 @@ namespace fast_task {
             &slim_check_callback,
             &slim_lock_callback,
             es,
+            timer_state,
             time_point,
             nullptr,
             {0},
             &slim_rollback_callback
-        );
+        ) != futex::enter_result::parked;
     }
 }

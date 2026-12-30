@@ -27,7 +27,7 @@ namespace fast_task {
         high,
         semi_realtime,
     };
-    struct alignas(64) FT_API_LOCAL task_object;
+    struct task_object;
 
     struct FT_API task_vtable {
         void (*on_await)(void*) = nullptr;
@@ -118,7 +118,7 @@ namespace fast_task {
 
     public:
         static std::atomic<size_t> max_running_tasks;
-        static bool enable_task_naming;
+        static std::atomic<bool> enable_task_naming;
         static constexpr size_t sbo_size = 64; // must match task_object::sbo_buffer size
 
         task(void* data, const task_vtable* vtable, bool is_restartable = false, bool is_on_scheduler = false);
@@ -172,11 +172,9 @@ namespace fast_task {
 
 
         void set_priority(task_priority) const noexcept;
-        void set_timeout(fast_task::time_point timeout) const noexcept;
         task_priority get_priority() const noexcept;
         size_t get_counter_interrupt() const noexcept;
         size_t get_counter_context_switch() const noexcept;
-        fast_task::time_point get_timeout() const noexcept;
         bool has_wait_timed_out() const noexcept; // for timed enter_wait_until, allows to check if the operation timed out. Also resets the flag(locks)
         bool is_cancellation_requested() const noexcept;
         bool is_ended() const noexcept;
@@ -201,18 +199,18 @@ namespace fast_task {
         }
 
         bool enter_wait(const task&, enter_state&) const;
-        bool enter_wait_until(const task&, enter_state&, fast_task::time_point) const;
+        bool enter_wait_until(const task&, enter_state&, enter_state&, fast_task::time_point) const;
         bool enter_cancel(const task&, enter_state&) const;
 
         template <typename Func, typename ExHandle = std::nullptr_t>
-        static task run(Func&& func, ExHandle&& ex_handle = nullptr, fast_task::time_point timeout = fast_task::time_point::min(), task_priority priority = task_priority::high, bool is_on_scheduler = false) {
-            auto r = create(std::forward<Func>(func), std::forward<ExHandle>(ex_handle), timeout, priority, is_on_scheduler);
+        static task run(Func&& func, ExHandle&& ex_handle = nullptr, task_priority priority = task_priority::high, bool is_on_scheduler = false) {
+            auto r = create(std::forward<Func>(func), std::forward<ExHandle>(ex_handle), priority, is_on_scheduler);
             r.start();
             return r;
         }
 
         template <typename Func, typename ExHandle = std::nullptr_t>
-        static task create(Func&& func, ExHandle&& ex_handle = nullptr, fast_task::time_point timeout = fast_task::time_point::min(), task_priority priority = task_priority::high, bool is_on_scheduler = false) {
+        static task create(Func&& func, ExHandle&& ex_handle = nullptr, task_priority priority = task_priority::high, bool is_on_scheduler = false) {
             task res;
             if constexpr (std::is_same_v<std::decay_t<Func>, std::nullptr_t>) {
                 static task_vtable empty_vtable{
@@ -272,8 +270,6 @@ namespace fast_task {
                     ptr.release();
                 }
 
-                if (timeout != fast_task::time_point::min())
-                    res.set_timeout(timeout);
                 if (priority != task_priority::high)
                     res.set_priority(priority);
             }

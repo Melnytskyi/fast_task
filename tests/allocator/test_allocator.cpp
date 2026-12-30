@@ -267,7 +267,7 @@ TEST(BlockAllocator, ConcurrentClaimUnusedAndBatchReuse) {
                         static_cast<uint64_t>(task_object::status_e::released) << task_object::ctrl_status_shift,
                         std::memory_order_relaxed
                     );
-                    obj->tls_data.store(blk, std::memory_order_relaxed);
+                    obj->tls_slot.store(blk, std::memory_order_relaxed);
                     std::memset(obj->sbo_buffer, 0xA5, sizeof(obj->sbo_buffer));
                     held.push_back(blk);
                 }

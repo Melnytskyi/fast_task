@@ -338,7 +338,7 @@ namespace fast_task::io {
             bool single_poller_dedicated = false;
         };
 
-#if FT_ENABLE_IO_URING
+#if FT_HAS_IO_URING
         linux_io_backend* try_create_uring_reactor(int wakeup_eventfd, int& out_err, const uring_options& opts = {});
 #endif
         linux_io_backend* create_epoll_reactor(int wakeup_eventfd, int& out_err, const epoll_options& opts = {});

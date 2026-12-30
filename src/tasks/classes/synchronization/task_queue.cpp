@@ -7,8 +7,8 @@
 #include <algorithm>
 #include <list>
 
-#include <fast_task/internal/futex.hpp>
-#include <fast_task/internal/task_object.hpp>
+#include <fast_task/futex.hpp>
+#include <tasks/core/task_object.hpp>
 #include <fast_task/task.hpp>
 #include <tasks/core/execution/executors_local.hpp>
 #include <tasks/core/execution/task_access.hpp>
@@ -87,8 +87,10 @@ namespace fast_task {
             // or an outer override owns ov and will release it cleanly.
         }
 
-        bool queue_wait_check_callback(void* addr, void*) {
-            return reinterpret_cast<std::atomic_uint8_t*>(addr)->load(std::memory_order_acquire) == 0;
+        futex::check_result queue_wait_check_callback(void* addr, void*) noexcept {
+            return reinterpret_cast<std::atomic_uint8_t*>(addr)->load(std::memory_order_acquire) == 0
+                       ? futex::check_result::ready
+                       : futex::check_result::park;
         }
         void drain_ready_tasks_locked(queue_handle* handle, std::list<task>& to_dispatch, std::list<task>& to_cancel) {
             if (!handle->destructed && handle->is_running && !handle->tasks.empty()) {
@@ -411,16 +413,16 @@ namespace fast_task {
             if (handle->now_at_execution == 0 && handle->tasks.empty())
                 return true;
         }
-        return futex::enter_wait_on_address(task, &handle->wait_futex, &queue_wait_check_callback, st);
+        return futex::enter_wait_on_address(task, &handle->wait_futex, &queue_wait_check_callback, st) != futex::enter_result::parked;
     }
 
-    bool queue::enter_wait_until(const task& task, enter_state& st, fast_task::time_point time_point) {
+    bool queue::enter_wait_until(const task& task, enter_state& st, enter_state& timer_state, fast_task::time_point time_point) {
         get_data(task).set_time_end(false);
         {
             fast_task::lock_guard lock(handle->no_race);
             if (handle->now_at_execution == 0 && handle->tasks.empty())
                 return true;
         }
-        return futex::enter_wait_on_address_until(task, &handle->wait_futex, &queue_wait_check_callback, st, time_point);
+        return futex::enter_wait_on_address_until(task, &handle->wait_futex, &queue_wait_check_callback, st, timer_state, time_point) != futex::enter_result::parked;
     }
 }

@@ -7,7 +7,6 @@
 #include <gtest/gtest.h>
 #include <fast_task.hpp>
 #include <fast_task/c_api.h>
-#include <fast_task/internal/task_object.hpp>
 #include <chrono>
 #include <stdexcept>
 #include <thread>
@@ -19,8 +18,6 @@ namespace {
     static_assert(alignof(fast_task::scheduler::worker_context) == 64, "worker_context alignment changed");
     static_assert(sizeof(fast_task::scheduler::worker_pool) == 12288 + 64, "worker_pool layout changed");
     static_assert(alignof(fast_task::scheduler::worker_pool) == 64, "worker_pool alignment changed");
-    static_assert(sizeof(fast_task::task_object) == 128, "task_object layout changed");
-    static_assert(alignof(fast_task::task_object) == 64, "task_object alignment changed");
     static_assert(sizeof(fast_task::enter_state) == 128, "enter_state layout changed");
     static_assert(alignof(fast_task::enter_state) == alignof(std::max_align_t), "enter_state alignment changed");
     static_assert(offsetof(fast_task::enter_state, data) == 0, "enter_state::data offset changed");
@@ -43,7 +40,6 @@ namespace {
     static_assert(offsetof(fast_task::task_vtable, on_destruct) == 4 * sizeof(void*), "task_vtable::on_destruct offset changed");
     static_assert(offsetof(fast_task::task_vtable, heap_allocated) == 5 * sizeof(void*), "task_vtable::heap_allocated offset changed");
     static_assert(fast_task::task::sbo_size == 64, "task SBO size changed");
-    static_assert(!std::is_base_of_v<std::exception, fast_task::task_cancellation>, "task_cancellation must not derive from std::exception");
 }
 
 TEST(AbiLayoutTest, VersionAndConfigMacrosMatchRuntime) {
@@ -57,19 +53,6 @@ TEST(AbiLayoutTest, VersionAndConfigMacrosMatchRuntime) {
         std::to_string(FAST_TASK_VERSION_MINOR) + "." +
         std::to_string(FAST_TASK_VERSION_PATCH);
     EXPECT_STREQ(FAST_TASK_VERSION_STRING, expected_version.c_str());
-    bool caught_as_std_exception = false;
-    bool caught_as_cancellation = false;
-    try {
-        try {
-            throw fast_task::task_cancellation();
-        } catch (const std::exception&) {
-            caught_as_std_exception = true;
-        }
-    } catch (const fast_task::task_cancellation&) {
-        caught_as_cancellation = true;
-    }
-    EXPECT_FALSE(caught_as_std_exception);
-    EXPECT_TRUE(caught_as_cancellation);
 }
 
 TEST(AbiLayoutTest, LogCallbackRoutesAndResets) {

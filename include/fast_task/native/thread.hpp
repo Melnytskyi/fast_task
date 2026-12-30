@@ -122,13 +122,8 @@ namespace fast_task::native {
         thread& operator=(thread&& other) noexcept {
             if (this == &other)
                 return *this;
-            if (joinable()) {
-                try {
-                    detach();
-                } catch (...) {
-                    _thread = nullptr;
-                }
-            }
+            if (joinable())
+                std::terminate();
             _id = other._id;
             _thread = other._thread;
             _affinity_applied = other._affinity_applied;
@@ -187,7 +182,7 @@ namespace fast_task::native {
         bool operator<=(const id& other) const noexcept;
         bool operator>(const id& other) const noexcept;
         bool operator>=(const id& other) const noexcept;
-        operator size_t() const noexcept;
+        explicit operator size_t() const noexcept;
 
     public:
         friend class thread;
@@ -205,7 +200,7 @@ namespace std {
     template <>
     struct FT_API hash<fast_task::native::thread::id> {
         size_t operator()(const fast_task::native::thread::id& id) const noexcept {
-            return std::hash<unsigned int>()(id._id);
+            return std::hash<unsigned long>()(id._id);
         }
     };
 }

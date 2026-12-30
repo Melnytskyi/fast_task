@@ -25,6 +25,7 @@ namespace fast_task {
         wait();
         if (!has_result)
             throw std::runtime_error("Future has no result.");
+        has_result = false;
     }
 
     void future<void>::callback(const task& task) {
@@ -77,7 +78,7 @@ namespace fast_task {
         return task_.enter_wait(t, state);
     }
 
-    bool future<void>::enter_wait_until(const task& t, enter_state& state, fast_task::time_point time) {
-        return task_.enter_wait_until(t, state, time);
+    bool future<void>::enter_wait_until(const task& t, enter_state& state, enter_state& timer_state, fast_task::time_point time) {
+        return task_.enter_wait_until(t, state, timer_state, time);
     }
 }

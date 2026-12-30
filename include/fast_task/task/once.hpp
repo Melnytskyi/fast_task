@@ -7,7 +7,7 @@
 #ifndef FAST_TASK_INCLUDE_TASK_ONCE
 #define FAST_TASK_INCLUDE_TASK_ONCE
 
-#include "../internal/futex.hpp"
+#include "../futex.hpp"
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -24,16 +24,16 @@ namespace fast_task {
 
         std::atomic<uint8_t> state_{UNINIT};
 
-        static bool check_ready(void* addr, void*) noexcept {
+        static futex::check_result check_ready(void* addr, void*) noexcept {
             auto& st = *reinterpret_cast<std::atomic<uint8_t>*>(addr);
             uint8_t cur = st.load(std::memory_order_acquire);
             for (;;) {
                 if (cur == DONE || cur == UNINIT)
-                    return true;
+                    return futex::check_result::ready;
                 if (cur == RUNNING_WAITERS)
-                    return false;
+                    return futex::check_result::park;
                 if (st.compare_exchange_weak(cur, RUNNING_WAITERS, std::memory_order_acq_rel, std::memory_order_acquire))
-                    return false;
+                    return futex::check_result::park;
             }
         }
 

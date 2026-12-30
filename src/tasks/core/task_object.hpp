@@ -1,7 +1,7 @@
-#ifndef FAST_TASK_INCLUDE_INTERNAL_TASK_OBJECT
-#define FAST_TASK_INCLUDE_INTERNAL_TASK_OBJECT
-#include "../shared.hpp"
-#include "../task/task.hpp"
+#ifndef FAST_TASK_CORE_TASK_OBJECT
+#define FAST_TASK_CORE_TASK_OBJECT
+#include <fast_task/shared.hpp>
+#include <fast_task/task/task.hpp>
 #include <atomic>
 
 namespace fast_task {
@@ -20,7 +20,7 @@ namespace fast_task {
     static_assert(sizeof(task_priority) == 1, "task_priority must stay one byte wide: task_object::priority relies on it");
 
     struct alignas(64) FT_API_LOCAL task_object {
-        struct FT_API_LOCAL execution_data;
+        struct FT_API_LOCAL fiber_stack_header;
         enum class status_e : uint8_t {
             released, //internal, used for allocation
             created,
@@ -148,17 +148,18 @@ namespace fast_task {
         };
 
         // Cache line 0 (bytes 0..63):
-        std::atomic<execution_data*> exdata;                //  0..7   (8B) [also re-used in allocator as free_node::next]
+        std::atomic<fiber_stack_header*> fiber_hdr;         //  0..7   (8B) [also re-used in allocator as free_node::next]
         std::atomic<uint64_t> control;                      //  8..15  (8B)
-        std::atomic<void*> tls_data;                        // 16..23  (8B)
-        std::atomic<void*> active_timer_node;               // 24..31  (8B) [pooled/local timer_node* for task timeouts]
+        std::atomic<void*> tls_slot;                        // 16..23  (8B) [task_local_key<T> root: scoped chain / lazy slab table]
+        std::atomic<void*> active_timer_node;               // 24..31  (8B) [ONLY used by scheduler::schedule_until]
         const task_vtable* vtable;                          // 32..39  (8B)
         std::atomic<to_start_override*> on_start_override;  // 40..47  (8B)
         std::atomic<uint32_t> link_counter;                 // 48..51  (4B)
         task_priority priority;                             // 52      (1B)
-        uint8_t reserved_pad;                               // 53      (1B)
+        execution_mode exec_mode;                           // 53      (1B) [immutable]
         uint16_t arena_offset_pages;                        // 54..55  (2B) [also used for allocator, do not modify!]
-        uint64_t reserved_cl0;                              // 56..63  (8B)
+        std::atomic<uint32_t> context_switch_count;         // 56..59  (4B)
+        std::atomic<uint32_t> interrupt_count;              // 60..63  (4B)
 
         // Cache line 1 (bytes 64..127):
         alignas(std::max_align_t) std::byte sbo_buffer[64]; // 64..127 (64B)
@@ -208,11 +209,9 @@ namespace fast_task {
 
         void wait();
         void wait_until(fast_task::time_point);
-        void cancel();
 
         bool enter_wait(const task&, enter_state& state);
-        bool enter_wait_until(const task&, enter_state& state, fast_task::time_point);
-        bool enter_cancel(const task&, enter_state& state);
+        bool enter_wait_until(const task&, enter_state& state, enter_state& timer_state, fast_task::time_point);
 
         static task_object* alloc();
         static task_object* alloc_init(const task_vtable* vtable, uint64_t ctrl);
@@ -223,4 +222,4 @@ namespace fast_task {
     };
 }
 
-#endif /* FAST_TASK_INCLUDE_INTERNAL_TASK_OBJECT */
+#endif /* FAST_TASK_CORE_TASK_OBJECT */

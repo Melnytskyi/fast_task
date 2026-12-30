@@ -11,6 +11,8 @@
 namespace fast_task::net {
     class tcp_listener::manager : public detail::small_64_pooled {
         std::atomic<int> sock{-1};
+        uint32_t recv_timeout_ms_ = 0;
+        uint32_t send_timeout_ms_ = 0;
         bool ipv6_socket_ = true;
 
     public:
@@ -33,6 +35,14 @@ namespace fast_task::net {
             return ipv6_socket_;
         }
 
+        uint32_t recv_timeout_ms() const noexcept {
+            return recv_timeout_ms_;
+        }
+
+        uint32_t send_timeout_ms() const noexcept {
+            return send_timeout_ms_;
+        }
+
         int get_socket() const noexcept {
             return sock.load(std::memory_order_acquire);
         }
@@ -42,13 +52,15 @@ namespace fast_task::net {
         }
 
         bool set_configuration(const tcp_configuration& config) {
-            return configure_tcp_socket_options(get_socket(), ipv6_socket_, config);
+            return configure_tcp_socket_options(get_socket(), ipv6_socket_, config, &recv_timeout_ms_, &send_timeout_ms_);
         }
     };
 
     struct FT_API_LOCAL accept_state : public native_state {
         std::optional<tcp_socket>* out_socket = nullptr;
         int32_t new_fd = -1;
+        uint32_t recv_timeout_ms = 0;
+        uint32_t send_timeout_ms = 0;
         bool ipv6_socket = true;
 
         accept_state(io::io_callback mgr, bool ipv6) : native_state(mgr), ipv6_socket(ipv6) {
@@ -158,12 +170,16 @@ namespace fast_task::net {
             return true;
         }
         const bool ipv6 = handle->is_ipv6();
+        const uint32_t recv_to = handle->recv_timeout_ms();
+        const uint32_t send_to = handle->send_timeout_ms();
         if (try_speculative_sock_io(
                 [&] { return ::accept4(fd, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK); },
                 [&](int nfd) {
                     try {
                         tcp_socket new_sock;
-                        new_sock.handle = std::make_unique<tcp_socket::manager>(nfd, ipv6);
+                        auto smgr = std::make_unique<tcp_socket::manager>(nfd, ipv6);
+                        smgr->set_inherited_timeouts(recv_to, send_to);
+                        new_sock.handle = std::move(smgr);
                         res = std::move(new_sock);
                         store_sync_net_error(state, 0);
                     } catch (...) {
@@ -180,6 +196,8 @@ namespace fast_task::net {
             return true;
         }
         auto& ns = *state.use<accept_state>(common_net_completion_mgr(), ipv6);
+        ns.recv_timeout_ms = recv_to;
+        ns.send_timeout_ms = send_to;
         ns.out_socket = &res;
         ns.on_complete = [](void* base) {
             auto* s = static_cast<accept_state*>(base);
@@ -188,7 +206,9 @@ namespace fast_task::net {
                 s->new_fd = -1;
                 try {
                     tcp_socket new_sock;
-                    new_sock.handle = std::make_unique<tcp_socket::manager>(accepted_fd, s->ipv6_socket);
+                    auto smgr = std::make_unique<tcp_socket::manager>(accepted_fd, s->ipv6_socket);
+                    smgr->set_inherited_timeouts(s->recv_timeout_ms, s->send_timeout_ms);
+                    new_sock.handle = std::move(smgr);
                     *s->out_socket = std::move(new_sock);
                 } catch (...) {
                     ::close(accepted_fd);

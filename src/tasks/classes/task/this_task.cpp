@@ -30,23 +30,21 @@ namespace fast_task::this_task {
         return loc && loc->is_task_thread;
     }
 
-    void check_cancellation() {
-        if (checkCancellation())
-            throw task_cancellation();
+    bool check_cancellation() noexcept {
+        auto* loc = get_loc();
+        if (!loc || !loc->curr_task)
+            return false;
+        return get_data(loc->curr_task).get_cancellation_requested();
     }
 
     bool is_cancellation_requested() noexcept {
-        return checkCancellation();
+        return check_cancellation();
     }
 
-    void self_cancel() {
+    void self_cancel() noexcept {
         auto* loc = get_loc();
-        if (loc && loc->is_task_thread) {
-            if (loc->curr_task)
-                loc->curr_task.notify_cancel();
-            throw task_cancellation();
-        } else
-            throw invalid_context();
+        if (loc && loc->is_task_thread && loc->curr_task)
+            loc->curr_task.notify_cancel();
     }
 
     void the_coroutine_ended(const task& task) noexcept {

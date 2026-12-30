@@ -778,7 +778,6 @@ TEST(E2ECounters, DisabledCombinedWithFixedWorkersPriorityFifoBusySpinAndSemapho
                 sem.release();
             },
             nullptr,
-            fast_task::no_deadline,
             prio
         ));
     }

@@ -14,7 +14,7 @@
 #include <atomic>
 #include <vector>
 
-#if __cplusplus >= 202002
+#if FT_HAS_CXX20
     #include "../coroutine/core.hpp"
     #include "../coroutine/detail/lock_misc.hpp"
 #endif
@@ -43,14 +43,14 @@ namespace fast_task {
         bool is_locked();
 
         bool enter_wait(const task&, enter_state& task);
-        bool enter_wait_until(const task&, enter_state& task, fast_task::time_point);
+        bool enter_wait_until(const task&, enter_state& task, enter_state& timer_state, fast_task::time_point);
 
         template <class Rep, class Period>
         bool try_lock_for(const std::chrono::duration<Rep, Period>& duration) {
             return try_lock_until(fast_task::deadline_after(duration));
         }
 
-#if __cplusplus >= 202002
+#if FT_HAS_CXX20
         [[nodiscard]] inline auto async_lock() {
             return detail::async_lock(*this);
         }
@@ -136,13 +136,13 @@ namespace fast_task {
         bool is_locked();
 
         bool enter_wait(const task&, enter_state& task);
-        bool enter_wait_until(const task&, enter_state& task, fast_task::time_point);
+        bool enter_wait_until(const task&, enter_state& task, enter_state& timer_state, fast_task::time_point);
 
         template <class Rep, class Period>
         bool try_lock_for(const std::chrono::duration<Rep, Period>& duration) {
             return try_lock_until(fast_task::deadline_after(duration));
         }
-#if __cplusplus >= 202002
+#if FT_HAS_CXX20
         [[nodiscard]] inline auto async_lock() {
             return detail::async_lock(*this);
         }

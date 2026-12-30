@@ -13,7 +13,7 @@
 #include <cstdint>
 #include <type_traits>
 
-#include <fast_task/internal/task_object.hpp>
+#include <tasks/core/task_object.hpp>
 #include <fast_task/native/condition_variable.hpp>
 #include <fast_task/native/mutex.hpp>
 #include <fast_task/native/spin_lock.hpp>

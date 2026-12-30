@@ -9,7 +9,7 @@
 
 #include <fast_task.hpp>
 #include <fast_task/c_api.h>
-#include <fast_task/internal/task_object.hpp>
+#include <tasks/core/task_object.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -390,6 +390,7 @@ namespace fast_task::c_api_detail {
     static_assert(alignof(ft_net_state_t) == alignof(fast_task::net::opaque_network_state), "ft_net_state_t align mismatch");
     static_assert(offsetof(ft_net_state_t, data) == offsetof(fast_task::net::opaque_network_state, data), "ft_net_state_t data offset mismatch");
     static_assert(offsetof(ft_net_state_t, destruct) == offsetof(fast_task::net::opaque_network_state, destruct), "ft_net_state_t destruct offset mismatch");
+    static_assert(offsetof(ft_net_state_t, state_kind) == offsetof(fast_task::net::opaque_network_state, state_kind), "ft_net_state_t state_kind offset mismatch");
 
     FT_API_LOCAL void set_last_error(const char* msg) noexcept;
     FT_API_LOCAL const char* last_error_cstr() noexcept;

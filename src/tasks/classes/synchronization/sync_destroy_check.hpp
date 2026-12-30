@@ -7,9 +7,9 @@
 #ifndef SRC_TASKS_CLASSES_SYNCHRONIZATION_SYNC_DESTROY_CHECK
 #define SRC_TASKS_CLASSES_SYNCHRONIZATION_SYNC_DESTROY_CHECK
 
-#include <fast_task/internal/contract.hpp>
-#include <fast_task/internal/futex.hpp>
-#include <fast_task/internal/task_object.hpp>
+#include <fast_task/shared/contract.hpp>
+#include <fast_task/futex.hpp>
+#include <tasks/core/task_object.hpp>
 #include <tasks/core/execution/task_access.hpp>
 #include <tasks/util/log.hpp>
 

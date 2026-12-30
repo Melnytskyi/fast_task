@@ -61,6 +61,10 @@ namespace {
     };
 }
 
+template <>
+struct fast_task::foreign_coro_traits<foreign_sync_coro::promise_type>
+    : fast_task::resume_on_scheduler_foreign_coro_traits<foreign_sync_coro::promise_type> {};
+
 class SyncPrimitivesExtTest : public SchedulerFixture {};
 
 TEST_F(SyncPrimitivesExtTest, ManualResetEventWaitResetAndForeignCoro) {
@@ -272,14 +276,14 @@ TEST_F(SyncPrimitivesExtTest, CancellationSourceTreeCallbacksAndAwait) {
         woke.store(true, std::memory_order_release);
     }(child.token(), foreign_woke);
 
-    EXPECT_FALSE(root.is_cancelled());
-    EXPECT_FALSE(child.is_cancelled());
+    EXPECT_FALSE(root.is_canceled());
+    EXPECT_FALSE(child.is_canceled());
     EXPECT_TRUE(root.cancel());
     EXPECT_FALSE(root.cancel()); // idempotent
 
     foreign.wait();
-    EXPECT_TRUE(root.is_cancelled());
-    EXPECT_TRUE(child.is_cancelled());
+    EXPECT_TRUE(root.is_canceled());
+    EXPECT_TRUE(child.is_canceled());
     EXPECT_TRUE(foreign_woke.load());
     EXPECT_EQ(cb_count.load(), 2);
 }
@@ -385,12 +389,12 @@ TEST_F(SyncPrimitivesExtTest, TickerPeriodicAndSkipPolicy) {
 TEST_F(SyncPrimitivesExtTest, RateLimiterBurstAndAcquire) {
     // 200 permits/sec (5ms each), burst of 3
     fast_task::rate_limiter rl(200.0, 3);
-    EXPECT_TRUE(rl.try_acquire());
-    EXPECT_TRUE(rl.try_acquire());
-    EXPECT_TRUE(rl.try_acquire());
-    EXPECT_FALSE(rl.try_acquire());
-
     run_task([&] {
+        EXPECT_TRUE(rl.try_acquire());
+        EXPECT_TRUE(rl.try_acquire());
+        EXPECT_TRUE(rl.try_acquire());
+        EXPECT_FALSE(rl.try_acquire());
+
         auto start = fast_task::clock::now();
         rl.acquire();
         auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(fast_task::clock::now() - start);
@@ -473,10 +477,10 @@ TEST_F(SyncPrimitivesExtTest, CancellationSourceMoveAssignUnregistersOldParent) 
     child = std::move(replacement);
 
     EXPECT_TRUE(root1.cancel());
-    EXPECT_FALSE(child.is_cancelled());
+    EXPECT_FALSE(child.is_canceled());
 
     EXPECT_TRUE(root2.cancel());
-    EXPECT_TRUE(child.is_cancelled());
+    EXPECT_TRUE(child.is_canceled());
 }
 
 TEST_F(SyncPrimitivesExtTest, WatchChannelNonNothrowStringInCoroutines) {

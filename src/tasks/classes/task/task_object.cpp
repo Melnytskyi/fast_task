@@ -5,8 +5,8 @@
 // http://www.boost.org/LICENSE_1_0.txt)
 
 #include <cstddef>
-#include <fast_task/internal/futex.hpp>
-#include <fast_task/internal/task_object.hpp>
+#include <fast_task/futex.hpp>
+#include <tasks/core/task_object.hpp>
 #include <tasks/core/execution/task_access.hpp>
 #include <tasks/core/execution/task_accounting.hpp>
 #include <tasks/core/pool/pool.hpp>
@@ -16,19 +16,22 @@
 #include <tasks/util/cpu_relax.hpp>
 
 namespace fast_task {
+    void destroy_task_local_storage(task_object& obj) noexcept;
+
     static_assert(sizeof(task_object) == 128, "task_object must match global_task_allocator::block_size");
     static_assert(alignof(task_object) == 64, "task_object must be cache-line aligned");
-    static_assert(offsetof(task_object, exdata) == 0);
+    static_assert(offsetof(task_object, fiber_hdr) == 0);
     static_assert(offsetof(task_object, control) == 8);
-    static_assert(offsetof(task_object, tls_data) == 16);
+    static_assert(offsetof(task_object, tls_slot) == 16);
     static_assert(offsetof(task_object, active_timer_node) == 24);
     static_assert(offsetof(task_object, vtable) == 32);
     static_assert(offsetof(task_object, on_start_override) == 40);
     static_assert(offsetof(task_object, link_counter) == 48);
     static_assert(offsetof(task_object, priority) == 52);
-    static_assert(offsetof(task_object, reserved_pad) == 53);
+    static_assert(offsetof(task_object, exec_mode) == 53);
     static_assert(offsetof(task_object, arena_offset_pages) == 54);
-    static_assert(offsetof(task_object, reserved_cl0) == 56);
+    static_assert(offsetof(task_object, context_switch_count) == 56);
+    static_assert(offsetof(task_object, interrupt_count) == 60);
     static_assert(offsetof(task_object, sbo_buffer) == 64);
     static_assert(sizeof(task_object::sbo_buffer) == task::sbo_size, "task::sbo_size must match task_object::sbo_buffer");
     static_assert(std::atomic<uint64_t>::is_always_lock_free);
@@ -126,7 +129,7 @@ namespace fast_task {
     }
 
     task_object::execution_mode task_object::get_execution_mode() const noexcept {
-        return static_cast<task_object::execution_mode>(control.load(std::memory_order_relaxed) & 0x03u);
+        return exec_mode;
     }
 
     uint16_t task_object::get_awake_check() const noexcept {
@@ -247,18 +250,19 @@ namespace fast_task {
         return claim_completion_for_end(out_pool_slot);
     }
 
+    namespace {
+        futex::check_result check_task_ended(void* self, void*) noexcept {
+            return reinterpret_cast<task_object*>(self)->is_ended() ? futex::check_result::ready : futex::check_result::park;
+        }
+    } // namespace
+
     void task_object::wait() {
         if (is_ended())
             return;
         const uint64_t prev = control.fetch_or(ctrl_waiter_hint_bit, std::memory_order_seq_cst);
         if (extract_status(prev) == status_e::ended)
             return;
-        futex::wait_on_address(
-            this,
-            [](void* self, void*) {
-                return reinterpret_cast<task_object*>(self)->is_ended();
-            }
-        );
+        futex::wait_on_address(this, &check_task_ended);
     }
 
     void task_object::wait_until(fast_task::time_point time_point) {
@@ -267,17 +271,7 @@ namespace fast_task {
         const uint64_t prev = control.fetch_or(ctrl_waiter_hint_bit, std::memory_order_seq_cst);
         if (extract_status(prev) == status_e::ended)
             return;
-        futex::wait_on_address_until(
-            this,
-            [](void* self, void*) {
-                return reinterpret_cast<task_object*>(self)->is_ended();
-            },
-            time_point
-        );
-    }
-
-    void task_object::cancel() {
-        set_cancellation_requested(true);
+        futex::wait_on_address_until(this, &check_task_ended, time_point);
     }
 
     bool task_object::enter_wait(const task& waiter, enter_state& st) {
@@ -286,51 +280,32 @@ namespace fast_task {
         const uint64_t prev = control.fetch_or(ctrl_waiter_hint_bit, std::memory_order_seq_cst);
         if (extract_status(prev) == status_e::ended)
             return true;
-        return futex::enter_wait_on_address(
-            waiter,
-            this,
-            [](void* self, void*) {
-                return reinterpret_cast<task_object*>(self)->is_ended();
-            },
-            st
-        );
+        return futex::enter_wait_on_address(waiter, this, &check_task_ended, st) != futex::enter_result::parked;
     }
 
-    bool task_object::enter_wait_until(const task& waiter, enter_state& st, fast_task::time_point time_point) {
+    bool task_object::enter_wait_until(const task& waiter, enter_state& st, enter_state& timer_state, fast_task::time_point time_point) {
         if (is_ended())
             return true;
         const uint64_t prev = control.fetch_or(ctrl_waiter_hint_bit, std::memory_order_seq_cst);
         if (extract_status(prev) == status_e::ended)
             return true;
-        return futex::enter_wait_on_address_until(
-            waiter,
-            this,
-            [](void* self, void*) {
-                return reinterpret_cast<task_object*>(self)->is_ended();
-            },
-            st,
-            time_point
-        );
-    }
-
-    bool task_object::enter_cancel(const task& waiter, enter_state& st) {
-        cancel();
-        return enter_wait(waiter, st);
+        return futex::enter_wait_on_address_until(waiter, this, &check_task_ended, st, timer_state, time_point) != futex::enter_result::parked;
     }
 
     task_object* task_object::alloc_init(const task_vtable* vtable, uint64_t ctrl) {
         auto obj = static_cast<task_object*>(get_alloc_loc().task_cache.allocate());
 
-        obj->exdata.store(nullptr, std::memory_order_relaxed);
+        obj->fiber_hdr.store(nullptr, std::memory_order_relaxed);
         obj->control.store(ctrl, std::memory_order_relaxed);
-        obj->tls_data.store(nullptr, std::memory_order_relaxed);
+        obj->tls_slot.store(nullptr, std::memory_order_relaxed);
         obj->active_timer_node.store(nullptr, std::memory_order_relaxed);
         obj->vtable = vtable;
         obj->on_start_override.store(nullptr, std::memory_order_relaxed);
         obj->link_counter.store(1, std::memory_order_relaxed);
         obj->priority = task_priority::high;
-        //obj->reserved_pad = 0;
-        //obj->reserved_cl0 = 0;
+        obj->exec_mode = static_cast<execution_mode>(ctrl & 0x3u);
+        obj->context_switch_count.store(0, std::memory_order_relaxed);
+        obj->interrupt_count.store(0, std::memory_order_relaxed);
         FT_DEBUG_ONLY(register_object(obj));
         return obj;
     }
@@ -372,10 +347,8 @@ namespace fast_task {
                 (ctrl & static_cast<uint64_t>(task_object::state_f::is_destructed)) == 0)
                 obj->vtable->on_destruct(obj->user_data());
 
-            if (auto* ex = obj->exdata.load(std::memory_order_acquire)) {
-                release_execution_data(ex);
-                obj->exdata.store(nullptr, std::memory_order_relaxed);
-            }
+            destroy_task_local_storage(*obj);
+            release_fiber_header(*obj);
 
             const bool ended = init_st == task_object::status_e::ended;
             const bool completed = (ctrl & static_cast<uint64_t>(task_object::state_f::completed)) != 0;

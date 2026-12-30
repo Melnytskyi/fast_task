@@ -173,6 +173,75 @@ struct foreign_task_coro {
     }
 };
 
+/* Explicit opt-in: disabled by default so foreign runtimes never silently resume on a fast_task worker. */
+template <>
+struct fast_task::foreign_coro_traits<foreign_task_coro::promise_type>
+    : fast_task::resume_on_scheduler_foreign_coro_traits<foreign_task_coro::promise_type> {};
+
+/* Alternative opt-in: route foreign coroutine resumption back through your own executor. */
+struct foreign_exec_coro {
+    struct promise_type {
+        fast_task::scheduler::worker_pool* target_pool = nullptr;
+        std::atomic<int> resume_count{0};
+        fast_task::oneshot_sender<int> tx;
+
+        foreign_exec_coro get_return_object() {
+            auto [sender, receiver] = fast_task::make_oneshot<int>();
+            tx = std::move(sender);
+            return foreign_exec_coro{
+                std::coroutine_handle<promise_type>::from_promise(*this),
+                std::move(receiver)
+            };
+        }
+
+        std::suspend_always initial_suspend() noexcept { return {}; }
+        std::suspend_never final_suspend() noexcept { return {}; }
+        void return_value(int v) noexcept { tx.send(v); }
+        void unhandled_exception() noexcept { tx.close(); }
+    };
+
+    std::coroutine_handle<promise_type> handle;
+    fast_task::oneshot_receiver<int> receiver;
+
+    void start_on(fast_task::scheduler::worker_pool& pool) {
+        handle.promise().target_pool = &pool;
+        auto h = handle;
+        handle = {};
+        pool.post(fast_task::task::create([h] { h.resume(); }));
+    }
+};
+
+template <>
+struct fast_task::foreign_coro_traits<foreign_exec_coro::promise_type> {
+    static constexpr bool enabled = true;
+
+    static fast_task::task make_bridge_task(std::coroutine_handle<foreign_exec_coro::promise_type> h) {
+        static fast_task::task_vtable vt{
+            nullptr,
+            nullptr,
+            [](void* addr) {
+                auto handle = std::coroutine_handle<foreign_exec_coro::promise_type>::from_address(addr);
+                auto& p = handle.promise();
+                p.resume_count.fetch_add(1, std::memory_order_release);
+                p.target_pool->post(fast_task::task::create([handle] { handle.resume(); }));
+            },
+            nullptr,
+            nullptr,
+            false
+        };
+        return fast_task::task(h.address(), &vt, /*is_restartable=*/false, /*is_on_scheduler=*/true);
+    }
+};
+
+static foreign_exec_coro run_foreign_exec_coro(
+    fast_task::manual_reset_event& ev,
+    std::atomic<int>& seen_resumes
+) {
+    co_await ev.async_wait();
+    seen_resumes.fetch_add(1, std::memory_order_release);
+    co_return 99;
+}
+
 struct custom_foreign_task_bridge {
     fast_task::task awaited;
 
@@ -298,6 +367,13 @@ int main() {
         fc.start_on(pool);
         ev.set();
         FT_CHECK(fc.receiver.get() == 42);
+
+        fast_task::manual_reset_event ev2;
+        std::atomic<int> seen{0};
+        auto fc2 = run_foreign_exec_coro(ev2, seen);
+        fc2.start_on(pool);
+        ev2.set();
+        FT_CHECK(fc2.receiver.get() == 99 && seen.load(std::memory_order_acquire) == 1);
     }
 
     pool.wait_idle(fast_task::time_point::max());

@@ -11,7 +11,7 @@
 
 #include <tasks/io/linux/linux_state.hpp>
 
-#if FT_ENABLE_IO_URING
+#if FT_HAS_IO_URING
 
 #include <atomic>
 #include <cstdint>
@@ -54,7 +54,7 @@ namespace fast_task::io {
     }
 }
 
-#endif /* FT_ENABLE_IO_URING */
+#endif /* FT_HAS_IO_URING */
 
 #endif /* !_WIN32 */
 

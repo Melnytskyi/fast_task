@@ -64,7 +64,6 @@ namespace fast_task::net {
             return tcp_error::remote_close;
         case WSAECONNABORTED:
         case WSA_OPERATION_ABORTED:
-        case ERROR_OPERATION_ABORTED:
         case WSAECANCELLED:
         case WSAENETRESET:
             return tcp_error::local_close;

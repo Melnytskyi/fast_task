@@ -43,6 +43,7 @@ namespace fast_task::file {
             storage_t op_;
             fast_task::time_point deadline_{fast_task::time_point::max()};
             enter_state state_{};
+            enter_state timer_state_{};
 
             template <typename U, bool O2, bool E2, bool T2>
             friend class io_op_awaiter;
@@ -66,8 +67,8 @@ namespace fast_task::file {
 
             io_op_awaiter(const io_op_awaiter&) = delete;
             io_op_awaiter& operator=(const io_op_awaiter&) = delete;
-            io_op_awaiter(io_op_awaiter&&) = default;
-            io_op_awaiter& operator=(io_op_awaiter&&) = default;
+            io_op_awaiter(io_op_awaiter&&) = delete;
+            io_op_awaiter& operator=(io_op_awaiter&&) = delete;
 
             bool await_ready() noexcept {
                 if (ref().is_done())
@@ -79,12 +80,12 @@ namespace fast_task::file {
                 return false;
             }
 
-            template <std::derived_from<task_promise_base> Promise>
+            template <class Promise>
             bool await_suspend(std::coroutine_handle<Promise> h) {
                 if constexpr (Timed)
-                    return !ref().enter_wait_until(h.promise().task_object, state_, deadline_);
+                    return !ref().enter_wait_until(fast_task::detail::await_task_for(h), state_, timer_state_, deadline_);
                 else
-                    return !ref().enter_wait(h.promise().task_object, state_);
+                    return !ref().enter_wait(fast_task::detail::await_task_for(h), state_);
             }
 
             final_ret_t await_resume() {
@@ -145,9 +146,9 @@ namespace fast_task::file {
                 return op.is_done();
             }
 
-            template <std::derived_from<task_promise_base> Promise>
+            template <class Promise>
             bool await_suspend(std::coroutine_handle<Promise> h) {
-                return !op.enter_cancel(h.promise().task_object, state);
+                return !op.enter_cancel(fast_task::detail::await_task_for(h), state);
             }
 
             void await_resume() noexcept {}
@@ -235,11 +236,11 @@ namespace fast_task::file {
                 return false;
             }
 
-            template <std::derived_from<task_promise_base> Promise>
+            template <class Promise>
             bool await_suspend(std::coroutine_handle<Promise> h) {
                 if constexpr (Timed)
                     set_next_file_deadline(deadline_);
-                const bool sync_done = starter_.start(h.promise().task_object, state_);
+                const bool sync_done = starter_.start(fast_task::detail::await_task_for(h), state_);
                 if (sync_done) {
                     if constexpr (Timed)
                         clear_next_file_deadline();

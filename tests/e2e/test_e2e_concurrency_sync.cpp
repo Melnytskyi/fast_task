@@ -121,7 +121,6 @@ namespace {
                         }
                     },
                     nullptr,
-                    fast_task::no_deadline,
                     fast_task::task_priority::normal,
                     true
                 );
@@ -957,7 +956,7 @@ TEST(ConcurrencySyncTier2, TransferToFailureModesAndReturnValues) {
     ASSERT_TRUE(wait_workers(pool_a, 1));
     ASSERT_TRUE(wait_workers(pool_b, 1));
 
-    auto dummy_sched = fast_task::task::create([] {}, nullptr, fast_task::no_deadline, fast_task::task_priority::normal, true);
+    auto dummy_sched = fast_task::task::create([] {}, nullptr, fast_task::task_priority::normal, true);
 
     // 1. Native thread -> returns false
     EXPECT_FALSE(fast_task::this_task::transfer_to(dummy_sched));
@@ -972,7 +971,7 @@ TEST(ConcurrencySyncTier2, TransferToFailureModesAndReturnValues) {
 
     // 3. Self-transfer, non-scheduler target, and cross-pool target -> all return false
     auto non_sched_target = fast_task::task::create([] {});
-    auto cross_pool_target = fast_task::task::create([] {}, nullptr, fast_task::no_deadline, fast_task::task_priority::normal, true);
+    auto cross_pool_target = fast_task::task::create([] {}, nullptr, fast_task::task_priority::normal, true);
     pool_b.bind(cross_pool_target);
 
     bool self_failed = false;
@@ -986,7 +985,6 @@ TEST(ConcurrencySyncTier2, TransferToFailureModesAndReturnValues) {
             cross_pool_failed = !fast_task::this_task::transfer_to(cross_pool_target);
         },
         nullptr,
-        fast_task::no_deadline,
         fast_task::task_priority::normal,
         true
     );

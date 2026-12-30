@@ -29,9 +29,6 @@ namespace fast_task::c_api_detail {
     ft_status_t translate_exception() noexcept {
         try {
             throw;
-        } catch (const fast_task::task_cancellation&) {
-            set_last_error("Task cancelled");
-            return FT_STATUS_CANCELLED;
         } catch (const fast_task::invalid_switch& e) {
             set_last_error(e.what());
             return FT_STATUS_INVALID_SWITCH;
@@ -300,7 +297,6 @@ namespace fast_task::c_api_detail {
         void* user_data,
         void (*destroy_user_data)(void*),
         void (*on_exception)(void*, const char*),
-        ft_time_point_ns timeout,
         ft_task_priority_t priority,
         bool is_on_scheduler
     ) {
@@ -312,7 +308,6 @@ namespace fast_task::c_api_detail {
         return fast_task::task::create(
             [st]() { st->run(); },
             [st](const std::exception_ptr& ep) { st->handle_ex(ep); },
-            ns_to_tp(timeout),
             to_cpp_prio(priority),
             is_on_scheduler
         );
@@ -335,7 +330,7 @@ const char* ft_last_error_message(void) {
 const char* ft_status_string(ft_status_t status) {
     switch (status) {
     case FT_STATUS_OK: return "ok";
-    case FT_STATUS_CANCELLED: return "cancelled";
+    case FT_STATUS_CANCELED: return "canceled";
     case FT_STATUS_TIMED_OUT: return "timed_out";
     case FT_STATUS_WOULD_BLOCK: return "would_block";
     case FT_STATUS_INVALID_ARGUMENT: return "invalid_argument";
@@ -424,12 +419,11 @@ ft_task_t* ft_task_create(
     void* user_data,
     void (*destroy_user_data)(void* user_data),
     void (*on_exception)(void* user_data, const char* what),
-    ft_time_point_ns timeout,
     ft_task_priority_t priority,
     bool is_on_scheduler
 ) {
     try {
-        return new ft_task{make_c_task_impl(fn, user_data, destroy_user_data, on_exception, timeout, priority, is_on_scheduler)};
+        return new ft_task{make_c_task_impl(fn, user_data, destroy_user_data, on_exception, priority, is_on_scheduler)};
     } catch (...) {
         (void)translate_exception();
         return nullptr;
@@ -441,12 +435,11 @@ ft_task_t* ft_task_run(
     void* user_data,
     void (*destroy_user_data)(void* user_data),
     void (*on_exception)(void* user_data, const char* what),
-    ft_time_point_ns timeout,
     ft_task_priority_t priority,
     bool is_on_scheduler
 ) {
     try {
-        auto t = make_c_task_impl(fn, user_data, destroy_user_data, on_exception, timeout, priority, is_on_scheduler);
+        auto t = make_c_task_impl(fn, user_data, destroy_user_data, on_exception, priority, is_on_scheduler);
         t.start();
         return new ft_task{std::move(t)};
     } catch (...) {
@@ -456,16 +449,16 @@ ft_task_t* ft_task_run(
 }
 
 ft_task_t* ft_task_create_simple(void (*fn)(void* user_data), void* user_data) {
-    return ft_task_create(fn, user_data, nullptr, nullptr, FT_NO_DEADLINE, FT_PRIORITY_HIGH, true);
+    return ft_task_create(fn, user_data, nullptr, nullptr, FT_PRIORITY_HIGH, true);
 }
 
 ft_task_t* ft_task_run_simple(void (*fn)(void* user_data), void* user_data) {
-    return ft_task_run(fn, user_data, nullptr, nullptr, FT_NO_DEADLINE, FT_PRIORITY_HIGH, true);
+    return ft_task_run(fn, user_data, nullptr, nullptr, FT_PRIORITY_HIGH, true);
 }
 
 ft_task_t* ft_task_create_empty(bool is_on_scheduler) {
     try {
-        return new ft_task{fast_task::task::create(nullptr, nullptr, fast_task::no_deadline, fast_task::task_priority::high, is_on_scheduler)};
+        return new ft_task{fast_task::task::create(nullptr, nullptr, fast_task::task_priority::high, is_on_scheduler)};
     } catch (...) {
         (void)translate_exception();
         return nullptr;
@@ -570,15 +563,6 @@ void ft_task_set_priority(const ft_task_t* task, ft_task_priority_t priority) {
 
 ft_task_priority_t ft_task_get_priority(const ft_task_t* task) {
     return task ? static_cast<ft_task_priority_t>(task->value.get_priority()) : FT_PRIORITY_HIGH;
-}
-
-void ft_task_set_timeout(const ft_task_t* task, ft_time_point_ns timeout) {
-    if (task)
-        task->value.set_timeout(ns_to_tp(timeout));
-}
-
-ft_time_point_ns ft_task_get_timeout(const ft_task_t* task) {
-    return task ? tp_to_ns(task->value.get_timeout()) : FT_NO_DEADLINE;
 }
 
 size_t ft_task_counter_interrupt(const ft_task_t* task) {
@@ -696,11 +680,11 @@ ft_status_t ft_task_enter_wait(const ft_task_t* awaited, const ft_task_t* waiter
     });
 }
 
-ft_status_t ft_task_enter_wait_until(const ft_task_t* awaited, const ft_task_t* waiter, ft_enter_state_t* state, ft_time_point_ns deadline, bool* out_ready) {
-    if (!awaited || !waiter || !state)
+ft_status_t ft_task_enter_wait_until(const ft_task_t* awaited, const ft_task_t* waiter, ft_enter_state_t* state, ft_enter_state_t* timer_state, ft_time_point_ns deadline, bool* out_ready) {
+    if (!awaited || !waiter || !state || !timer_state)
         return FT_STATUS_INVALID_ARGUMENT;
     return ft_try_status([&]() {
-        bool ready = awaited->value.enter_wait_until(waiter->value, *as_cpp_enter(state), ns_to_tp(deadline));
+        bool ready = awaited->value.enter_wait_until(waiter->value, *as_cpp_enter(state), *as_cpp_enter(timer_state), ns_to_tp(deadline));
         if (out_ready)
             *out_ready = ready;
     });
@@ -783,16 +767,16 @@ ft_worker_pool_t* ft_this_task_current_pool(void) {
     }
 }
 
-ft_status_t ft_this_task_check_cancellation(void) {
-    FT_TRY_STATUS(fast_task::this_task::check_cancellation());
+bool ft_this_task_check_cancellation(void) {
+    return fast_task::this_task::check_cancellation();
 }
 
 bool ft_this_task_is_cancellation_requested(void) {
     return fast_task::this_task::is_cancellation_requested();
 }
 
-ft_status_t ft_this_task_self_cancel(void) {
-    FT_TRY_STATUS(fast_task::this_task::self_cancel());
+void ft_this_task_self_cancel(void) {
+    fast_task::this_task::self_cancel();
 }
 
 ft_status_t ft_this_task_transfer_to(const ft_task_t* target, bool* out_transferred) {

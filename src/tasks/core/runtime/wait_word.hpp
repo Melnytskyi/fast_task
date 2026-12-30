@@ -11,7 +11,7 @@
 #include <cstdint>
 
 #include <fast_task/clock.hpp>
-#include <fast_task/internal/futex.hpp>
+#include <fast_task/futex.hpp>
 #include <fast_task/shared.hpp>
 #include <tasks/core/runtime/futex_global.hpp>
 #include <tasks/util/log.hpp>
@@ -32,7 +32,7 @@ namespace fast_task {
         std::atomic<uint32_t> active_wakers{0};
         [[maybe_unused]] uint32_t reserved_{0};
 
-        static void release_waiter_bit(void* addr, size_t, bool has_remaining) noexcept {
+        static void release_waiter_bit(void* addr, size_t, bool has_remaining, void*) noexcept {
             auto& st = *reinterpret_cast<std::atomic<uint64_t>*>(addr);
             if (has_remaining)
                 st.fetch_or(waiter_bit, std::memory_order_release);
@@ -40,22 +40,22 @@ namespace fast_task {
                 st.fetch_and(epoch_mask, std::memory_order_release);
         }
 
-        static bool check_epoch_changed(void* addr, void* expected_epoch_ptr) noexcept {
+        static futex::check_result check_epoch_changed(void* addr, void* expected_epoch_ptr) noexcept {
             auto& st = *reinterpret_cast<std::atomic<uint64_t>*>(addr);
             const uint64_t expected_epoch = *reinterpret_cast<const uint64_t*>(expected_epoch_ptr);
             uint64_t cur = st.load(std::memory_order_acquire);
             for (;;) {
                 if ((cur & epoch_mask) != expected_epoch)
-                    return true;
+                    return futex::check_result::ready;
                 if ((cur & waiter_bit) != 0)
-                    return false;
+                    return futex::check_result::park;
                 if (st.compare_exchange_weak(
                         cur,
                         cur | waiter_bit,
                         std::memory_order_acq_rel,
                         std::memory_order_acquire
                     ))
-                    return false;
+                    return futex::check_result::park;
             }
         }
 
@@ -97,7 +97,7 @@ namespace fast_task {
             waker_guard wg(active_wakers);
             const uint64_t prev = state.fetch_add(epoch_step, std::memory_order_seq_cst);
             if ((prev & waiter_bit) != 0)
-                futex::wake_on_address(&state, &release_waiter_bit, SIZE_MAX);
+                futex::wake_on_address_with(&state, &release_waiter_bit, SIZE_MAX);
         }
 
         void bump_if_waiting() noexcept {
@@ -121,19 +121,19 @@ namespace fast_task {
                 uint64_t snap = state.load(std::memory_order_seq_cst) & epoch_mask;
                 if (pred())
                     return true;
-                if (!futex::enter_wait_on_address(task_obj, &state, &check_epoch_changed, st, &snap))
+                if (futex::enter_wait_on_address(task_obj, &state, &check_epoch_changed, st, &snap) == futex::enter_result::parked)
                     return false;
             }
         }
 
         template <class Pred>
-        bool enter_wait_until(const task& task_obj, enter_state& st, fast_task::time_point deadline, Pred&& pred) noexcept {
+        bool enter_wait_until(const task& task_obj, enter_state& st, enter_state& timer_st, fast_task::time_point deadline, Pred&& pred) noexcept {
             const bool bounded = deadline != fast_task::time_point::max() && !fast_task::is_no_deadline(deadline);
             for (;;) {
                 uint64_t snap = state.load(std::memory_order_seq_cst) & epoch_mask;
                 if (pred())
                     return true;
-                if (!futex::enter_wait_on_address_until(task_obj, &state, &check_epoch_changed, st, deadline, &snap))
+                if (futex::enter_wait_on_address_until(task_obj, &state, &check_epoch_changed, st, timer_st, deadline, &snap) == futex::enter_result::parked)
                     return false;
                 if (pred())
                     return true;

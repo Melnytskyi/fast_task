@@ -10,6 +10,7 @@
 #include "../shared.hpp"
 #include "../task/scheduler.hpp"
 #include "../task/task.hpp"
+#include "foreign.hpp"
 #include "promise.hpp"
 #include <concepts>
 #include <memory>
@@ -47,22 +48,7 @@ namespace fast_task {
                 if constexpr (std::derived_from<Promise, task_promise_base>) {
                     return !t.enter_wait(h.promise().task_object, state);
                 } else {
-                    static task_vtable vt = {
-                        nullptr, //no special treatment for the on_await
-                        nullptr, //no special treatment for the on_cancel, the flag set automatically
-                        [](void* handle_addr) {
-                            std::coroutine_handle<>::from_address(handle_addr).resume();
-                        },
-                        nullptr,
-                        nullptr,
-                        false
-                    };
-                    auto bridge_task = fast_task::task(
-                        h.address(),
-                        &vt,
-                        false,
-                        true
-                    );
+                    auto bridge_task = detail::await_task_for(h);
                     if (!t || t.is_ended())
                         return false;
                     t.callback(bridge_task);
@@ -77,6 +63,9 @@ namespace fast_task {
 
     template <class T>
     class [[nodiscard]] task_coro;
+
+    template <class T>
+    class task_auto_start_coro;
 
     namespace detail {
         template <class DerivedPromise>
@@ -215,155 +204,188 @@ namespace fast_task {
         std::variant<has_result, std::exception_ptr, no_result> results = no_result{};
     };
 
-    template <class T>
-    class [[nodiscard]] task_coro {
-    protected:
-        template <class PromiseType, bool MoveResult>
-        struct result_awaiter_impl {
-            enter_state state;
+    namespace detail {
+        // Shared non-virtual base for task_coro<T> and task_auto_start_coro<T>.
+        // Keeping them as distinct sibling types prevents slicing a task_auto_start_coro<T>
+        // into a task_coro<T> (which would interpret the frame with the wrong promise_type).
+        template <class T, class PromiseType>
+        class task_coro_base {
+        protected:
             fast_task::task task_handle;
 
-            bool await_ready() noexcept {
-                return !task_handle || task_handle.is_ended();
-            }
+            explicit task_coro_base(task t) noexcept : task_handle(std::move(t)) {}
 
-            template <class Promise>
-            bool await_suspend(std::coroutine_handle<Promise> h) {
-                if constexpr (std::derived_from<Promise, task_promise_base>) {
-                    return !task_handle.enter_wait(h.promise().task_object, state);
-                } else {
-                    static task_vtable vt = {
-                        nullptr, //no special treatment for the on_await
-                        nullptr, //no special treatment for the on_cancel, the flag set automatically
-                        [](void* handle_addr) {
-                            std::coroutine_handle<>::from_address(handle_addr).resume();
-                        },
-                        nullptr,
-                        nullptr,
-                        false
-                    };
-                    auto bridge_task = fast_task::task(
-                        h.address(),
-                        &vt,
-                        false,
-                        true
-                    );
-                    if (!task_handle || task_handle.is_ended())
-                        return false;
-                    task_handle.callback(bridge_task);
-                    task_handle.start();
-                    return true;
+            template <bool MoveResult>
+            struct result_awaiter_impl {
+                enter_state state;
+                fast_task::task task_handle;
+
+                bool await_ready() noexcept {
+                    return !task_handle || task_handle.is_ended();
                 }
-            }
 
-            using return_type = std::conditional_t<
-                std::is_same_v<T, void>,
-                void,
-                std::conditional_t<
-                    std::is_reference_v<T>,
-                    T,
-                    std::conditional_t<MoveResult, T, std::add_lvalue_reference_t<const T>>
-                >
-            >;
+                template <class Promise>
+                bool await_suspend(std::coroutine_handle<Promise> h) {
+                    if constexpr (std::derived_from<Promise, task_promise_base>) {
+                        return !task_handle.enter_wait(h.promise().task_object, state);
+                    } else {
+                        auto bridge_task = detail::await_task_for(h);
+                        if (!task_handle || task_handle.is_ended())
+                            return false;
+                        task_handle.callback(bridge_task);
+                        task_handle.start();
+                        return true;
+                    }
+                }
 
-            return_type await_resume() {
-                void* handle_address = nullptr;
-                task_handle.access_dummy([&](void* data) {
-                    handle_address = data;
-                });
+                using return_type = std::conditional_t<
+                    std::is_same_v<T, void>,
+                    void,
+                    std::conditional_t<
+                        std::is_reference_v<T>,
+                        T,
+                        std::conditional_t<MoveResult, T, std::add_lvalue_reference_t<const T>>
+                    >
+                >;
 
-                if (!handle_address)
-                    throw no_return_value{};
+                return_type await_resume() {
+                    void* handle_address = nullptr;
+                    task_handle.access_dummy([&](void* data) {
+                        handle_address = data;
+                    });
 
-                auto handle = std::coroutine_handle<PromiseType>::from_address(handle_address);
-                PromiseType& promise = handle.promise();
+                    if (!handle_address)
+                        throw no_return_value{};
+
+                    auto handle = std::coroutine_handle<PromiseType>::from_address(handle_address);
+                    PromiseType& promise = handle.promise();
+                    if constexpr (std::is_same_v<T, void>) {
+                        promise.result();
+                    } else if constexpr (std::is_reference_v<T>) {
+                        return promise.result();
+                    } else if constexpr (MoveResult) {
+                        return std::move(promise.result());
+                    } else {
+                        return promise.result();
+                    }
+                }
+            };
+
+            template <bool MoveResult>
+            static auto sync_get_impl(const fast_task::task& handle)
+                -> std::conditional_t<
+                    std::is_same_v<T, void>,
+                    void,
+                    std::conditional_t<
+                        std::is_reference_v<T>,
+                        T,
+                        std::conditional_t<MoveResult, T, std::add_lvalue_reference_t<const T>>
+                    >
+                > {
+                handle.await_task();
                 if constexpr (std::is_same_v<T, void>) {
-                    promise.result();
+                    handle.access_dummy([](void* addr) {
+                        if (!addr)
+                            throw no_return_value{};
+                        auto h = std::coroutine_handle<PromiseType>::from_address(addr);
+                        h.promise().result();
+                    });
                 } else if constexpr (std::is_reference_v<T>) {
-                    return promise.result();
-                } else if constexpr (MoveResult) {
-                    return std::move(promise.result());
+                    std::remove_reference_t<T>* ptr = nullptr;
+                    handle.access_dummy([&ptr](void* addr) {
+                        if (!addr)
+                            throw no_return_value{};
+                        auto h = std::coroutine_handle<PromiseType>::from_address(addr);
+                        ptr = std::addressof(h.promise().result());
+                    });
+                    if (!ptr)
+                        throw no_return_value{};
+                    return *ptr;
+                } else if constexpr (!MoveResult) {
+                    const T* ptr = nullptr;
+                    handle.access_dummy([&ptr](void* addr) {
+                        if (!addr)
+                            throw no_return_value{};
+                        auto h = std::coroutine_handle<PromiseType>::from_address(addr);
+                        ptr = std::addressof(h.promise().result());
+                    });
+                    if (!ptr)
+                        throw no_return_value{};
+                    return *ptr;
                 } else {
-                    return promise.result();
+                    std::optional<T> result;
+                    handle.access_dummy([&result](void* addr) {
+                        if (!addr)
+                            throw no_return_value{};
+                        auto h = std::coroutine_handle<PromiseType>::from_address(addr);
+                        if constexpr (std::is_move_constructible_v<T>)
+                            result.emplace(std::move(h.promise().result()));
+                        else
+                            result.emplace(h.promise().result());
+                    });
+                    if (!result.has_value())
+                        throw no_return_value{};
+                    return std::move(*result);
                 }
+            }
+
+        public:
+            task_coro_base(task_coro_base&&) noexcept = default;
+            task_coro_base& operator=(task_coro_base&&) noexcept = default;
+
+            task_coro_base(const task_coro_base&) = delete;
+            task_coro_base& operator=(const task_coro_base&) = delete;
+
+            const fast_task::task* operator->() const {
+                return &task_handle;
+            }
+
+            operator fast_task::task() const {
+                return task_handle;
+            }
+
+            fast_task::task get_task() const {
+                return task_handle;
+            }
+
+            auto operator co_await() const& noexcept {
+                return result_awaiter_impl<false>{{}, task_handle};
+            }
+
+            auto operator co_await() && noexcept {
+                return result_awaiter_impl<true>{{}, std::move(task_handle)};
+            }
+
+            auto sync_get() const&
+                -> std::conditional_t<
+                    std::is_same_v<T, void>,
+                    void,
+                    std::conditional_t<std::is_reference_v<T>, T, std::add_lvalue_reference_t<const T>>
+                > {
+                return sync_get_impl<false>(task_handle);
+            }
+
+            auto sync_get() &&
+                -> std::conditional_t<std::is_same_v<T, void>, void, T> {
+                return sync_get_impl<true>(task_handle);
             }
         };
+    } // namespace detail
 
-        template <class PromiseType>
-        static T sync_get_impl(const fast_task::task& handle) {
-            handle.await_task();
-            if constexpr (std::is_same_v<T, void>) {
-                handle.access_dummy([](void* addr) {
-                    if (!addr)
-                        throw no_return_value{};
-                    auto h = std::coroutine_handle<PromiseType>::from_address(addr);
-                    h.promise().result();
-                });
-            } else if constexpr (std::is_reference_v<T>) {
-                std::remove_reference_t<T>* ptr = nullptr;
-                handle.access_dummy([&ptr](void* addr) {
-                    if (!addr)
-                        throw no_return_value{};
-                    auto h = std::coroutine_handle<PromiseType>::from_address(addr);
-                    ptr = std::addressof(h.promise().result());
-                });
-                if (!ptr)
-                    throw no_return_value{};
-                return *ptr;
-            } else {
-                std::optional<T> result;
-                handle.access_dummy([&result](void* addr) {
-                    if (!addr)
-                        throw no_return_value{};
-                    auto h = std::coroutine_handle<PromiseType>::from_address(addr);
-                    if constexpr (std::is_move_constructible_v<T>)
-                        result.emplace(std::move(h.promise().result()));
-                    else
-                        result.emplace(h.promise().result());
-                });
-                if (!result.has_value())
-                    throw no_return_value{};
-                return std::move(*result);
-            }
-        }
+    template <class T>
+    class [[nodiscard]] task_coro : public detail::task_coro_base<T, fast_task::task_promise<T>> {
+        friend struct task_promise<T>;
+        using base_t = detail::task_coro_base<T, fast_task::task_promise<T>>;
+
+        explicit task_coro(task t) noexcept : base_t(std::move(t)) {}
 
     public:
         using promise_type = fast_task::task_promise<T>;
 
-        fast_task::task task_handle;
-
-        task_coro(task t) : task_handle(std::move(t)) {}
-
         task_coro(task_coro&&) noexcept = default;
         task_coro& operator=(task_coro&&) noexcept = default;
-
         task_coro(const task_coro&) = delete;
         task_coro& operator=(const task_coro&) = delete;
-
-        const fast_task::task* operator->() const {
-            return &task_handle;
-        }
-
-        operator fast_task::task() const {
-            return task_handle;
-        }
-
-        fast_task::task get_task() const {
-            return task_handle;
-        }
-
-        auto operator co_await() const& noexcept {
-            return result_awaiter_impl<promise_type, false>{{}, task_handle};
-        }
-
-        auto operator co_await() && noexcept {
-            return result_awaiter_impl<promise_type, true>{{}, std::move(task_handle)};
-        }
-
-        template <class U = T>
-        U sync_get() const {
-            return sync_get_impl<promise_type>(task_handle);
-        }
     };
 
     template <class T>
@@ -385,59 +407,54 @@ namespace fast_task {
     }
 
     template <class T>
-    class task_auto_start_coro : public task_coro<T> {
+    struct task_auto_start_promise : public task_promise<T> {
+        task_auto_start_coro<T> get_return_object();
+
+        auto initial_suspend() noexcept {
+            struct auto_start_awaiter {
+                task_auto_start_promise& promise;
+
+                bool await_ready() noexcept {
+                    return false;
+                }
+
+                void await_suspend(std::coroutine_handle<>) {
+                    task t = std::move(promise.task_object);
+                    if (t)
+                        scheduler::start(std::move(t));
+                }
+
+                void await_resume() noexcept {}
+            };
+
+            return auto_start_awaiter{*this};
+        }
+    };
+
+    template <class T>
+    class task_auto_start_coro : public detail::task_coro_base<T, task_auto_start_promise<T>> {
+        friend struct task_auto_start_promise<T>;
+        using base_t = detail::task_coro_base<T, task_auto_start_promise<T>>;
+
+        explicit task_auto_start_coro(task t) noexcept : base_t(std::move(t)) {}
+
     public:
-        struct promise_type : public task_promise<T> {
-            task_auto_start_coro<T> get_return_object() {
-                task t = task_promise<T>::create_task_for(
-                    std::coroutine_handle<promise_type>::from_promise(*this)
-                );
-                this->task_object = t;
-                return task_auto_start_coro<T>{std::move(t)};
-            }
-
-            auto initial_suspend() noexcept {
-                struct auto_start_awaiter {
-                    promise_type& promise;
-
-                    bool await_ready() noexcept {
-                        return false;
-                    }
-
-                    void await_suspend(std::coroutine_handle<>) {
-                        task t = std::move(promise.task_object);
-                        if (t)
-                            scheduler::start(std::move(t));
-                    }
-
-                    void await_resume() noexcept {}
-                };
-
-                return auto_start_awaiter{*this};
-            }
-        };
-
-        task_auto_start_coro(task t) : task_coro<T>(std::move(t)) {}
+        using promise_type = task_auto_start_promise<T>;
 
         task_auto_start_coro(task_auto_start_coro&&) noexcept = default;
         task_auto_start_coro& operator=(task_auto_start_coro&&) noexcept = default;
-
         task_auto_start_coro(const task_auto_start_coro&) = delete;
         task_auto_start_coro& operator=(const task_auto_start_coro&) = delete;
-
-        auto operator co_await() const& noexcept {
-            return typename task_coro<T>::template result_awaiter_impl<promise_type, false>{{}, this->task_handle};
-        }
-
-        auto operator co_await() && noexcept {
-            return typename task_coro<T>::template result_awaiter_impl<promise_type, true>{{}, std::move(this->task_handle)};
-        }
-
-        template <class U = T>
-        U sync_get() const {
-            return task_coro<T>::template sync_get_impl<promise_type>(this->task_handle);
-        }
     };
+
+    template <class T>
+    inline task_auto_start_coro<T> task_auto_start_promise<T>::get_return_object() {
+        task t = task_promise<T>::create_task_for(
+            std::coroutine_handle<task_auto_start_promise<T>>::from_promise(*this)
+        );
+        this->task_object = t;
+        return task_auto_start_coro<T>{std::move(t)};
+    }
 }
 
 template <class T, class... Args>

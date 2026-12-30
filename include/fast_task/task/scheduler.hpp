@@ -323,6 +323,7 @@ namespace fast_task {
                     bool adaptive_ring_sizing = true;             // Step down entries on -ENOMEM before failing
                     bool enable_sqpoll = false;                   // Opt-in IORING_SETUP_SQPOLL on shared ring
                     uint32_t sqpoll_idle_ms = 2000;
+                    uint32_t park_spin_iters = 64;                // Bounded user-space CQ spin before kernel wait (0 disables)
                 };
 
                 // Linux epoll cannot poll regular disk files (epoll_ctl returns EPERM on regular files).

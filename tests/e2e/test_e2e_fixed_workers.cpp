@@ -648,7 +648,6 @@ TEST(E2EFixedWorkers, CombinedPriorityFifoBusySpinAndCountersDisabled) {
             order.push_back(1);
         },
         nullptr,
-        fast_task::no_deadline,
         fast_task::task_priority::low
     );
     auto high_task = fast_task::task::create(
@@ -657,7 +656,6 @@ TEST(E2EFixedWorkers, CombinedPriorityFifoBusySpinAndCountersDisabled) {
             order.push_back(2);
         },
         nullptr,
-        fast_task::no_deadline,
         fast_task::task_priority::high
     );
 

@@ -170,8 +170,31 @@ namespace fast_task::coroutine {
 
     template <class T>
     task_auto_start_coro<void> wait_all(T coros) {
-        for (auto& coro : coros)
-            co_await coro;
+        if (coros.empty())
+            co_return;
+        for (auto& coro : coros) {
+            auto t = coro.get_task();
+            if (t && !t.is_ended())
+                fast_task::scheduler::start(std::move(t));
+        }
+        std::exception_ptr first_ex;
+        try {
+            for (auto& coro : coros)
+                co_await coro;
+        } catch (...) {
+            first_ex = std::current_exception();
+            for (auto& coro : coros)
+                coro->notify_cancel();
+        }
+        if (first_ex) {
+            for (auto& coro : coros) {
+                try {
+                    co_await coro.get_task();
+                } catch (...) {
+                }
+            }
+            std::rethrow_exception(first_ex);
+        }
         co_return;
     }
 

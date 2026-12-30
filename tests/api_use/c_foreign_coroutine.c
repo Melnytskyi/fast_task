@@ -64,15 +64,18 @@
 typedef struct ft_pt_header {
     unsigned pc;
     ft_enter_state_t es;
+    ft_enter_state_t timer_es;
 } ft_pt_header_t;
 
 static void ft_pt_init(ft_pt_header_t* pt) {
     pt->pc = 0;
     ft_enter_state_init(&pt->es);
+    ft_enter_state_init(&pt->timer_es);
 }
 
 static void ft_pt_destroy(ft_pt_header_t* pt) {
     ft_enter_state_release(&pt->es);
+    ft_enter_state_release(&pt->timer_es);
 }
 
 #define FT_PT_BEGIN(pt_ptr, self_var)                                                              \
@@ -211,6 +214,7 @@ static void pt_sync_on_start(void* state) {
             f->mtx,
             self,
             &f->pt.es,
+            &f->pt.timer_es,
             ft_deadline_after_ns(5LL * 1000LL * 1000LL),
             &acquired
         ),
@@ -596,7 +600,7 @@ int main(void) {
     {
         atomic_int child_acc = 0;
         ft_task_t* child = ft_task_create(
-            child_increment_fn, &child_acc, NULL, NULL, FT_NO_DEADLINE, FT_PRIORITY_NORMAL, false
+            child_increment_fn, &child_acc, NULL, NULL, FT_PRIORITY_NORMAL, false
         );
         FT_CHECK(child != NULL);
         FT_CHECK(ft_worker_pool_post(pool, child) == FT_STATUS_OK);
@@ -773,7 +777,7 @@ int main(void) {
         FT_CHECK(local_addr != NULL && ft_net_address_port(local_addr) != 0);
 
         ft_task_t* srv = ft_task_create(
-            tcp_ping_server_fn, listener, NULL, NULL, FT_NO_DEADLINE, FT_PRIORITY_HIGH, false
+            tcp_ping_server_fn, listener, NULL, NULL, FT_PRIORITY_HIGH, false
         );
         FT_CHECK(ft_worker_pool_post(pool, srv) == FT_STATUS_OK);
 

@@ -298,9 +298,9 @@ namespace fast_task::file {
         return awaiters.enter_wait(t, state, [this] { return fullifed.load(std::memory_order_acquire); });
     }
 
-    bool File_::enter_wait_until(const task& t, enter_state& state, fast_task::time_point tp) noexcept {
+    bool File_::enter_wait_until(const task& t, enter_state& state, enter_state& timer_state, fast_task::time_point tp) noexcept {
         flush_and_poll_if_pending();
-        return awaiters.enter_wait_until(t, state, tp, [this] { return fullifed.load(std::memory_order_acquire); });
+        return awaiters.enter_wait_until(t, state, timer_state, tp, [this] { return fullifed.load(std::memory_order_acquire); });
     }
 
     bool File_::enter_cancel(const task& t, enter_state& state) noexcept {

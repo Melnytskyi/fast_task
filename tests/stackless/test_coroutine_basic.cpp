@@ -88,7 +88,7 @@ TEST_F(CoroutineBasicTest, MoveOnlyReturnValue) {
         co_return std::make_unique<int>(77);
     }();
     fast_task::scheduler::start(producer.get_task());
-    auto res = producer.sync_get();
+    auto res = std::move(producer).sync_get();
     ASSERT_NE(res, nullptr);
     EXPECT_EQ(*res, 77);
 }

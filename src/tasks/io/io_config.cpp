@@ -39,6 +39,7 @@ namespace fast_task::io {
         std::atomic<bool> g_worker_uring_enabled{FT_HAS_IO_URING != 0};
         std::atomic<bool> g_dedicated_polling{false};
         std::atomic<uint8_t> g_submit_batch_size{32};
+        std::atomic<uint32_t> g_park_spin_iters{64};
         std::atomic<uint8_t> g_active_backend{static_cast<uint8_t>(scheduler::io::active_backend::automatic)};
         std::atomic<bool> g_io_initialized{false};
 
@@ -179,6 +180,10 @@ namespace fast_task::io {
                 g_worker_uring_enabled.store(worker_uring_on, std::memory_order_release);
                 g_dedicated_polling.store(dedicated, std::memory_order_release);
                 g_submit_batch_size.store(submit_batch, std::memory_order_release);
+                g_park_spin_iters.store(
+                    (next.kind == active_backend_kind::io_uring) ? next.uring.park_spin_iters : 64u,
+                    std::memory_order_release
+                );
                 if (mark_initialized)
                     mark_io_initialized();
             }
@@ -276,7 +281,8 @@ namespace fast_task::io {
             if (ctx.stopped.load(std::memory_order_acquire))
                 return;
             detail::stop_pollers_unlocked();
-            while ((ctx.lifecycle.load(std::memory_order_acquire) & ~io_reactor_context::stopping_bit) != 0) {
+            while ((ctx.lifecycle.load(std::memory_order_acquire) & ~io_reactor_context::stopping_bit) != 0 ||
+                   ctx.active_worker_rings.load(std::memory_order_acquire) != 0) {
                 if (io_backend* b = ctx.backend.load(std::memory_order_acquire))
                     b->wake();
                 std::this_thread::yield();

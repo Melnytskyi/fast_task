@@ -10,7 +10,7 @@
 #include "fwd.hpp"
 
 
-#if __cplusplus >= 202002
+#if FT_HAS_CXX20
     #include "../coroutine/core.hpp"
     #include "../coroutine/detail/lock_misc.hpp"
 #endif
@@ -41,14 +41,14 @@ namespace fast_task {
 
 
         bool enter_wait(const task&, enter_state& task);
-        bool enter_wait_until(const task&, enter_state& task, fast_task::time_point);
+        bool enter_wait_until(const task&, enter_state& task, enter_state& timer_state, fast_task::time_point);
 
         template <class Rep, class Period>
         bool try_lock_for(const std::chrono::duration<Rep, Period>& duration) {
             return try_lock_until(fast_task::deadline_after(duration));
         }
 
-#if __cplusplus >= 202002
+#if FT_HAS_CXX20
         [[nodiscard]] auto async_lock() {
             return detail::async_lock(*this);
         }
@@ -98,14 +98,14 @@ namespace fast_task {
         bool is_locked() const noexcept;
 
         bool enter_wait(const task& task, enter_state& st);
-        bool enter_wait_until(const task& task, enter_state& st, fast_task::time_point time_point);
+        bool enter_wait_until(const task& task, enter_state& st, enter_state& timer_state, fast_task::time_point time_point);
 
         template <class Rep, class Period>
         bool try_lock_for(const std::chrono::duration<Rep, Period>& duration) {
             return try_lock_until(fast_task::deadline_after(duration));
         }
 
-#if __cplusplus >= 202002
+#if FT_HAS_CXX20
         [[nodiscard]] auto async_lock() {
             return detail::async_lock(*this);
         }
@@ -153,14 +153,14 @@ namespace fast_task {
 
 
         bool enter_wait(const task&, enter_state& task);
-        bool enter_wait_until(const task&, enter_state& task, fast_task::time_point);
+        bool enter_wait_until(const task&, enter_state& task, enter_state& timer_state, fast_task::time_point);
 
         template <class Rep, class Period>
         bool try_lock_for(const std::chrono::duration<Rep, Period>& duration) {
             return try_lock_until(fast_task::deadline_after(duration));
         }
 
-#if __cplusplus >= 202002
+#if FT_HAS_CXX20
         [[nodiscard]] auto async_lock() {
             return detail::async_lock(*this);
         }
@@ -176,7 +176,7 @@ namespace fast_task {
 #endif
     };
 
-#if __cplusplus >= 202002
+#if FT_HAS_CXX20
     namespace detail {
         template <class RwMutex>
         struct rw_read_lock_awaiter {
@@ -187,9 +187,9 @@ namespace fast_task {
                 return mutex.try_read_lock();
             }
 
-            template <std::derived_from<task_promise_base> Promise>
+            template <class Promise>
             bool await_suspend(std::coroutine_handle<Promise> h) {
-                return !mutex.enter_read_wait(h.promise().task_object, state);
+                return !mutex.enter_read_wait(detail::await_task_for(h), state);
             }
 
             void await_resume() noexcept {
@@ -206,9 +206,9 @@ namespace fast_task {
                 return mutex.try_write_lock();
             }
 
-            template <std::derived_from<task_promise_base> Promise>
+            template <class Promise>
             bool await_suspend(std::coroutine_handle<Promise> h) {
-                return !mutex.enter_write_wait(h.promise().task_object, state);
+                return !mutex.enter_write_wait(detail::await_task_for(h), state);
             }
 
             void await_resume() noexcept {
@@ -219,6 +219,7 @@ namespace fast_task {
         template <class RwMutex>
         struct rw_try_read_lock_until_awaiter {
             enter_state state;
+            enter_state timer_state;
             RwMutex& mutex;
             fast_task::time_point time_point;
             fast_task::task task_obj;
@@ -233,10 +234,10 @@ namespace fast_task {
                 return false;
             }
 
-            template <std::derived_from<task_promise_base> Promise>
+            template <class Promise>
             bool await_suspend(std::coroutine_handle<Promise> h) {
-                task_obj = h.promise().task_object;
-                if (mutex.enter_read_wait_until(task_obj, state, time_point)) {
+                task_obj = detail::await_task_for(h);
+                if (mutex.enter_read_wait_until(task_obj, state, timer_state, time_point)) {
                     successful = !task_obj.has_wait_timed_out();
                     return false;
                 }
@@ -246,12 +247,11 @@ namespace fast_task {
 
             bool await_resume() noexcept {
                 state.release();
+                timer_state.release();
                 if (successful)
                     return true;
                 if (suspended)
                     successful = !task_obj.has_wait_timed_out();
-                if (!successful)
-                    mutex.cleanup_timed_out_write_waiter();
                 return successful;
             }
         };
@@ -259,6 +259,7 @@ namespace fast_task {
         template <class RwMutex>
         struct rw_try_write_lock_until_awaiter {
             enter_state state;
+            enter_state timer_state;
             RwMutex& mutex;
             fast_task::time_point time_point;
             fast_task::task task_obj;
@@ -273,10 +274,10 @@ namespace fast_task {
                 return false;
             }
 
-            template <std::derived_from<task_promise_base> Promise>
+            template <class Promise>
             bool await_suspend(std::coroutine_handle<Promise> h) {
-                task_obj = h.promise().task_object;
-                if (mutex.enter_write_wait_until(task_obj, state, time_point)) {
+                task_obj = detail::await_task_for(h);
+                if (mutex.enter_write_wait_until(task_obj, state, timer_state, time_point)) {
                     successful = !task_obj.has_wait_timed_out();
                     return false;
                 }
@@ -286,6 +287,7 @@ namespace fast_task {
 
             bool await_resume() noexcept {
                 state.release();
+                timer_state.release();
                 if (successful)
                     return true;
                 if (suspended)
@@ -315,7 +317,6 @@ namespace fast_task {
 #endif
 
     class FT_API rw_mutex {
-        friend struct detail::rw_try_read_lock_until_awaiter<rw_mutex>;
         friend struct detail::rw_try_write_lock_until_awaiter<rw_mutex>;
         friend struct debug::_debug_collect;
 
@@ -359,8 +360,8 @@ namespace fast_task {
             return (state & private_values::OWNERSHIP_MASK) == 0;
         }
 
-        static bool read_probe(void* state_address, void*) noexcept;
-        static bool write_probe(void* state_address, void*) noexcept;
+        static futex::check_result read_probe(void* state_address, void*) noexcept;
+        static futex::check_result write_probe(void* state_address, void*) noexcept;
 
         static size_t wake_writers(private_values& values, size_t count);
         static size_t wake_readers(private_values& values);
@@ -416,10 +417,10 @@ namespace fast_task {
 
 
         bool enter_read_wait(const task&, enter_state& task);
-        bool enter_read_wait_until(const task&, enter_state& task, fast_task::time_point);
+        bool enter_read_wait_until(const task&, enter_state& task, enter_state& timer_state, fast_task::time_point);
 
         bool enter_write_wait(const task&, enter_state& task);
-        bool enter_write_wait_until(const task&, enter_state& task, fast_task::time_point);
+        bool enter_write_wait_until(const task&, enter_state& task, enter_state& timer_state, fast_task::time_point);
 
         template <class Rep, class Period>
         bool try_read_lock_for(const std::chrono::duration<Rep, Period>& duration) {
@@ -430,7 +431,7 @@ namespace fast_task {
         bool try_write_lock_for(const std::chrono::duration<Rep, Period>& duration) {
             return try_write_lock_until(fast_task::deadline_after(duration));
         }
-#if __cplusplus >= 202002
+#if FT_HAS_CXX20
         [[nodiscard]] auto async_read_lock() {
             return detail::rw_read_lock_awaiter<rw_mutex>{{}, *this};
         }
@@ -440,7 +441,7 @@ namespace fast_task {
         }
 
         [[nodiscard]] auto async_try_read_lock_until(fast_task::time_point time_point) {
-            return detail::rw_try_read_lock_until_awaiter<rw_mutex>{{}, *this, time_point, {}};
+            return detail::rw_try_read_lock_until_awaiter<rw_mutex>{{}, {}, *this, time_point, {}};
         }
 
         template <class Rep, class Period>
@@ -449,7 +450,7 @@ namespace fast_task {
         }
 
         [[nodiscard]] auto async_try_write_lock_until(fast_task::time_point time_point) {
-            return detail::rw_try_write_lock_until_awaiter<rw_mutex>{{}, *this, time_point, {}};
+            return detail::rw_try_write_lock_until_awaiter<rw_mutex>{{}, {}, *this, time_point, {}};
         }
 
         template <class Rep, class Period>
@@ -468,7 +469,6 @@ namespace fast_task {
     };
 
     class FT_API slim_rw_mutex {
-        friend struct detail::rw_try_read_lock_until_awaiter<slim_rw_mutex>;
         friend struct detail::rw_try_write_lock_until_awaiter<slim_rw_mutex>;
 
         static constexpr uint64_t READER_ONE = 1;
@@ -529,10 +529,10 @@ namespace fast_task {
         }
 
         bool enter_read_wait(const task& task_obj, enter_state& st);
-        bool enter_read_wait_until(const task& task_obj, enter_state& st, fast_task::time_point time_point);
+        bool enter_read_wait_until(const task& task_obj, enter_state& st, enter_state& timer_state, fast_task::time_point time_point);
 
         bool enter_write_wait(const task& task_obj, enter_state& st);
-        bool enter_write_wait_until(const task& task_obj, enter_state& st, fast_task::time_point time_point);
+        bool enter_write_wait_until(const task& task_obj, enter_state& st, enter_state& timer_state, fast_task::time_point time_point);
 
         template <class Rep, class Period>
         bool try_read_lock_for(const std::chrono::duration<Rep, Period>& duration) {
@@ -544,7 +544,7 @@ namespace fast_task {
             return try_write_lock_until(fast_task::deadline_after(duration));
         }
 
-#if __cplusplus >= 202002
+#if FT_HAS_CXX20
         [[nodiscard]] auto async_read_lock() {
             return detail::rw_read_lock_awaiter<slim_rw_mutex>{{}, *this};
         }
@@ -554,7 +554,7 @@ namespace fast_task {
         }
 
         [[nodiscard]] auto async_try_read_lock_until(fast_task::time_point time_point) {
-            return detail::rw_try_read_lock_until_awaiter<slim_rw_mutex>{{}, *this, time_point, {}};
+            return detail::rw_try_read_lock_until_awaiter<slim_rw_mutex>{{}, {}, *this, time_point, {}};
         }
 
         template <class Rep, class Period>
@@ -563,7 +563,7 @@ namespace fast_task {
         }
 
         [[nodiscard]] auto async_try_write_lock_until(fast_task::time_point time_point) {
-            return detail::rw_try_write_lock_until_awaiter<slim_rw_mutex>{{}, *this, time_point, {}};
+            return detail::rw_try_write_lock_until_awaiter<slim_rw_mutex>{{}, {}, *this, time_point, {}};
         }
 
         template <class Rep, class Period>
@@ -638,8 +638,13 @@ namespace fast_task {
 
         template <class _Accessor>
         decltype(auto) get(_Accessor&& accessor) const {
-            shared_lock lock(mutex);
-            return accessor(value);
+            if constexpr (requires(mutex_t& m) { m.lock_shared(); m.unlock_shared(); }) {
+                shared_lock lock(mutex);
+                return accessor(value);
+            } else {
+                lock_guard lock(mutex);
+                return accessor(value);
+            }
         }
 
         template <class _Accessor>

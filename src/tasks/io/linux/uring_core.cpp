@@ -8,9 +8,10 @@
 
 #include <tasks/io/linux/linux_state.hpp>
 
-#if FT_ENABLE_IO_URING
+#if FT_HAS_IO_URING
 
 #include <algorithm>
+#include <bit>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -122,14 +123,19 @@ namespace fast_task::io::detail {
         if (active && local_epoch[idx] == global_ep)
             return fd;
 
+        if ((g_any_active_fd[word].load(std::memory_order_acquire) & bit) == 0)
+            g_any_active_fd[word].fetch_or(bit, std::memory_order_release);
         if (io_uring_register_files_update(ring, idx, &fd, 1) != 1)
             return -1;
 
         local_epoch[idx] = global_ep;
         stale_bitmap[word].fetch_and(~bit, std::memory_order_release);
         active_bitmap[word].fetch_or(bit, std::memory_order_release);
-        if ((g_any_active_fd[word].load(std::memory_order_acquire) & bit) == 0)
-            g_any_active_fd[word].fetch_or(bit, std::memory_order_release);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (g_fd_epoch[idx].load(std::memory_order_acquire) != global_ep) {
+            unregister_local(ring, fd);
+            return -1;
+        }
         return fd;
     }
 
@@ -155,7 +161,7 @@ namespace fast_task::io::detail {
         for (size_t w = 0; w < bitmap_words; ++w) {
             uint64_t bits = stale_bitmap[w].exchange(0, std::memory_order_acq_rel);
             while (bits != 0) {
-                const uint32_t b = static_cast<uint32_t>(__builtin_ctzll(bits));
+                const uint32_t b = static_cast<uint32_t>(std::countr_zero(bits));
                 bits &= (bits - 1);
                 const uint32_t fd = static_cast<uint32_t>(w * 64u + b);
                 if (fd >= capacity)
@@ -459,6 +465,9 @@ namespace fast_task::io::detail {
                 io_uring_sqe_set_data(sqes[0], h);
             }
             break;
+        // Do NOT use IOSQE_FIXED_FILE on socket ops: a worker's fixed-file slot pins
+        // the kernel struct file* across ::close() under SINGLE_ISSUER, delaying TCP
+        // FIN/EOF until another worker wakes from work_event/spin/pause and sweeps.
         case operations::recv:
             io_uring_prep_recv(sqes[0], req.fd, const_cast<void*>(req.b.buf), req.b.len, req.flags);
             io_uring_sqe_set_data(sqes[0], h);
@@ -712,6 +721,6 @@ namespace fast_task::io::detail {
     }
 }
 
-#endif /* FT_ENABLE_IO_URING */
+#endif /* FT_HAS_IO_URING */
 
 #endif /* !_WIN32 */

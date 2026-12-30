@@ -54,9 +54,25 @@ namespace fast_task {
         };
 
         template <class T>
-        struct combinator_value<task_auto_start_coro<T>> : combinator_value<task_coro<T>> {
+        struct combinator_value<task_auto_start_coro<T>> {
+            using raw_type = T;
+            using type = typename combinator_result<T>::type;
+
+            static task get_task(const task_auto_start_coro<T>& c) {
+                return c.get_task();
+            }
+
             static void ensure_started(const task_auto_start_coro<T>&) noexcept {}
         };
+
+        template <class T>
+        struct is_task_coro_like : std::false_type {};
+
+        template <class T>
+        struct is_task_coro_like<task_coro<T>> : std::true_type {};
+
+        template <class T>
+        struct is_task_coro_like<task_auto_start_coro<T>> : std::true_type {};
 
         template <class T>
         struct combinator_value<future_ptr<T>> {
@@ -76,15 +92,18 @@ namespace fast_task {
         template <class Item>
         using combinator_raw_t = typename combinator_value<std::decay_t<Item>>::raw_type;
 
-        template <size_t I, class Tuple, class ResultTuple>
-        task_coro<void> await_one_for_all(Tuple& items, ResultTuple& out, std::exception_ptr& first_ex) {
+        template <size_t I, class Tuple, class OptResultTuple>
+        task_coro<void> await_one_for_all(Tuple& items, OptResultTuple& out, std::exception_ptr& first_ex) {
             using Item = std::decay_t<std::tuple_element_t<I, Tuple>>;
             try {
                 if constexpr (std::is_void_v<combinator_raw_t<Item>>) {
-                    co_await std::get<I>(items);
-                    std::get<I>(out) = std::monostate{};
+                    co_await combinator_value<Item>::get_task(std::get<I>(items));
+                    std::get<I>(out).emplace(std::monostate{});
+                } else if constexpr (std::is_same_v<Item, future_ptr<combinator_raw_t<Item>>> &&
+                                     std::is_copy_constructible_v<combinator_raw_t<Item>>) {
+                    std::get<I>(out).emplace(co_await std::get<I>(items));
                 } else {
-                    std::get<I>(out) = co_await std::get<I>(items);
+                    std::get<I>(out).emplace(co_await std::move(std::get<I>(items)));
                 }
             } catch (...) {
                 if (!first_ex)
@@ -104,20 +123,20 @@ namespace fast_task {
             if (I == win) {
                 try {
                     if constexpr (std::is_void_v<combinator_raw_t<Item>>) {
-                        co_await std::get<I>(items);
+                        co_await combinator_value<Item>::get_task(std::get<I>(items));
                         result.emplace(std::in_place_index<I>, std::monostate{});
-                    } else {
+                    } else if constexpr (std::is_same_v<Item, future_ptr<combinator_raw_t<Item>>> &&
+                                         std::is_copy_constructible_v<combinator_raw_t<Item>>) {
                         result.emplace(std::in_place_index<I>, co_await std::get<I>(items));
+                    } else {
+                        result.emplace(std::in_place_index<I>, co_await std::move(std::get<I>(items)));
                     }
                 } catch (...) {
                     win_ex = std::current_exception();
                 }
             } else {
                 try {
-                    if constexpr (std::is_void_v<combinator_raw_t<Item>>)
-                        co_await std::get<I>(items);
-                    else
-                        (void)co_await std::get<I>(items);
+                    co_await combinator_value<Item>::get_task(std::get<I>(items));
                 } catch (...) {
                 }
             }
@@ -128,6 +147,7 @@ namespace fast_task {
     // Heterogeneous when_all for task_coro<T>, task_auto_start_coro<T>, and future_ptr<T>.
     // Launches all items concurrently, awaits every item to completion, and returns
     // std::tuple<Results...> (using std::monostate for void items).
+    // Supports move-only and non-default-constructible result types.
     // Rethrows the first exception after all items have finished.
     template <class... Items>
         requires (sizeof...(Items) > 0)
@@ -135,17 +155,18 @@ namespace fast_task {
         -> task_coro<std::tuple<detail::combinator_result_t<Items>...>> {
         using Tuple = std::tuple<std::decay_t<Items>...>;
         using ResultTuple = std::tuple<detail::combinator_result_t<Items>...>;
+        using OptResultTuple = std::tuple<std::optional<detail::combinator_result_t<Items>>...>;
 
         return []<size_t... Is>(Tuple tup, std::index_sequence<Is...>) -> task_coro<ResultTuple> {
             (detail::combinator_value<std::tuple_element_t<Is, Tuple>>::ensure_started(std::get<Is>(tup)), ...);
 
-            ResultTuple results{};
+            OptResultTuple results{};
             std::exception_ptr first_ex;
             ((co_await detail::await_one_for_all<Is>(tup, results, first_ex)), ...);
 
             if (first_ex)
                 std::rethrow_exception(first_ex);
-            co_return results;
+            co_return ResultTuple{std::move(*std::get<Is>(results))...};
         }(std::make_tuple(std::forward<Items>(items)...), std::index_sequence_for<Items...>{});
     }
 
@@ -210,22 +231,27 @@ namespace fast_task {
         }(std::make_tuple(std::forward<Items>(items)...), std::index_sequence_for<Items...>{});
     }
 
-    // Bounds a task_coro<T> by a timeout.
+    // Bounds a task_coro<T> or task_auto_start_coro<T> by a timeout.
     // Returns std::optional<T> (std::nullopt on timeout) or bool (false on timeout) for void.
-    template <class T, class Rep, class Period>
-    [[nodiscard]] auto with_timeout(task_coro<T> coro, const std::chrono::duration<Rep, Period>& duration)
-        -> task_coro<std::conditional_t<std::is_void_v<T>, bool, std::optional<T>>> {
+    template <class Coro, class Rep, class Period>
+        requires detail::is_task_coro_like<std::decay_t<Coro>>::value
+    [[nodiscard]] auto with_timeout(Coro&& coro, const std::chrono::duration<Rep, Period>& duration)
+        -> task_coro<std::conditional_t<
+            std::is_void_v<detail::combinator_raw_t<Coro>>,
+            bool,
+            std::optional<detail::combinator_raw_t<Coro>>>> {
+        using CoroT = std::decay_t<Coro>;
+        using T = detail::combinator_raw_t<CoroT>;
         using Ret = std::conditional_t<std::is_void_v<T>, bool, std::optional<T>>;
         const auto deadline = fast_task::deadline_after(duration);
 
-        auto wrapper = [](task_coro<T> c, fast_task::time_point dl) -> task_coro<Ret> {
+        auto wrapper = [](CoroT c, fast_task::time_point dl) -> task_coro<Ret> {
             auto done = std::make_shared<manual_reset_event>();
             task child = c.get_task();
             if (!child.is_ended()) {
                 task cb = task::create([done] { done->set(); });
                 child.callback(cb);
-                child.set_timeout(dl);
-                scheduler::start(child);
+                detail::combinator_value<CoroT>::ensure_started(c);
             } else {
                 done->set();
             }
@@ -234,10 +260,7 @@ namespace fast_task {
             if (!finished_in_time) {
                 child.notify_cancel();
                 try {
-                    if constexpr (std::is_void_v<T>)
-                        co_await c;
-                    else
-                        (void)co_await c;
+                    co_await child;
                 } catch (...) {
                 }
                 if constexpr (std::is_void_v<T>)
@@ -248,16 +271,11 @@ namespace fast_task {
 
             try {
                 if constexpr (std::is_void_v<T>) {
-                    co_await c;
+                    co_await std::move(c);
                     co_return true;
                 } else {
-                    co_return co_await c;
+                    co_return co_await std::move(c);
                 }
-            } catch (const task_cancellation&) {
-                if constexpr (std::is_void_v<T>)
-                    co_return false;
-                else
-                    co_return std::nullopt;
             } catch (const no_return_value&) {
                 if (child.is_cancellation_requested() || fast_task::is_no_deadline(dl) || fast_task::clock::now() >= dl) {
                     if constexpr (std::is_void_v<T>)
@@ -267,7 +285,7 @@ namespace fast_task {
                 }
                 throw;
             }
-        }(std::move(coro), deadline);
+        }(std::forward<Coro>(coro), deadline);
         return wrapper;
     }
 }

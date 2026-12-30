@@ -4,6 +4,7 @@
 #include "../shared.hpp"
 #include "../task/scheduler.hpp"
 #include "../task/task.hpp"
+#include "foreign.hpp"
 #include "promise.hpp"
 #include <concepts>
 #include <optional>
@@ -212,22 +213,7 @@ namespace fast_task {
                 if constexpr (std::derived_from<Promise, task_promise_base>) {
                     return !signal.enter_wait(h.promise().task_object, wait_state);
                 } else {
-                    static task_vtable vt = {
-                        nullptr,
-                        nullptr,
-                        [](void* handle_addr) {
-                            std::coroutine_handle<>::from_address(handle_addr).resume();
-                        },
-                        nullptr,
-                        nullptr,
-                        false
-                    };
-                    auto bridge_task = fast_task::task(
-                        h.address(),
-                        &vt,
-                        false,
-                        true
-                    );
+                    auto bridge_task = detail::await_task_for(h);
                     if (signal.is_ended())
                         return false;
                     signal.callback(bridge_task);

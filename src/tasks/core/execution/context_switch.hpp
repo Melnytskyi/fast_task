@@ -17,7 +17,6 @@
 
 namespace fast_task {
     std::chrono::nanoseconds FT_API_LOCAL next_quantum(task_priority priority, std::chrono::nanoseconds& current_available_quantum);
-    void FT_API_LOCAL task_switch(task_priority priority, std::chrono::nanoseconds& current_available_quantum, std::chrono::nanoseconds elapsed);
     std::chrono::nanoseconds FT_API_LOCAL init_quantum(task_priority priority);
 
     void FT_API_LOCAL swapCtx();
@@ -25,8 +24,6 @@ namespace fast_task {
     void FT_API_LOCAL swapCtxUnlock(native::spin_lock& lock);
     boost::context::continuation FT_API_LOCAL context_exec(boost::context::continuation&& sink);
     boost::context::continuation FT_API_LOCAL context_ex_handle(boost::context::continuation&& sink);
-    bool FT_API_LOCAL checkCancellation() noexcept;
-    void FT_API_LOCAL forceCancelCancellation(const task_cancellation& restart);
 }
 
 #endif /* FAST_TASK_CORE_CONTEXT_SWITCH */

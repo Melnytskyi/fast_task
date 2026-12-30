@@ -8,7 +8,7 @@
 #define FAST_TASK_INCLUDE_TASK_CANCELLATION
 
 #include "../clock.hpp"
-#include "../internal/futex.hpp"
+#include "../futex.hpp"
 #include "../native/spin_lock.hpp"
 #include "enter_state.hpp"
 #include "event.hpp"
@@ -27,7 +27,7 @@
 
 namespace fast_task {
     namespace detail {
-        inline constexpr uint8_t cancel_flag_cancelled = 1u << 0;
+        inline constexpr uint8_t cancel_flag_canceled = 1u << 0;
         inline constexpr uint8_t cancel_flag_waiter = 1u << 1;
 
         struct cancel_node {
@@ -38,49 +38,55 @@ namespace fast_task {
             bool linked = false;
         };
 
+        FT_API void* arm_cancel_deadline(void* cancel_state_ptr, fast_task::time_point tp) noexcept;
+        FT_API void disarm_cancel_deadline(void* node) noexcept;
+
         struct cancel_state {
             std::atomic<uint8_t> flags{0};
             fast_task::native::spin_lock cb_lock;
             cancel_node* head = nullptr;
             std::atomic<std::thread::id> cancel_tid{};
+            std::atomic<void*> timer_node_ptr{nullptr};
 
-            static void release_waiter_bit(void* addr, size_t, bool has_remaining) noexcept {
-                auto& f = *reinterpret_cast<std::atomic<uint8_t>*>(addr);
-                if (has_remaining)
-                    f.fetch_or(cancel_flag_waiter, std::memory_order_release);
-                else
-                    f.fetch_and(static_cast<uint8_t>(~cancel_flag_waiter), std::memory_order_release);
+            ~cancel_state() noexcept {
+                if (void* n = timer_node_ptr.exchange(nullptr, std::memory_order_acq_rel))
+                    disarm_cancel_deadline(n);
             }
 
-            static bool check_cancelled(void* addr, void*) noexcept {
+            static futex::check_result check_canceled(void* addr, void*) noexcept {
                 auto& f = *reinterpret_cast<std::atomic<uint8_t>*>(addr);
                 uint8_t cur = f.load(std::memory_order_acquire);
                 for (;;) {
-                    if ((cur & cancel_flag_cancelled) != 0)
-                        return true;
+                    if ((cur & cancel_flag_canceled) != 0)
+                        return futex::check_result::ready;
                     if (f.compare_exchange_weak(
                             cur,
                             static_cast<uint8_t>(cur | cancel_flag_waiter),
                             std::memory_order_acq_rel,
                             std::memory_order_acquire
                         ))
-                        return false;
+                        return futex::check_result::park;
                 }
             }
 
-            bool is_cancelled() const noexcept {
-                return (flags.load(std::memory_order_acquire) & cancel_flag_cancelled) != 0;
+            bool is_canceled() const noexcept {
+                return (flags.load(std::memory_order_acquire) & cancel_flag_canceled) != 0;
             }
 
-            bool request_cancel() noexcept {
-                uint8_t prev = flags.fetch_or(cancel_flag_cancelled, std::memory_order_acq_rel);
-                if ((prev & cancel_flag_cancelled) != 0)
+            bool request_cancel(bool from_timer = false) noexcept {
+                uint8_t prev = flags.exchange(cancel_flag_canceled, std::memory_order_acq_rel);
+                if ((prev & cancel_flag_canceled) != 0)
                     return false;
+
+                if (!from_timer) {
+                    if (void* n = timer_node_ptr.exchange(nullptr, std::memory_order_acq_rel))
+                        disarm_cancel_deadline(n);
+                }
 
                 cancel_tid.store(std::this_thread::get_id(), std::memory_order_release);
 
                 if ((prev & cancel_flag_waiter) != 0)
-                    futex::wake_on_address(&flags, &release_waiter_bit, SIZE_MAX);
+                    futex::wake_on_address(&flags, SIZE_MAX);
 
                 for (;;) {
                     cancel_node* node = nullptr;
@@ -106,7 +112,7 @@ namespace fast_task {
             bool register_node(cancel_node* node) noexcept {
                 {
                     fast_task::lock_guard<fast_task::native::spin_lock> guard(cb_lock);
-                    if (is_cancelled())
+                    if (is_canceled())
                         return false;
                     node->prev = nullptr;
                     node->next = head;
@@ -165,33 +171,33 @@ namespace fast_task {
             return cancellation_token{};
         }
 
-        bool can_be_cancelled() const noexcept {
+        bool can_be_canceled() const noexcept {
             return state_ != nullptr;
         }
 
-        bool is_cancelled() const noexcept {
-            return state_ && state_->is_cancelled();
+        bool is_canceled() const noexcept {
+            return state_ && state_->is_canceled();
         }
 
         bool try_wait() const noexcept {
-            return is_cancelled();
+            return is_canceled();
         }
 
         void wait() const {
             if (!state_)
                 return;
-            while (!state_->is_cancelled())
-                futex::wait_on_address(&state_->flags, &detail::cancel_state::check_cancelled);
+            while (!state_->is_canceled())
+                futex::wait_on_address(&state_->flags, &detail::cancel_state::check_canceled);
         }
 
         bool wait_until(fast_task::time_point time_point) const {
             if (!state_)
                 return false;
-            if (state_->is_cancelled())
+            if (state_->is_canceled())
                 return true;
-            while (!state_->is_cancelled()) {
-                if (!futex::wait_on_address_until(&state_->flags, &detail::cancel_state::check_cancelled, time_point))
-                    return state_->is_cancelled();
+            while (!state_->is_canceled()) {
+                if (!futex::wait_on_address_until(&state_->flags, &detail::cancel_state::check_canceled, time_point))
+                    return state_->is_canceled();
             }
             return true;
         }
@@ -202,16 +208,20 @@ namespace fast_task {
         }
 
         bool enter_wait(const task& t, enter_state& state) const {
-            if (!state_ || state_->is_cancelled())
+            if (!state_ || state_->is_canceled())
                 return true;
-            return futex::enter_wait_on_address(t, &state_->flags, &detail::cancel_state::check_cancelled, state);
+            return futex::enter_wait_on_address(t, &state_->flags, &detail::cancel_state::check_canceled, state) != futex::enter_result::parked;
         }
 
-        bool enter_wait_until(const task& t, enter_state& state, fast_task::time_point time_point) const {
-            if (!state_ || state_->is_cancelled())
+        bool enter_wait_until(const task& t, enter_state& state, enter_state& timer_state, fast_task::time_point time_point) const {
+            if (!state_ || state_->is_canceled())
                 return true;
-            return futex::enter_wait_on_address_until(t, &state_->flags, &detail::cancel_state::check_cancelled, state, time_point);
+            return futex::enter_wait_on_address_until(t, &state_->flags, &detail::cancel_state::check_canceled, state, timer_state, time_point) != futex::enter_result::parked;
         }
+
+        cancellation_source create_child_source() const;
+        template <class Rep, class Period>
+        cancellation_source create_child_source_after(const std::chrono::duration<Rep, Period>& duration) const;
 
 #if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)
         [[nodiscard]] auto async_wait() const {
@@ -219,7 +229,7 @@ namespace fast_task {
         }
 
         [[nodiscard]] auto async_wait_until(fast_task::time_point time_point) const {
-            return detail::event_wait_until_awaiter<const cancellation_token>{{}, *this, time_point, {}};
+            return detail::event_wait_until_awaiter<const cancellation_token>{{}, {}, *this, time_point, {}};
         }
 
         template <class Rep, class Period>
@@ -331,14 +341,62 @@ namespace fast_task {
             return cancellation_token(state_);
         }
 
-        bool is_cancelled() const noexcept {
-            return state_ && state_->is_cancelled();
+        bool is_canceled() const noexcept {
+            return state_ && state_->is_canceled();
         }
 
         bool cancel() noexcept {
             return state_ && state_->request_cancel();
         }
+
+        cancellation_source create_child() const {
+            return cancellation_source(token());
+        }
+
+        void cancel_at(fast_task::time_point tp) noexcept {
+            if (!state_ || state_->is_canceled())
+                return;
+            if (fast_task::is_no_deadline(tp) || fast_task::clock::now() >= tp) {
+                (void)state_->request_cancel();
+                return;
+            }
+            if (void* prev = state_->timer_node_ptr.exchange(nullptr, std::memory_order_acq_rel))
+                detail::disarm_cancel_deadline(prev);
+            if (state_->is_canceled())
+                return;
+            void* node = detail::arm_cancel_deadline(state_.get(), tp);
+            void* expected = nullptr;
+            if (!state_->timer_node_ptr.compare_exchange_strong(expected, node, std::memory_order_acq_rel, std::memory_order_acquire))
+                detail::disarm_cancel_deadline(node);
+            else if (state_->is_canceled()) {
+                if (void* cur = state_->timer_node_ptr.exchange(nullptr, std::memory_order_acq_rel))
+                    detail::disarm_cancel_deadline(cur);
+            }
+        }
+
+        template <class Rep, class Period>
+        void cancel_after(const std::chrono::duration<Rep, Period>& duration) noexcept {
+            cancel_at(fast_task::deadline_after(duration));
+        }
+
+        template <class Rep, class Period>
+        static cancellation_source with_timeout(const std::chrono::duration<Rep, Period>& duration) {
+            cancellation_source src;
+            src.cancel_after(duration);
+            return src;
+        }
     };
+
+    inline cancellation_source cancellation_token::create_child_source() const {
+        return cancellation_source(*this);
+    }
+
+    template <class Rep, class Period>
+    inline cancellation_source cancellation_token::create_child_source_after(const std::chrono::duration<Rep, Period>& duration) const {
+        cancellation_source src(*this);
+        src.cancel_after(duration);
+        return src;
+    }
 }
 
 #endif /* FAST_TASK_INCLUDE_TASK_CANCELLATION */

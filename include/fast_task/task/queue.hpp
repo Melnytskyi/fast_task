@@ -10,7 +10,7 @@
 #include "task.hpp"
 
 
-#if __cplusplus >= 202002
+#if FT_HAS_CXX20
     #include "../coroutine/core.hpp"
 #endif
 
@@ -42,9 +42,9 @@ namespace fast_task {
         }
 
         bool enter_wait(const task&, enter_state& task);
-        bool enter_wait_until(const task&, enter_state& task, fast_task::time_point);
+        bool enter_wait_until(const task&, enter_state& task, enter_state& timer_state, fast_task::time_point);
 
-#if __cplusplus >= 202002
+#if FT_HAS_CXX20
     private:
         struct wait_awaiter {
             enter_state state;
@@ -54,9 +54,9 @@ namespace fast_task {
                 return false;
             }
 
-            template <std::derived_from<task_promise_base> Promise>
+            template <class Promise>
             bool await_suspend(std::coroutine_handle<Promise> h) {
-                return !q.enter_wait(h.promise().task_object, state);
+                return !q.enter_wait(detail::await_task_for(h), state);
             }
 
             void await_resume() noexcept {}
@@ -64,6 +64,7 @@ namespace fast_task {
 
         struct wait_until_awaiter {
             enter_state state;
+            enter_state timer_state;
             queue& q;
             fast_task::time_point time_point;
             fast_task::task task_obj;
@@ -79,10 +80,10 @@ namespace fast_task {
                 return false;
             }
 
-            template <std::derived_from<task_promise_base> Promise>
+            template <class Promise>
             bool await_suspend(std::coroutine_handle<Promise> h) {
-                task_obj = h.promise().task_object;
-                if (q.enter_wait_until(task_obj, state, time_point)) {
+                task_obj = detail::await_task_for(h);
+                if (q.enter_wait_until(task_obj, state, timer_state, time_point)) {
                     successful = !task_obj.has_wait_timed_out();
                     return false;
                 }
@@ -92,6 +93,7 @@ namespace fast_task {
 
             bool await_resume() noexcept {
                 state.release();
+                timer_state.release();
                 if (timed_out_early)
                     return false;
                 if (!suspended || successful)
@@ -107,7 +109,7 @@ namespace fast_task {
         }
 
         [[nodiscard]] auto async_wait_until(fast_task::time_point time_point) {
-            return wait_until_awaiter{{}, *this, time_point, {}};
+            return wait_until_awaiter{{}, {}, *this, time_point, {}};
         }
 
         template <class Rep, class Period>

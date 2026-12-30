@@ -289,7 +289,6 @@ namespace fast_task::debug {
         uint32_t counter = 0;
         array<awake_item> waiting_tasks_ids;
         raw_tls_info* tls_info = nullptr; //could be nullptr
-        int64_t timeout_timestamp = 0;
 
         raw_stack_trace call_stack;
         size_t counter_interrupt = 0;
@@ -476,14 +475,14 @@ namespace fast_task::debug {
         array<raw_condition_info> condition_variables;
         array<raw_semaphore_info> semaphores;
         array<raw_limiter_info> limiters;
-        array<raw_queue_info> queries;
+        array<raw_queue_info> queues;
         array<raw_deadline_timer_info> deadlines;
     };
-}
 
-/** 
- * @brief helpers for debuggers with functionality to call functions for debug state, obviously is not safe for use in programs
- */
-std::vector<fast_task::task_object*> FT_API collect_task_objects(); //available in all settings
+    /**
+     * @brief helpers for debuggers with functionality to call functions for debug state, obviously is not safe for use in programs
+     */
+    std::vector<fast_task::task_object*> FT_API collect_task_objects(); //available in all settings
+}
 
 #endif /* FAST_TASK_INCLUDE_DEBUG */

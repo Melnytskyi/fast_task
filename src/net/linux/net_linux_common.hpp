@@ -320,6 +320,8 @@ namespace fast_task::net {
         std::atomic<int> sock{-1};
         uint32_t recv_timeout_ms_ = 0;
         uint32_t send_timeout_ms_ = 0;
+        std::atomic<uint8_t> recv_eagain_streak_{0};
+        std::atomic<uint8_t> recv_probe_counter_{0};
         bool ipv6_socket_ = true;
 
     public:
@@ -348,6 +350,29 @@ namespace fast_task::net {
 
         uint32_t send_timeout_ms() const noexcept {
             return send_timeout_ms_;
+        }
+
+        void set_inherited_timeouts(uint32_t recv_ms, uint32_t send_ms) noexcept {
+            recv_timeout_ms_ = recv_ms;
+            send_timeout_ms_ = send_ms;
+        }
+
+        bool should_try_speculative_recv() noexcept {
+            const uint8_t streak = recv_eagain_streak_.load(std::memory_order_relaxed);
+            if (streak < 2u)
+                return true;
+            return (recv_probe_counter_.fetch_add(1, std::memory_order_relaxed) & 63u) == 0u;
+        }
+
+        void note_recv_eagain() noexcept {
+            const uint8_t cur = recv_eagain_streak_.load(std::memory_order_relaxed);
+            if (cur < 255u)
+                recv_eagain_streak_.store(static_cast<uint8_t>(cur + 1u), std::memory_order_relaxed);
+        }
+
+        void note_recv_progress() noexcept {
+            if (recv_eagain_streak_.load(std::memory_order_relaxed) != 0u)
+                recv_eagain_streak_.store(0u, std::memory_order_relaxed);
         }
 
         int get_socket() const noexcept {

@@ -5,8 +5,8 @@
 // http://www.boost.org/LICENSE_1_0.txt)
 
 #include "sync_destroy_check.hpp"
-#include <fast_task/internal/futex.hpp>
-#include <fast_task/internal/task_object.hpp>
+#include <fast_task/futex.hpp>
+#include <tasks/core/task_object.hpp>
 #include <fast_task/task.hpp>
 #include <tasks/core/execution/executors_local.hpp>
 #include <tasks/core/execution/task_access.hpp>
@@ -36,21 +36,21 @@ namespace fast_task {
     }
 
     namespace {
-        void cv_mark_waiters(void* addr) noexcept {
+        void cv_mark_waiters(void* addr, void*) noexcept {
             reinterpret_cast<std::atomic_uint8_t*>(addr)->store(HAS_WAITERS, std::memory_order_release);
         }
 
-        bool cv_never_ready(void*, void*) noexcept {
-            return false;
+        futex::check_result cv_never_ready(void*, void*) noexcept {
+            return futex::check_result::park;
         }
     } // namespace
 
-    bool condition_variable::unlock_mutex_cb(void* mut_, bool more_present) {
+    bool condition_variable::unlock_mutex_cb(void* mut_, bool more_present, void*) noexcept {
         reinterpret_cast<fast_task::mutex*>(mut_)->set_unlocked(more_present);
         return true;
     }
 
-    bool condition_variable::recheck_mutex_cb(void* mut_, bool mark_request) {
+    bool condition_variable::recheck_mutex_cb(void* mut_, bool mark_request, void*) noexcept {
         auto* m = reinterpret_cast<fast_task::mutex*>(mut_);
         if (mark_request)
             m->mark_has_wait();
@@ -101,14 +101,14 @@ namespace fast_task {
 
     void condition_variable::notify_all() {
         if (address.load(std::memory_order_acquire) == HAS_WAITERS)
-            futex::wake_and_requeue_on_address(&address, [](void* address, size_t, bool has_remaining) {
+            futex::wake_and_requeue_on_address_with(&address, [](void* address, size_t, bool has_remaining, void*) noexcept {
                 reinterpret_cast<std::atomic_uint8_t*>(address)->store(has_remaining ? HAS_WAITERS : NO_WAITERS, std::memory_order_release);
             });
     }
 
     void condition_variable::notify_one() {
         if (address.load(std::memory_order_acquire) == HAS_WAITERS)
-            futex::wake_on_address(&address, [](void* address, size_t, bool has_remaining) {
+            futex::wake_on_address_with(&address, [](void* address, size_t, bool has_remaining, void*) noexcept {
                 reinterpret_cast<std::atomic_uint8_t*>(address)->store(has_remaining ? HAS_WAITERS : NO_WAITERS, std::memory_order_release);
             });
     }
@@ -117,7 +117,7 @@ namespace fast_task {
         if (address.load(std::memory_order_relaxed) == HAS_WAITERS)
             return futex::has_waiters(
                 &address,
-                [](void* address, void*, bool result) {
+                [](void* address, void*, bool result) noexcept {
                     if (result == false)
                         reinterpret_cast<std::atomic_uint8_t*>(address)->store(NO_WAITERS, std::memory_order_release);
                 },
@@ -256,7 +256,7 @@ namespace fast_task {
         return false;
     }
 
-    bool condition_variable::enter_wait_until(mutex& mut, const task& task, enter_state& st, fast_task::time_point time_point) {
+    bool condition_variable::enter_wait_until(mutex& mut, const task& task, enter_state& st, enter_state& timer_state, fast_task::time_point time_point) {
         auto& td = get_data(task);
         td.set_time_end(false);
         if (fast_task::is_no_deadline(time_point) || fast_task::clock::now() >= time_point) {
@@ -269,7 +269,7 @@ namespace fast_task {
             ov->prev_override = expected;
         } while (!td.on_start_override.compare_exchange_weak(
             expected, ov, std::memory_order_acq_rel, std::memory_order_acquire));
-        bool immediate = futex::enter_unlock_and_wait_until(
+        const bool immediate = futex::enter_unlock_and_wait_until(
             task,
             &address,
             &cv_mark_waiters,
@@ -278,8 +278,9 @@ namespace fast_task {
             &unlock_mutex_cb,
             &recheck_mutex_cb,
             st,
+            timer_state,
             time_point
-        );
+        ) != futex::enter_result::parked;
         if (immediate) {
             to_start_override* cur_ov = ov;
             if (td.on_start_override.compare_exchange_strong(

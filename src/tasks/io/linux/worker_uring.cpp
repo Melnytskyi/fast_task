@@ -8,7 +8,7 @@
 
 #include <tasks/io/linux/linux_state.hpp>
 
-#if FT_ENABLE_IO_URING
+#if FT_HAS_IO_URING
 
 #include <cerrno>
 #include <chrono>
@@ -150,7 +150,9 @@ namespace fast_task::io {
         inline void local_in_flight_dec(worker_uring* r, uint64_t count) noexcept {
             const uint64_t cur = r->in_flight_count.load(std::memory_order_relaxed);
             r->in_flight_count.store(cur >= count ? (cur - count) : 0, std::memory_order_release);
-            maybe_release_ring_active_token(r);
+            // Lazy active_worker_rings release: keep the token while the worker loop stays busy
+            // and release only when parking idle or tearing down the ring (avoids 2 global RMWs
+            // and 2 seq_cst fences per ping-pong RTT).
         }
 
         struct reaping_local_scope {
@@ -462,7 +464,6 @@ namespace fast_task::io {
                         }
                     }
                     --r->local_callback_depth;
-                    maybe_release_ring_active_token(r);
                 }
             }
             return progressed;
@@ -571,6 +572,7 @@ namespace fast_task::io {
             io_request* leftover = nullptr;
             while ((leftover = r->core.pop_in_ring_head()) != nullptr)
                 complete_local_handle_noexcept(r, leftover, -ECANCELED, 0);
+            maybe_release_ring_active_token(r);
             tl_worker_ring = nullptr;
             if (wfd >= 0)
                 ::close(wfd);
@@ -817,6 +819,13 @@ namespace fast_task::io {
                     return false;
                 const bool prev = loc->local_io->serving;
                 loc->local_io->serving = false;
+                if (worker_uring* r = loc->local_io->ring) {
+                    if (io_uring_sq_ready(&r->core.ring) != 0) {
+                        interrupt_unsafe_region ir;
+                        (void)flush_sq_locked(r);
+                    }
+                    maybe_release_ring_active_token(r);
+                }
                 return prev;
             }
             worker_io_state* st = ensure_worker_io_state(loc);
@@ -858,10 +867,12 @@ namespace fast_task::io {
                     r->poll_ops_since_reap = 0;
                     reaping_local_scope rs(loc);
                     drain_cqes(r, /*draining_for_exit=*/false);
-                } else if (local_empty || ++r->poll_ops_since_reap >= 16) {
+                } else if (!local_empty && ++r->poll_ops_since_reap >= 16) {
                     r->poll_ops_since_reap = 0;
                     {
                         interrupt_unsafe_region ir;
+                        if (r->pending_sq != 0)
+                            (void)flush_sq_locked(r);
                         (void)io_uring_get_events(&r->core.ring);
                     }
                     reaping_local_scope rs(loc);
@@ -902,22 +913,38 @@ namespace fast_task::io {
             {
                 interrupt_unsafe_region ir;
                 r->core.fixed_files.sweep_stale(&r->core.ring);
-                if (!r->core.wake_armed && r->core.wakeup_eventfd >= 0)
-                    r->core.arm_wakeup();
-                (void)flush_sq_locked(r);
             }
-            {
+            if (io_uring_cq_ready(&r->core.ring) != 0 || io_uring_cq_has_overflow(&r->core.ring)) {
                 reaping_local_scope rs(loc);
-                if (drain_cqes(r, /*draining_for_exit=*/false))
+                if (drain_cqes(r, /*draining_for_exit=*/false)) {
+                    if (io_uring_sq_ready(&r->core.ring) != 0) {
+                        interrupt_unsafe_region ir;
+                        (void)flush_sq_locked(r);
+                    }
+                    maybe_release_ring_active_token(r);
                     return;
+                }
             }
             if (r->in_flight_count.load(std::memory_order_acquire) == 0 &&
-                r->remote_cancel_head.load(std::memory_order_acquire) == nullptr)
+                r->remote_cancel_head.load(std::memory_order_acquire) == nullptr) {
+                maybe_release_ring_active_token(r);
                 return;
+            }
             if (pool.ops.queue.has_runnable_work(pool, loc) ||
                 pool.runtime.stop_requested.load(std::memory_order_acquire) ||
-                glob.shutdown.executors_down.load(std::memory_order_acquire))
+                glob.shutdown.executors_down.load(std::memory_order_acquire)) {
+                if (io_uring_sq_ready(&r->core.ring) != 0) {
+                    interrupt_unsafe_region ir;
+                    (void)flush_sq_locked(r);
+                }
+                maybe_release_ring_active_token(r);
                 return;
+            }
+            {
+                interrupt_unsafe_region ir;
+                if (!r->core.wake_armed && r->core.wakeup_eventfd >= 0)
+                    r->core.arm_wakeup();
+            }
 
             std::optional<driver_context::lock_guard> driver_guard;
             uint32_t tok_before = 0;
@@ -958,6 +985,10 @@ namespace fast_task::io {
                 const auto now = fast_task::clock::now();
                 if (deadline <= now) {
                     pool.io_park.remove(&waiter);
+                    if (io_uring_sq_ready(&r->core.ring) != 0) {
+                        interrupt_unsafe_region ir;
+                        (void)flush_sq_locked(r);
+                    }
                     if (loc->local_timers && loc->local_timers->has_live())
                         (void)poll_local_timers(*loc);
                     if (owns_driver) {
@@ -966,6 +997,7 @@ namespace fast_task::io {
                         if (glob.driver.driver_needed())
                             glob.driver.handoff();
                     }
+                    maybe_release_ring_active_token(r);
                     return;
                 }
                 const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now).count();
@@ -1013,11 +1045,44 @@ namespace fast_task::io {
                 glob.shutdown.executors_down.load(std::memory_order_acquire) ||
                 (owns_driver && glob.driver.wake_token.load(std::memory_order_seq_cst) != tok_before);
 
+            bool entered_wait = false;
             if (!abort_park) {
-                guard.release();
-                io_uring_cqe* cqe = nullptr;
-                (void)r->core.submit_and_wait_one(cqe, ts_ptr);
-                guard.reacquire();
+                const uint32_t spin_iters = detail::active_park_spin_iters();
+                bool cq_woke = false;
+                if (io_uring_sq_ready(&r->core.ring) == 0 && spin_iters > 0) {
+                    for (uint32_t i = 0; i < spin_iters; ++i) {
+                        if (io_uring_cq_ready(&r->core.ring) != 0 ||
+                            io_uring_cq_has_overflow(&r->core.ring)) {
+                            cq_woke = true;
+                            break;
+                        }
+                        if (pool.work_event.current_epoch() != work_epoch ||
+                            r->remote_cancel_head.load(std::memory_order_acquire) != nullptr) {
+                            break;
+                        }
+#if defined(__x86_64__) || defined(_M_X64)
+                        __builtin_ia32_pause();
+#elif defined(__aarch64__)
+                        __asm__ __volatile__("yield" ::: "memory");
+#endif
+                    }
+                }
+                if (!cq_woke &&
+                    pool.work_event.current_epoch() == work_epoch &&
+                    r->remote_cancel_head.load(std::memory_order_acquire) == nullptr) {
+                    entered_wait = true;
+                    guard.release();
+                    io_uring_cqe* cqe = nullptr;
+                    // Fuse pending SQE submission (including deferred op + wakeup poll) with
+                    // GETEVENTS + wait into a single io_uring_enter syscall.
+                    (void)r->core.submit_and_wait_one(cqe, ts_ptr);
+                    r->pending_sq = io_uring_sq_ready(&r->core.ring);
+                    guard.reacquire();
+                }
+            }
+            if (!entered_wait && io_uring_sq_ready(&r->core.ring) != 0) {
+                interrupt_unsafe_region ir;
+                (void)flush_sq_locked(r);
             }
 
             pool.io_park.remove(&waiter);
@@ -1050,6 +1115,18 @@ namespace fast_task::io {
                 if (!pool.runtime.paused.load(std::memory_order_acquire) && glob.driver.driver_needed())
                     glob.driver.handoff();
             }
+            maybe_release_ring_active_token(r);
+        }
+
+        void release_if_idle(executors_local* loc) noexcept {
+            if (!loc || !loc->local_io || !loc->local_io->ring)
+                return;
+            worker_uring* r = loc->local_io->ring;
+            if (r->core.fixed_files.has_stale.load(std::memory_order_acquire)) {
+                interrupt_unsafe_region ir;
+                r->core.fixed_files.sweep_stale(&r->core.ring);
+            }
+            maybe_release_ring_active_token(r);
         }
 
         void on_worker_thread_exit(executors_local* loc) noexcept {
@@ -1076,6 +1153,6 @@ namespace fast_task::io {
     }
 }
 
-#endif /* FT_ENABLE_IO_URING */
+#endif /* FT_HAS_IO_URING */
 
 #endif /* !_WIN32 */

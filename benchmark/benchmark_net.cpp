@@ -19,6 +19,21 @@
 #include <thread>
 #include <vector>
 
+#if defined(__linux__)
+    #include <arpa/inet.h>
+    #include <errno.h>
+    #include <fcntl.h>
+    #include <netinet/in.h>
+    #include <netinet/tcp.h>
+    #include <sys/epoll.h>
+    #include <sys/socket.h>
+    #include <unistd.h>
+    #if defined(FT_BENCH_HAS_LIBURING) && FT_BENCH_HAS_LIBURING
+        #include <liburing.h>
+        #undef BLOCK_SIZE
+    #endif
+#endif
+
 namespace ft = fast_task;
 namespace fn = fast_task::net;
 namespace ff = fast_task::file;
@@ -708,13 +723,16 @@ namespace {
         total.fetch_add(local, std::memory_order_relaxed);
     }
 
-    struct tcp_multi_echo_pairs {
+    template <size_t FixedPairs = 0>
+    struct tcp_multi_echo_pairs_impl {
         std::optional<fn::tcp_listener> listener;
         std::vector<fn::tcp_socket> clients;
         std::vector<fn::tcp_socket> servers;
 
-        explicit tcp_multi_echo_pairs(size_t) : listener(fn::tcp_listener::bind(loopback_addr(0))) {
-            const size_t pair_count = std::max<size_t>(2, std::min<size_t>(8, std::thread::hardware_concurrency()));
+        explicit tcp_multi_echo_pairs_impl(size_t) : listener(fn::tcp_listener::bind(loopback_addr(0))) {
+            const size_t pair_count = (FixedPairs > 0)
+                                          ? FixedPairs
+                                          : std::max<size_t>(2, std::min<size_t>(8, std::thread::hardware_concurrency()));
             const auto addr = listener->local_address();
             clients.reserve(pair_count);
             servers.reserve(pair_count);
@@ -732,7 +750,7 @@ namespace {
             accept_task.await_task();
         }
 
-        ~tcp_multi_echo_pairs() {
+        ~tcp_multi_echo_pairs_impl() {
             for (auto& s : clients)
                 s.close();
             for (auto& s : servers)
@@ -741,6 +759,9 @@ namespace {
                 listener->close();
         }
     };
+
+    using tcp_multi_echo_pairs = tcp_multi_echo_pairs_impl<0>;
+    using tcp_multi_echo_pairs_64 = tcp_multi_echo_pairs_impl<64>;
 }
 
 BENCHMARK_CPU(net_tcp_concurrent_echo, net_multi_scales) {
@@ -814,6 +835,302 @@ BENCHMARK_CUSTOM(net_tcp_multiworker_echo_64b, net_multi_scales, tcp_multi_echo_
     volatile uint64_t sink = total.load(std::memory_order_relaxed);
     (void)sink;
 }
+
+BENCHMARK_CUSTOM(net_tcp_multiworker_echo_64b_64pairs, net_multi_scales, tcp_multi_echo_pairs_64) {
+    static constexpr size_t msg_size = 64;
+    const size_t n = std::min(item.clients.size(), item.servers.size());
+    if (n == 0)
+        return;
+    std::vector<ft::task> tasks;
+    tasks.reserve(n * 2);
+    std::atomic<uint64_t> total{0};
+    const uint64_t base = scale / n;
+    const uint64_t rem = scale % n;
+    for (size_t i = 0; i < n; ++i) {
+        const uint64_t iters = base + (i < rem ? 1 : 0);
+        if (iters == 0)
+            continue;
+        auto s = tcp_pair_server_coro(item.servers[i], iters, msg_size);
+        auto c = tcp_pair_client_coro(item.clients[i], iters, msg_size, total);
+        tasks.push_back(s.get_task());
+        tasks.push_back(c.get_task());
+        ft::scheduler::start(tasks[tasks.size() - 2]);
+        ft::scheduler::start(tasks[tasks.size() - 1]);
+    }
+    ft::task::await_multiple(tasks, false);
+    volatile uint64_t sink = total.load(std::memory_order_relaxed);
+    (void)sink;
+}
+
+#if defined(__linux__)
+namespace {
+    inline bool make_raw_tcp_pair(int& cli_fd, int& srv_fd, bool nonblock) {
+        int lfd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
+        if (lfd < 0)
+            return false;
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        if (::bind(lfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+            ::listen(lfd, 16) != 0) {
+            ::close(lfd);
+            return false;
+        }
+        socklen_t len = sizeof(addr);
+        if (::getsockname(lfd, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
+            ::close(lfd);
+            return false;
+        }
+        cli_fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
+        if (cli_fd < 0 || ::connect(cli_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+            if (cli_fd >= 0)
+                ::close(cli_fd);
+            ::close(lfd);
+            return false;
+        }
+        srv_fd = ::accept4(lfd, nullptr, nullptr, SOCK_CLOEXEC);
+        ::close(lfd);
+        if (srv_fd < 0) {
+            ::close(cli_fd);
+            return false;
+        }
+        int one = 1;
+        ::setsockopt(cli_fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        ::setsockopt(srv_fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        if (nonblock) {
+            ::fcntl(cli_fd, F_SETFL, ::fcntl(cli_fd, F_GETFL, 0) | O_NONBLOCK);
+            ::fcntl(srv_fd, F_SETFL, ::fcntl(srv_fd, F_GETFL, 0) | O_NONBLOCK);
+        }
+        return true;
+    }
+
+    inline bool raw_send_all(int fd, const uint8_t* p, size_t n) {
+        size_t sent = 0;
+        while (sent < n) {
+            const ssize_t w = ::send(fd, p + sent, n - sent, MSG_NOSIGNAL);
+            if (w > 0)
+                sent += static_cast<size_t>(w);
+            else if (w < 0 && errno == EINTR)
+                continue;
+            else
+                return false;
+        }
+        return true;
+    }
+
+    inline bool raw_recv_all(int fd, uint8_t* p, size_t n) {
+        size_t got = 0;
+        while (got < n) {
+            const ssize_t r = ::recv(fd, p + got, n - got, 0);
+            if (r > 0)
+                got += static_cast<size_t>(r);
+            else if (r < 0 && errno == EINTR)
+                continue;
+            else
+                return false;
+        }
+        return true;
+    }
+
+    inline bool epoll_recv_all(int fd, int epfd, uint8_t* p, size_t n) {
+        size_t got = 0;
+        while (got < n) {
+            const ssize_t r = ::recv(fd, p + got, n - got, MSG_DONTWAIT);
+            if (r > 0) {
+                got += static_cast<size_t>(r);
+            } else if (r == 0) {
+                return false;
+            } else if (errno == EINTR) {
+                continue;
+            } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                epoll_event ev{};
+                if (::epoll_wait(epfd, &ev, 1, -1) < 0 && errno != EINTR)
+                    return false;
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    inline bool epoll_send_all(int fd, int epfd, const uint8_t* p, size_t n) {
+        size_t sent = 0;
+        while (sent < n) {
+            const ssize_t w = ::send(fd, p + sent, n - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
+            if (w > 0) {
+                sent += static_cast<size_t>(w);
+            } else if (w < 0 && errno == EINTR) {
+                continue;
+            } else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                epoll_event ev{};
+                if (::epoll_wait(epfd, &ev, 1, -1) < 0 && errno != EINTR)
+                    return false;
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+}
+
+BENCHMARK_CPU(net_native_raw_tcp_ping_pong_64b, net_pp_scales) {
+    static constexpr size_t msg_size = 64;
+    int cli_fd = -1, srv_fd = -1;
+    if (!make_raw_tcp_pair(cli_fd, srv_fd, false))
+        return;
+    std::thread srv([&] {
+        std::array<uint8_t, msg_size> buf{};
+        for (uint64_t i = 0; i < scale; ++i) {
+            if (!raw_recv_all(srv_fd, buf.data(), msg_size) ||
+                !raw_send_all(srv_fd, buf.data(), msg_size))
+                break;
+        }
+    });
+    std::array<uint8_t, msg_size> tx{};
+    std::array<uint8_t, msg_size> rx{};
+    tx.fill(0x33);
+    volatile uint64_t sum = 0;
+    for (uint64_t i = 0; i < scale; ++i) {
+        if (!raw_send_all(cli_fd, tx.data(), msg_size) ||
+            !raw_recv_all(cli_fd, rx.data(), msg_size))
+            break;
+        sum += rx[0];
+    }
+    srv.join();
+    ::close(cli_fd);
+    ::close(srv_fd);
+    (void)sum;
+}
+
+BENCHMARK_CPU(net_native_raw_epoll_ping_pong_64b, net_pp_scales) {
+    static constexpr size_t msg_size = 64;
+    int cli_fd = -1, srv_fd = -1;
+    if (!make_raw_tcp_pair(cli_fd, srv_fd, true))
+        return;
+    int cli_ep = ::epoll_create1(EPOLL_CLOEXEC);
+    int srv_ep = ::epoll_create1(EPOLL_CLOEXEC);
+    if (cli_ep < 0 || srv_ep < 0) {
+        if (cli_ep >= 0) ::close(cli_ep);
+        if (srv_ep >= 0) ::close(srv_ep);
+        ::close(cli_fd);
+        ::close(srv_fd);
+        return;
+    }
+    epoll_event ev{};
+    ev.events = EPOLLIN | EPOLLET;
+    ev.data.fd = srv_fd;
+    ::epoll_ctl(srv_ep, EPOLL_CTL_ADD, srv_fd, &ev);
+    ev.data.fd = cli_fd;
+    ::epoll_ctl(cli_ep, EPOLL_CTL_ADD, cli_fd, &ev);
+
+    std::thread srv([&] {
+        std::array<uint8_t, msg_size> buf{};
+        for (uint64_t i = 0; i < scale; ++i) {
+            if (!epoll_recv_all(srv_fd, srv_ep, buf.data(), msg_size) ||
+                !epoll_send_all(srv_fd, srv_ep, buf.data(), msg_size))
+                break;
+        }
+    });
+    std::array<uint8_t, msg_size> tx{};
+    std::array<uint8_t, msg_size> rx{};
+    tx.fill(0x34);
+    volatile uint64_t sum = 0;
+    for (uint64_t i = 0; i < scale; ++i) {
+        if (!epoll_send_all(cli_fd, cli_ep, tx.data(), msg_size) ||
+            !epoll_recv_all(cli_fd, cli_ep, rx.data(), msg_size))
+            break;
+        sum += rx[0];
+    }
+    srv.join();
+    ::close(cli_ep);
+    ::close(srv_ep);
+    ::close(cli_fd);
+    ::close(srv_fd);
+    (void)sum;
+}
+
+    #if defined(FT_BENCH_HAS_LIBURING) && FT_BENCH_HAS_LIBURING
+BENCHMARK_CPU(net_native_raw_uring_ping_pong_64b, net_pp_scales) {
+    static constexpr size_t msg_size = 64;
+    int cli_fd = -1, srv_fd = -1;
+    if (!make_raw_tcp_pair(cli_fd, srv_fd, true))
+        return;
+    auto init_ring = [](io_uring& ring) -> bool {
+        io_uring_params p{};
+        #if defined(IORING_SETUP_SINGLE_ISSUER) && defined(IORING_SETUP_DEFER_TASKRUN)
+        p.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN;
+        #endif
+        if (io_uring_queue_init_params(16, &ring, &p) == 0)
+            return true;
+        std::memset(&p, 0, sizeof(p));
+        return io_uring_queue_init_params(16, &ring, &p) == 0;
+    };
+    io_uring cli_ring{};
+    if (!init_ring(cli_ring)) {
+        ::close(cli_fd);
+        ::close(srv_fd);
+        return;
+    }
+    std::thread srv([&] {
+        io_uring srv_ring{};
+        if (!init_ring(srv_ring))
+            return;
+        std::array<uint8_t, msg_size> buf{};
+        for (uint64_t i = 0; i < scale; ++i) {
+            size_t got = 0;
+            while (got < msg_size) {
+                io_uring_sqe* sqe = io_uring_get_sqe(&srv_ring);
+                io_uring_prep_recv(sqe, srv_fd, buf.data() + got, msg_size - got, 0);
+                io_uring_cqe* cqe = nullptr;
+                io_uring_submit_and_wait(&srv_ring, 1);
+                if (io_uring_peek_cqe(&srv_ring, &cqe) != 0 || cqe->res <= 0) {
+                    if (cqe)
+                        io_uring_cqe_seen(&srv_ring, cqe);
+                    io_uring_queue_exit(&srv_ring);
+                    return;
+                }
+                got += static_cast<size_t>(cqe->res);
+                io_uring_cqe_seen(&srv_ring, cqe);
+            }
+            if (!raw_send_all(srv_fd, buf.data(), msg_size)) {
+                io_uring_queue_exit(&srv_ring);
+                return;
+            }
+        }
+        io_uring_queue_exit(&srv_ring);
+    });
+    std::array<uint8_t, msg_size> tx{};
+    std::array<uint8_t, msg_size> rx{};
+    tx.fill(0x35);
+    volatile uint64_t sum = 0;
+    for (uint64_t i = 0; i < scale; ++i) {
+        if (!raw_send_all(cli_fd, tx.data(), msg_size))
+            break;
+        size_t got = 0;
+        while (got < msg_size) {
+            io_uring_sqe* sqe = io_uring_get_sqe(&cli_ring);
+            io_uring_prep_recv(sqe, cli_fd, rx.data() + got, msg_size - got, 0);
+            io_uring_cqe* cqe = nullptr;
+            io_uring_submit_and_wait(&cli_ring, 1);
+            if (io_uring_peek_cqe(&cli_ring, &cqe) != 0 || cqe->res <= 0) {
+                if (cqe)
+                    io_uring_cqe_seen(&cli_ring, cqe);
+                break;
+            }
+            got += static_cast<size_t>(cqe->res);
+            io_uring_cqe_seen(&cli_ring, cqe);
+        }
+        sum += rx[0];
+    }
+    srv.join();
+    io_uring_queue_exit(&cli_ring);
+    ::close(cli_fd);
+    ::close(srv_fd);
+    (void)sum;
+}
+    #endif
+#endif
 
 BENCHMARK_CUSTOM(net_tcp_multiworker_echo_4k, net_multi_scales, tcp_multi_echo_pairs) {
     static constexpr size_t msg_size = 4096;

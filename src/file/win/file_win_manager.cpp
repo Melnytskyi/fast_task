@@ -69,7 +69,7 @@ namespace fast_task::file {
             wopen = GENERIC_READ | GENERIC_WRITE;
             break;
         default:
-            return set_err("Invalid open mode, excepted read, write, read_write or append, but got " + std::to_string(static_cast<int>(open)));
+            return set_err("Invalid open mode, expected read, write, read_write or append, but got " + std::to_string(static_cast<int>(open)));
         }
         DWORD creation_mode = 0;
         switch (action) {
@@ -89,7 +89,7 @@ namespace fast_task::file {
             creation_mode = TRUNCATE_EXISTING;
             break;
         default:
-            return set_err("Invalid open action, excepted open, always_new, create_new, open_exists or truncate_exists, but got " + std::to_string(static_cast<int>(open)));
+            return set_err("Invalid open action, expected open, always_new, create_new, open_exists or truncate_exists, but got " + std::to_string(static_cast<int>(open)));
         }
         ptr->_handle = CreateFileW(wpath.c_str(), wopen, wshare_mode, NULL, creation_mode, wflags, NULL);
         if (ptr->_handle == INVALID_HANDLE_VALUE) {

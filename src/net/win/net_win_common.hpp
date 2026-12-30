@@ -22,7 +22,7 @@
 #include <stdexcept>
 #include <thread>
 
-#include <fast_task/internal/futex.hpp>
+#include <fast_task/futex.hpp>
 #include <fast_task/interrupt.hpp>
 #include <fast_task/net.hpp>
 #include <tasks/core/execution/worker.hpp>
@@ -149,29 +149,21 @@ namespace fast_task::net {
             : io::io_request(cb), waiter(tl_sync_waiter) {
         }
 
-        static void release_completed_waiter_bit(void* addr, size_t, bool has_remaining) noexcept {
-            auto& st = *reinterpret_cast<std::atomic<uint8_t>*>(addr);
-            if (has_remaining)
-                st.fetch_or(completed_waiter_bit, std::memory_order_release);
-            else
-                st.fetch_and(static_cast<uint8_t>(~completed_waiter_bit), std::memory_order_release);
-        }
-
-        static bool check_completed_done(void* addr, void*) noexcept {
+        static futex::check_result check_completed_done(void* addr, void*) noexcept {
             auto& st = *reinterpret_cast<std::atomic<uint8_t>*>(addr);
             uint8_t cur = st.load(std::memory_order_acquire);
             for (;;) {
                 if ((cur & completed_done_bit) != 0)
-                    return true;
+                    return futex::check_result::ready;
                 if ((cur & completed_waiter_bit) != 0)
-                    return false;
+                    return futex::check_result::park;
                 if (st.compare_exchange_weak(
                         cur,
                         static_cast<uint8_t>(cur | completed_waiter_bit),
                         std::memory_order_acq_rel,
                         std::memory_order_acquire
                     ))
-                    return false;
+                    return futex::check_result::park;
             }
         }
 
@@ -180,9 +172,14 @@ namespace fast_task::net {
         }
 
         void signal_completed() noexcept {
-            const uint8_t prev = completed.fetch_or(completed_done_bit, std::memory_order_acq_rel);
-            if ((prev & completed_waiter_bit) != 0)
-                futex::wake_on_address(&completed, &release_completed_waiter_bit, SIZE_MAX);
+            uint8_t cur = completed.load(std::memory_order_relaxed);
+            for (;;) {
+                const uint8_t next = static_cast<uint8_t>((cur | completed_done_bit) & ~completed_waiter_bit);
+                if (completed.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_relaxed))
+                    break;
+            }
+            if ((cur & completed_waiter_bit) != 0)
+                futex::wake_on_address(&completed, SIZE_MAX);
         }
 
         void arm_cancel(HANDLE h) noexcept {

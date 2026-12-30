@@ -14,6 +14,17 @@ module;
 export module fast_task;
 
 
+export extern "C++" {
+    void* operator new(std::size_t n, fast_task::allocator_tag) noexcept(false);
+    void operator delete(void* p, fast_task::allocator_tag) noexcept;
+    void* operator new[](std::size_t s, fast_task::allocator_tag) noexcept(false);
+    void operator delete[](void* p, fast_task::allocator_tag) noexcept;
+    void* operator new(std::size_t n, std::align_val_t al, fast_task::allocator_tag) noexcept(false);
+    void operator delete(void* p, std::align_val_t al, fast_task::allocator_tag) noexcept;
+    void* operator new[](std::size_t s, std::align_val_t al, fast_task::allocator_tag) noexcept(false);
+    void operator delete[](void* p, std::align_val_t al, fast_task::allocator_tag) noexcept;
+}
+
 export namespace fast_task {
     using ::fast_task::abi_version;
     using ::fast_task::as_expected;
@@ -57,7 +68,6 @@ export namespace fast_task {
     using ::fast_task::invalid_switch;
     using ::fast_task::no_assignable_workers;
     using ::fast_task::no_return_value;
-    using ::fast_task::task_cancellation;
 
     using ::fast_task::mutex;
     using ::fast_task::recursive_mutex;
@@ -94,6 +104,8 @@ export namespace fast_task {
     using ::fast_task::parallel_for;
     using ::fast_task::parallel_reduce;
     using ::fast_task::task_group;
+    using ::fast_task::task_local_key;
+    using ::fast_task::scoped_task_local;
     using ::fast_task::async;
     using ::fast_task::when_all;
     using ::fast_task::when_any;
@@ -120,6 +132,8 @@ export namespace fast_task {
     using ::fast_task::interrupt_unsafe_region;
 
     using ::fast_task::enter_state;
+    using ::fast_task::foreign_coro_traits;
+    using ::fast_task::resume_on_scheduler_foreign_coro_traits;
     using ::fast_task::task_promise;
     using ::fast_task::task_promise_base;
 
@@ -266,9 +280,9 @@ export namespace fast_task::file {
     using ::fast_task::file::io_operation;
     using ::fast_task::file::opaque_file_state;
     using ::fast_task::file::file_handle;
-    using ::fast_task::file::async_filebuf;
-    using ::fast_task::file::async_iofstream;
-    using ::fast_task::file::atomic_async_ofstream;
+    using ::fast_task::file::task_filebuf;
+    using ::fast_task::file::task_fstream;
+    using ::fast_task::file::atomic_task_ofstream;
 }
 
 export namespace fast_task::net {
@@ -309,4 +323,44 @@ export namespace fast_task::debug {
     using ::fast_task::debug::request_task_init_stack_trace;
     using ::fast_task::debug::enable_init_stack_trace;
     using ::fast_task::debug::is_debug_enabled;
+    using ::fast_task::debug::collect_task_objects;
+}
+
+export namespace fast_task::futex {
+    using ::fast_task::futex::check_result;
+    using ::fast_task::futex::enter_result;
+    using ::fast_task::futex::node_data;
+    using ::fast_task::futex::waiter_info;
+    using ::fast_task::futex::check_callback;
+    using ::fast_task::futex::pre_release_callback;
+    using ::fast_task::futex::clear_waiter_callback;
+    using ::fast_task::futex::select_callback;
+    using ::fast_task::futex::mark_up_callback;
+    using ::fast_task::futex::make_unlock_callback;
+    using ::fast_task::futex::is_unlocked_callback;
+    using ::fast_task::futex::lock_callback;
+    using ::fast_task::futex::rollback_callback;
+    using ::fast_task::futex::count_callback;
+    using ::fast_task::futex::bool_callback;
+    using ::fast_task::futex::iterate_callback;
+    using ::fast_task::futex::wait_on_address;
+    using ::fast_task::futex::wait_on_address_until;
+    using ::fast_task::futex::unlock_and_wait;
+    using ::fast_task::futex::unlock_and_wait_until;
+    using ::fast_task::futex::wake_and_requeue_on_address;
+    using ::fast_task::futex::wake_and_requeue_on_address_with;
+    using ::fast_task::futex::wake_and_requeue_on_address_select;
+    using ::fast_task::futex::wake_on_address;
+    using ::fast_task::futex::wake_on_address_with;
+    using ::fast_task::futex::wake_on_address_select;
+    using ::fast_task::futex::wait_items_on;
+    using ::fast_task::futex::more_wait_items_on;
+    using ::fast_task::futex::has_waiters;
+    using ::fast_task::futex::iterate_waiters;
+    using ::fast_task::futex::enter_wait_on_address;
+    using ::fast_task::futex::enter_wait_on_address_until;
+    using ::fast_task::futex::enter_unlock_and_wait;
+    using ::fast_task::futex::enter_unlock_and_wait_until;
+    using ::fast_task::futex::enter_wait_on_address_lock;
+    using ::fast_task::futex::enter_wait_on_address_lock_until;
 }

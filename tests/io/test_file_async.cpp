@@ -580,13 +580,13 @@ TEST_F(FileAsyncTest, OpaqueFileStateEnterAndLazyAwaiters) {
 TEST_F(FileAsyncTest, InlineAsyncIofstreamAndAtomicAsyncOfstream) {
     run_task([&] {
         {
-            ff::async_iofstream out(tmp_path, std::ios::out | std::ios::trunc);
+            ff::task_fstream out(tmp_path, std::ios::out | std::ios::trunc);
             ASSERT_TRUE(out.is_open());
             out << "InlineBufferLine1\nInlineBufferLine2";
             out.flush();
         }
         {
-            ff::async_iofstream in(tmp_path, std::ios::in);
+            ff::task_fstream in(tmp_path, std::ios::in);
             ASSERT_TRUE(in.is_open());
             std::string l1, l2;
             std::getline(in, l1);
@@ -599,11 +599,11 @@ TEST_F(FileAsyncTest, InlineAsyncIofstreamAndAtomicAsyncOfstream) {
             atomic_path += ".atomic";
             std::filesystem::remove(atomic_path);
             {
-                ff::atomic_async_ofstream aout(atomic_path);
+                ff::atomic_task_ofstream aout(atomic_path);
                 ASSERT_TRUE(aout.is_open());
                 aout << "AtomicContent";
             }
-            ff::async_iofstream ain(atomic_path, std::ios::in);
+            ff::task_fstream ain(atomic_path, std::ios::in);
             ASSERT_TRUE(ain.is_open());
             std::string content;
             ain >> content;

@@ -228,27 +228,19 @@ namespace fast_task::scheduler {
     }
 
     namespace {
+        futex::check_result no_tasks_epoch_changed(void* addr, void* user_data) noexcept {
+            const uint64_t expected = *reinterpret_cast<const uint64_t*>(user_data);
+            return static_cast<std::atomic<uint64_t>*>(addr)->load(std::memory_order_acquire) != expected
+                       ? futex::check_result::ready
+                       : futex::check_result::park;
+        }
+
         void wait_no_tasks_epoch(uint64_t seen_epoch) {
-            futex::wait_on_address(
-                &glob.no_tasks.epoch,
-                [](void* addr, void* user_data) {
-                    const uint64_t expected = *reinterpret_cast<const uint64_t*>(user_data);
-                    return static_cast<std::atomic<uint64_t>*>(addr)->load(std::memory_order_acquire) != expected;
-                },
-                &seen_epoch
-            );
+            futex::wait_on_address(&glob.no_tasks.epoch, &no_tasks_epoch_changed, &seen_epoch);
         }
 
         void wait_no_tasks_epoch_until(uint64_t seen_epoch, fast_task::time_point deadline) {
-            futex::wait_on_address_until(
-                &glob.no_tasks.epoch,
-                [](void* addr, void* user_data) {
-                    const uint64_t expected = *reinterpret_cast<const uint64_t*>(user_data);
-                    return static_cast<std::atomic<uint64_t>*>(addr)->load(std::memory_order_acquire) != expected;
-                },
-                deadline,
-                &seen_epoch
-            );
+            futex::wait_on_address_until(&glob.no_tasks.epoch, &no_tasks_epoch_changed, deadline, &seen_epoch);
         }
 
         struct FT_API_LOCAL no_tasks_waiter_guard {

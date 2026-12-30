@@ -416,7 +416,7 @@ namespace fast_task::file {
         std::vector<uint8_t> copy_buffer() const;
         void await() noexcept;
         bool enter_wait(const task& t, enter_state& state) noexcept;
-        bool enter_wait_until(const task& t, enter_state& state, fast_task::time_point tp) noexcept;
+        bool enter_wait_until(const task& t, enter_state& state, enter_state& timer_state, fast_task::time_point tp) noexcept;
         bool enter_cancel(const task& t, enter_state& state) noexcept;
     };
 
