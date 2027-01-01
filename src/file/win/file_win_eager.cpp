@@ -8,6 +8,9 @@
 
 #include "file_win_state.hpp"
 
+#include <cerrno>
+#include <system_error>
+
 namespace fast_task::file {
     void File_::iocp_callback([[maybe_unused]] void*, io::io_request* overlapped, unsigned long dwBytesTransferred) noexcept {
         auto* file = static_cast<File_*>(overlapped);
@@ -29,16 +32,23 @@ namespace fast_task::file {
           owning_buf(own_buf),
           advance_cursor(adv_cursor) {
         set_overlapped_offset(overlapped, offset);
-        // Resize owned buffer BEFORE taking pending_state ref so OOM cannot leak ref (C-21).
+        // Allocate owned buffer BEFORE taking pending_state ref so OOM cannot leak ref (C-21).
+        // Raw buffer avoids MSVC Debug _Container_proxy allocation in std::vector default-ctor.
         if (owning_buf && is_read && buffer_size > 0) {
-            owned_buf.resize(buffer_size);
-            buffer = reinterpret_cast<char*>(owned_buf.data());
+            owned_ptr = new uint8_t[buffer_size];
+            owned_cap = buffer_size;
+            buffer = reinterpret_cast<char*>(owned_ptr);
         }
         if (pending_state)
             pending_state->add_ref();
     }
 
     File_::~File_() noexcept {
+        if (owned_ptr) {
+            delete[] owned_ptr;
+            owned_ptr = nullptr;
+            owned_cap = 0;
+        }
         if (pending_state) {
             pending_state->release_ref();
             pending_state = nullptr;
@@ -189,6 +199,11 @@ namespace fast_task::file {
             finish(io_errors::no_error, false);
             return;
         }
+        if (io::io_reactor::is_disabled()) {
+            if (already_begun && pending_state)
+                pending_state->end_op();
+            throw std::system_error(ENOSYS, std::generic_category(), "IO backend is disabled");
+        }
         if (!already_begun && pending_state && !pending_state->begin_op()) {
             finish(io_errors::operation_canceled, false);
             return;
@@ -267,12 +282,15 @@ namespace fast_task::file {
     }
 
     std::vector<uint8_t> File_::take_buffer() {
-        owned_buf.resize(fullifed_bytes);
-        return std::move(owned_buf);
+        if (!owned_ptr || fullifed_bytes == 0)
+            return {};
+        return std::vector<uint8_t>(owned_ptr, owned_ptr + fullifed_bytes);
     }
 
     std::vector<uint8_t> File_::copy_buffer() const {
-        return std::vector<uint8_t>(owned_buf.data(), owned_buf.data() + fullifed_bytes);
+        if (!owned_ptr || fullifed_bytes == 0)
+            return {};
+        return std::vector<uint8_t>(owned_ptr, owned_ptr + fullifed_bytes);
     }
 
     void File_::await() noexcept {

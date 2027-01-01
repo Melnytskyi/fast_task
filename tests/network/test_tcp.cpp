@@ -740,18 +740,36 @@ TEST_F(TcpTest, ConcurrentAcceptImmediateCancelNoFdLeak) {
         ASSERT_TRUE(listener.has_value());
         const uint16_t port = listener->local_address().port();
 
-        // Warm up once before measuring baseline open FDs.
+        // Warm up with the same 2-client accept+cancel pattern before measuring baseline open FDs/handles
+        // (avoids counting lazy worker/Winsock handle creation on Windows).
         {
-            auto c = ft::task::create([port] {
-                auto s = tcp_socket::connect(fast_task::as_expected, address("127.0.0.1", port));
-                if (s.has_value())
-                    s->close();
-            });
-            ft::scheduler::start(c);
-            auto a = listener->accept(fast_task::as_expected);
-            if (a.has_value())
-                a->close();
-            c.await_task();
+            std::atomic<bool> stop_warmup{false};
+            std::vector<ft::task> warmup_clients;
+            for (int t = 0; t < 2; ++t) {
+                auto ct = ft::task::create([port, &stop_warmup] {
+                    while (!stop_warmup.load(std::memory_order_acquire)) {
+                        auto s = tcp_socket::connect(fast_task::as_expected, address("127.0.0.1", port));
+                        if (s.has_value())
+                            s->close();
+                    }
+                });
+                ft::scheduler::start(ct);
+                warmup_clients.push_back(std::move(ct));
+            }
+            for (int i = 0; i < 4; ++i) {
+                opaque_network_state st;
+                std::optional<tcp_socket> res;
+                auto dummy = ft::task::create([] {});
+                if (!listener->enter_accept(dummy, st, res)) {
+                    std::this_thread::yield();
+                    st.release();
+                }
+                if (res.has_value())
+                    res->close();
+            }
+            stop_warmup.store(true, std::memory_order_release);
+            for (auto& ct : warmup_clients)
+                ct.await_task();
         }
         const size_t baseline_fds = count_open_fds();
 

@@ -398,7 +398,18 @@ int main(void) {
     ft_file_flags_init(&fflags);
     fflags.delete_on_close = true;
     ft_file_share_mode_init(&fshare);
+#ifdef _WIN32
+    char c_tmp_path[MAX_PATH + 32];
+    DWORD tmp_len = GetTempPathA(MAX_PATH, c_tmp_path);
+    FT_CHECK(tmp_len > 0 && tmp_len < MAX_PATH);
+    if (c_tmp_path[tmp_len - 1] != '\\' && c_tmp_path[tmp_len - 1] != '/') {
+        c_tmp_path[tmp_len++] = '\\';
+        c_tmp_path[tmp_len] = '\0';
+    }
+    strcpy(c_tmp_path + tmp_len, "fast_task_c_api_test.bin");
+#else
     const char* c_tmp_path = "/tmp/fast_task_c_api_test.bin";
+#endif
     ft_file_t* fh = ft_file_open(c_tmp_path, FT_FILE_READ_WRITE, FT_FILE_ACTION_ALWAYS_NEW, &fflags, &fshare, FT_FILE_PTR_MODE_COMBINED, &st);
     FT_CHECK(st == FT_STATUS_OK && fh != NULL && ft_file_is_open(fh));
     FT_CHECK(ft_file_write(fh, (const uint8_t*)"c11io", 5) == FT_STATUS_OK);

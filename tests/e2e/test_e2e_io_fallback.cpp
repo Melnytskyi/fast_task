@@ -1810,6 +1810,9 @@ namespace fast_task::io::testing {
 }
 
 TEST(IOFallbackT3, PosixPollThreadPoolAndCustomBackendExtension) {
+#ifdef _WIN32
+    GTEST_SKIP() << "posix_poll/thread_pool/custom IO backends are POSIX-only";
+#else
     struct restore_guard {
         ~restore_guard() { fast_task::io::testing::reset_backend(); }
     } restore;
@@ -1980,4 +1983,5 @@ TEST(IOFallbackT3, PosixPollThreadPoolAndCustomBackendExtension) {
         fast_task::io::testing::reset_backend();
         EXPECT_GE(mctx.shutdown_calls.load(), 1);
     }
+#endif
 }

@@ -175,7 +175,8 @@ namespace fast_task::file {
 
     private:
         wait_word awaiters;
-        std::vector<uint8_t> owned_buf;
+        uint8_t* owned_ptr = nullptr;
+        uint32_t owned_cap = 0;
         file_pending_state* pending_state = nullptr;
         on_done_fn on_done = nullptr;
         void* on_done_ctx = nullptr;

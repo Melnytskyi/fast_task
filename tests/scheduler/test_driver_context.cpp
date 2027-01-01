@@ -13,12 +13,14 @@
 #include <mutex>
 #include <thread>
 #include <vector>
-#ifdef __linux__
+#ifndef _WIN32
     #include <cerrno>
     #include <fcntl.h>
     #include <poll.h>
-    #include <time.h>
     #include <unistd.h>
+#endif
+#ifdef __linux__
+    #include <time.h>
 #endif
 
 #include <helpers.hpp>

@@ -604,11 +604,13 @@ TEST_F(FileAsyncTest, InlineAsyncIofstreamAndAtomicAsyncOfstream) {
                 ASSERT_TRUE(aout.is_open());
                 aout << "AtomicContent";
             }
-            ff::task_fstream ain(atomic_path, std::ios::in);
-            ASSERT_TRUE(ain.is_open());
-            std::string content;
-            ain >> content;
-            EXPECT_EQ(content, "AtomicContent");
+            {
+                ff::task_fstream ain(atomic_path, std::ios::in);
+                ASSERT_TRUE(ain.is_open());
+                std::string content;
+                ain >> content;
+                EXPECT_EQ(content, "AtomicContent");
+            }
             std::filesystem::remove(atomic_path);
         }
     });

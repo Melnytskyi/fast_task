@@ -383,6 +383,7 @@ TEST(ConcurrencySyncTier1, RwMutexConcurrentReadersAndWriters) {
     std::atomic<int> max_concurrent_readers{0};
     std::atomic<bool> overlap_violation{false};
     std::atomic<int> writers_done{0};
+    std::atomic<int> readers_ready{0};
 
     constexpr int kWriters = 4;
     constexpr int kWritesPerWriter = 50;
@@ -394,6 +395,8 @@ TEST(ConcurrencySyncTier1, RwMutexConcurrentReadersAndWriters) {
 
         for (int w = 0; w < kWriters; ++w) {
             pool.post(fast_task::task::create([&] {
+                while (readers_ready.load(std::memory_order_acquire) == 0)
+                    fast_task::this_task::yield();
                 for (int i = 0; i < kWritesPerWriter; ++i) {
                     {
                         fast_task::write_lock wg(rwm);
@@ -414,6 +417,7 @@ TEST(ConcurrencySyncTier1, RwMutexConcurrentReadersAndWriters) {
 
         for (int r = 0; r < kReaders; ++r) {
             pool.post(fast_task::task::create([&] {
+                readers_ready.fetch_add(1, std::memory_order_release);
                 while (writers_done.load(std::memory_order_acquire) < kWriters) {
                     {
                         fast_task::read_lock rg(rwm);
