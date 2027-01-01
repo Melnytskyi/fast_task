@@ -7,7 +7,7 @@ find_dependency(Threads)
 
 if(@FAST_TASK_STATIC@)
     if(@FAST_TASK_EXPORT_FIND_BOOST@)
-        find_dependency(Boost COMPONENTS context)
+        find_dependency(Boost CONFIG COMPONENTS context)
     endif()
     if(@FAST_TASK_ENABLE_DEBUG_API@ AND @FAST_TASK_EXPORT_FIND_CPPTRACE@)
         find_dependency(cpptrace)

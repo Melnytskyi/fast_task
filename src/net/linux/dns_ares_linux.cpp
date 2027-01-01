@@ -24,7 +24,7 @@ namespace fast_task::net {
         native_waiter* waiter = nullptr;
         fast_task::io_deadline_node** deadline_slot = nullptr;
 
-        std::recursive_mutex mut;
+        fast_task::native::recursive_mutex mut;
         std::atomic<uint32_t> refs{1};
         address::family preferred_family = address::family::none;
         bool done = false;
@@ -97,7 +97,7 @@ namespace fast_task::net {
 
         void cancel_from_dtor() noexcept {
             {
-                std::lock_guard<std::recursive_mutex> lk(mut);
+                std::lock_guard<fast_task::native::recursive_mutex> lk(mut);
                 out_single = nullptr;
                 out_multi = nullptr;
                 out_error = nullptr;
@@ -122,7 +122,7 @@ namespace fast_task::net {
             for (;;) {
                 sock_poll_handle* next_ph = nullptr;
                 {
-                    std::lock_guard<std::recursive_mutex> lk(mut);
+                    std::lock_guard<fast_task::native::recursive_mutex> lk(mut);
                     for (auto* ph = active_polls; ph; ph = ph->next) {
                         if (ph->cancel_pending) {
                             ph->cancel_pending = false;
@@ -136,7 +136,7 @@ namespace fast_task::net {
                 cancel_and_drain_linux(next_ph);
             }
             {
-                std::lock_guard<std::recursive_mutex> lk(mut);
+                std::lock_guard<fast_task::native::recursive_mutex> lk(mut);
                 for (auto* ph = active_polls; ph; ph = ph->next) {
                     if (!ph->is_in_flight()) {
                         ph->is_active = false;
@@ -154,7 +154,7 @@ namespace fast_task::net {
             task to_resume;
             native_waiter* w_to_notify = nullptr;
             {
-                std::lock_guard<std::recursive_mutex> lk(mut);
+                std::lock_guard<fast_task::native::recursive_mutex> lk(mut);
                 if (done)
                     return;
                 done = true;
@@ -194,7 +194,7 @@ namespace fast_task::net {
             task to_resume;
             native_waiter* w_to_notify = nullptr;
             try {
-                std::lock_guard<std::recursive_mutex> lk(mut);
+                std::lock_guard<fast_task::native::recursive_mutex> lk(mut);
                 ph->is_active = false;
                 ph->mark_completed();
 
@@ -244,7 +244,7 @@ namespace fast_task::net {
                 }
             } catch (...) {
                 try {
-                    std::lock_guard<std::recursive_mutex> lk(mut);
+                    std::lock_guard<fast_task::native::recursive_mutex> lk(mut);
                     in_ares_call = false;
                     ph->is_active = false;
                     ph->mark_completed();
@@ -284,7 +284,7 @@ namespace fast_task::net {
         ~resolve_state() {
             if (impl) {
                 {
-                    std::lock_guard<std::recursive_mutex> lk(impl->mut);
+                    std::lock_guard<fast_task::native::recursive_mutex> lk(impl->mut);
                     impl->deadline_slot = nullptr;
                 }
                 (void)fast_task::io_deadline_node::disarm(deadline);
@@ -317,7 +317,7 @@ namespace fast_task::net {
 
         bool need_cleanup_fd = false;
         try {
-            std::lock_guard<std::recursive_mutex> lk(impl->mut);
+            std::lock_guard<fast_task::native::recursive_mutex> lk(impl->mut);
             resolve_impl::sock_poll_handle* handle = nullptr;
             for (auto* ph = impl->active_polls; ph; ph = ph->next) {
                 if (ph->fd == socket_fd) {
@@ -345,7 +345,7 @@ namespace fast_task::net {
             }
         } catch (...) {
             try {
-                std::lock_guard<std::recursive_mutex> lk(impl->mut);
+                std::lock_guard<fast_task::native::recursive_mutex> lk(impl->mut);
                 if (impl->out_error)
                     *impl->out_error = ENOMEM;
                 impl->done = true;
@@ -367,7 +367,7 @@ namespace fast_task::net {
         } result_guard{result};
 
         try {
-            std::lock_guard<std::recursive_mutex> lk(impl->mut);
+            std::lock_guard<fast_task::native::recursive_mutex> lk(impl->mut);
             if (status == ARES_SUCCESS && result) {
                 size_t matched = 0;
                 for (auto* node = result->nodes; node; node = node->ai_next) {
@@ -402,7 +402,7 @@ namespace fast_task::net {
             impl->done = true;
         } catch (...) {
             try {
-                std::lock_guard<std::recursive_mutex> lk(impl->mut);
+                std::lock_guard<fast_task::native::recursive_mutex> lk(impl->mut);
                 if (impl->out_error)
                     *impl->out_error = ENOMEM;
                 impl->done = true;
@@ -466,7 +466,7 @@ namespace fast_task::net {
             }
         }
 
-        std::lock_guard<std::recursive_mutex> lk(impl->mut);
+        std::lock_guard<fast_task::native::recursive_mutex> lk(impl->mut);
 
         struct ares_options options{};
         int optmask = ARES_OPT_SOCK_STATE_CB;

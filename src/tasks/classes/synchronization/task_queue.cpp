@@ -41,7 +41,7 @@ namespace fast_task {
 
             redefine_start_queue(queue_handle* tqh) : tqh(tqh) {}
 
-            virtual void callback(task_object* cb) override {
+            virtual bool callback(task_object* cb) override {
                 auto* handle = tqh;
                 bool was_started = started;
                 tqh = nullptr;
@@ -58,6 +58,7 @@ namespace fast_task {
                 }
                 if (handle && was_started)
                     __TaskQueue_add_task_leave(handle);
+                return true;
             }
 
             virtual void on_destruct(to_start_override* self) override {

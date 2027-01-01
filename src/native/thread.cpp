@@ -431,6 +431,7 @@ namespace fast_task::native {
 #else
     #include <pthread.h>
     #include <signal.h>
+    #include <unistd.h>
     #if PLATFORM_FREEBSD
         #include <pthread_np.h>
         #include <sys/cpuset.h>

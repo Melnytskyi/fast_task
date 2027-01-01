@@ -4,6 +4,10 @@
 // (See accompanying file LICENSE or copy at
 // http://www.boost.org/LICENSE_1_0.txt)
 
+#ifdef _WIN32
+    #include <winsock2.h>
+#endif
+
 #include <fast_task/net.hpp>
 #include <helpers.hpp>
 

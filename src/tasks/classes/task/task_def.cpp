@@ -231,16 +231,17 @@ namespace fast_task {
 
             redefine_start_callback() {}
 
-            virtual void callback(task_object* cb) {
+            virtual bool callback(task_object* cb) override {
                 cb->on_start_override.store(nullptr, std::memory_order_release);
                 auto* vtable = cb->vtable;
                 void* udata = cb->user_data();
                 pool_delete_medium(this);
                 if (vtable && vtable->on_start)
                     vtable->on_start(udata);
+                return true;
             }
 
-            virtual void on_destruct(to_start_override* self) {
+            virtual void on_destruct(to_start_override* self) override {
                 pool_delete_medium(static_cast<redefine_start_callback*>(self));
             }
 
@@ -442,17 +443,18 @@ namespace fast_task {
             coro_retry_override(bool (*f)(void*), void* c, to_start_override* prev) noexcept
                 : fn(f), ctx(c), prev_override(prev) {}
 
-            void callback(task_object* cb) override {
+            bool callback(task_object* cb) override {
                 auto f = fn.load(std::memory_order_acquire);
                 if (f && !f(ctx))
-                    return;
+                    return false;
                 auto* prev = prev_override;
                 cb->on_start_override.store(prev, std::memory_order_release);
                 pool_delete_small(this);
                 if (prev)
-                    prev->callback(cb);
-                else if (cb->vtable && cb->vtable->on_start)
+                    return prev->callback(cb);
+                if (cb->vtable && cb->vtable->on_start)
                     cb->vtable->on_start(cb->user_data());
+                return true;
             }
 
             void on_destruct(to_start_override* self) override {

@@ -1555,7 +1555,7 @@ namespace fast_task::futex {
             bucket_t& bucket = glob.futex_global.get_bucket(address);
             fast_task::lock_guard guard(bucket.lock);
             size_t count = 0;
-            for_each_waiter(find_addr_head(bucket, address), [&](wait_node_t* curr) noexcept {
+            for_each_waiter(find_addr_head(bucket, address), [&]([[maybe_unused]] wait_node_t* curr) noexcept {
                 if constexpr (!FilterKey)
                     ++count;
                 else if (curr->node_data == key.data)
@@ -1573,7 +1573,7 @@ namespace fast_task::futex {
             fast_task::lock_guard guard(bucket.lock);
             size_t count = 0;
             bool result = false;
-            for_each_waiter(find_addr_head(bucket, address), [&](wait_node_t* curr) noexcept {
+            for_each_waiter(find_addr_head(bucket, address), [&]([[maybe_unused]] wait_node_t* curr) noexcept {
                 if constexpr (FilterKey) {
                     if (curr->node_data != key.data)
                         return true;
@@ -1594,7 +1594,7 @@ namespace fast_task::futex {
             bucket_t& bucket = glob.futex_global.get_bucket(address);
             fast_task::lock_guard guard(bucket.lock);
             size_t count = 0;
-            for_each_waiter(find_addr_head(bucket, address), [&](wait_node_t* curr) noexcept {
+            for_each_waiter(find_addr_head(bucket, address), [&]([[maybe_unused]] wait_node_t* curr) noexcept {
                 if constexpr (FilterKey) {
                     if (curr->node_data != key.data)
                         return true;

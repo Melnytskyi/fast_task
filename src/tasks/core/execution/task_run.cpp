@@ -100,18 +100,20 @@ namespace fast_task {
     }
 
     template <counter_mode C>
-    void in_place_run(executors_local& loc, task_object* data) {
+    bool in_place_run(executors_local& loc, task_object* data) {
         run_scope_guard<C> run_guard(loc);
+        bool dispatched = true;
         try {
             if (!data->get_cancellation_requested()) {
                 if (auto* ov = data->on_start_override.load(std::memory_order_acquire))
-                    ov->callback(data);
+                    dispatched = ov->callback(data);
                 else if (data->vtable && data->vtable->on_start)
                     data->vtable->on_start(data->user_data());
             } else if (auto* ov = data->on_start_override.exchange(nullptr, std::memory_order_acq_rel)) {
                 ov->on_destruct(ov);
             }
-            complete_and_account<C>(loc, data, false, false, &run_guard);
+            if (dispatched)
+                complete_and_account<C>(loc, data, false, false, &run_guard);
         } catch (...) {
             loc.ex_ptr = std::current_exception();
         }
@@ -126,7 +128,9 @@ namespace fast_task {
                 }
             }
             complete_and_account<C>(loc, data, false, false, &run_guard);
+            return true;
         }
+        return dispatched;
     }
 
     namespace {
@@ -158,11 +162,12 @@ namespace fast_task {
         run_scope_guard<C> run_guard(loc);
         try {
             if (!data->get_cancellation_requested()) {
+                bool dispatched = true;
                 if (auto* ov = data->on_start_override.load(std::memory_order_acquire))
-                    ov->callback(data);
+                    dispatched = ov->callback(data);
                 else if (data->vtable && data->vtable->on_start)
                     data->vtable->on_start(data->user_data());
-                if (!data->get_is_restartable()) {
+                if (dispatched && !data->get_is_restartable()) {
                     loc.pending_timer = fast_task::time_point::min();
                     loc.pending_timer_node = nullptr;
                     complete_and_account<C>(loc, data, true, false, &run_guard);
@@ -364,6 +369,7 @@ namespace fast_task {
         if (!loc.curr_task)
             return true;
         task_object* data = &get_data(loc.curr_task);
+        bool last_reparked = false;
         auto& vtable = data->vtable;
         if (!vtable || (vtable->on_start == nullptr && vtable->on_destruct == nullptr)) {
             complete_and_account<C>(loc, data, false, false);
@@ -407,12 +413,14 @@ namespace fast_task {
                 cancel_and_free_task_timer(*data);
             if (task::enable_task_naming.load(std::memory_order_relaxed)) [[unlikely]]
                 worker_mode_desk("process task - ", this_task::get_id());
+            bool reparked = false;
+            last_reparked = false;
             switch (mode) {
             case task_object::execution_mode::stackfull:
                 in_stackfull_run<C>(loc, data);
                 break;
             case task_object::execution_mode::stackless_callback:
-                in_place_run<C>(loc, data);
+                reparked = !in_place_run<C>(loc, data);
                 break;
             case task_object::execution_mode::as_coroutine:
                 in_coroutine_run<C>(loc, data);
@@ -420,21 +428,25 @@ namespace fast_task {
             default:
                 break;
             }
+            const auto effective_mode = reparked ? task_object::execution_mode::as_coroutine : mode;
             if (loc.pending_timer != fast_task::time_point::min())
                 arm_pending_timer(loc);
-            if (loc.transfer_state.pending == nullptr)
+            if (loc.transfer_state.pending == nullptr) {
+                last_reparked = reparked;
                 break;
+            }
 #if FT_TASK_TRANSFERS_LIMIT > 0
             else if (loc.transfer_state.transfers > FT_TASK_TRANSFERS_LIMIT) {
                 transfer_task(std::move(loc.transfer_state.pending));
                 loc.transfer_state.pending.reset();
+                last_reparked = reparked;
                 break;
             }
 #endif
             else {
                 if (data->is_ended()) {
                     mark_completed_and_account<C>(loc, data);
-                } else if (mode != task_object::execution_mode::stackless_callback) {
+                } else if (effective_mode != task_object::execution_mode::stackless_callback) {
                     bool re_enqueue = false;
                     uint64_t cur = data->control.load(std::memory_order_acquire);
                     for (;;) {
@@ -451,7 +463,7 @@ namespace fast_task {
                             next &= ~static_cast<uint64_t>(task_object::state_f::resume_requested);
                             next = task_object::with_status(next, task_object::status_e::suspended);
                             iter_re_enqueue = true;
-                        } else if (mode == task_object::execution_mode::as_coroutine &&
+                        } else if (effective_mode == task_object::execution_mode::as_coroutine &&
                                    (cur & static_cast<uint64_t>(task_object::state_f::cancellation_requested)) != 0 &&
                                    (cur & static_cast<uint64_t>(task_object::state_f::awaked)) == 0) {
                             next |= static_cast<uint64_t>(task_object::state_f::awaked);
@@ -492,7 +504,7 @@ namespace fast_task {
         {
             task_object& finished = get_data(loc.curr_task);
             (void)finished.transition_running_to_suspended(
-                finished.get_execution_mode(),
+                last_reparked ? task_object::execution_mode::as_coroutine : finished.get_execution_mode(),
                 loc.yield_request,
                 end_of_life,
                 should_decrement,

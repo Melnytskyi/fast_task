@@ -47,12 +47,26 @@ unset(BOOST_INCLUDE_LIBRARIES)
 #concurrentqueue
 find_package(concurrentqueue CONFIG)
 if(NOT concurrentqueue_FOUND)
+    set(_ft_saved_policy_ver_min "${CMAKE_POLICY_VERSION_MINIMUM}")
+    if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.31" AND NOT DEFINED CMAKE_POLICY_VERSION_MINIMUM)
+        set(CMAKE_POLICY_VERSION_MINIMUM "3.5")
+        set(_ft_set_policy_ver_min ON)
+    else()
+        set(_ft_set_policy_ver_min OFF)
+    endif()
     FetchContent_Declare(
         concurrentqueue
         GIT_REPOSITORY https://github.com/cameron314/concurrentqueue.git
         GIT_TAG        9afb99746f0f5fc94ac8aef737053ae0481ba8d1 # v1.0.5
     )
     FetchContent_MakeAvailable(concurrentqueue)
+    if(_ft_set_policy_ver_min)
+        unset(CMAKE_POLICY_VERSION_MINIMUM)
+    else()
+        set(CMAKE_POLICY_VERSION_MINIMUM "${_ft_saved_policy_ver_min}")
+    endif()
+    unset(_ft_saved_policy_ver_min)
+    unset(_ft_set_policy_ver_min)
     if(NOT TARGET concurrentqueue::concurrentqueue)
         add_library(concurrentqueue::concurrentqueue ALIAS concurrentqueue)
     endif()

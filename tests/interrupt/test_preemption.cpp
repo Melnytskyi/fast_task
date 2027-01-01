@@ -550,7 +550,11 @@ TEST(PreemptionTest, PreemptedExpiredTaskCancelsAtCooperativePointWithoutCrash) 
 }
 
 namespace {
+#if defined(_MSC_VER)
+    __declspec(noinline) compute_result deep_preempt_compute(int depth, uint64_t seed) {
+#else
     [[gnu::noinline]] compute_result deep_preempt_compute(int depth, uint64_t seed) {
+#endif
         volatile uint64_t frame_guard[64];
         frame_guard[0] = seed ^ static_cast<uint64_t>(depth);
         frame_guard[63] = seed + static_cast<uint64_t>(depth);

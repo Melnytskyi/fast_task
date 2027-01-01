@@ -146,7 +146,7 @@ namespace fast_task::debug {
 
             futex::iterate_waiters(
                 address,
-                [](void*, void* data, const futex::waiter_info& waiter) {
+                [](void*, void* data, const futex::waiter_info& waiter) noexcept {
                     auto* c = reinterpret_cast<waiter_collect_ctx*>(data);
                     awake_item item{};
                     item.awake_check = 0;
@@ -157,7 +157,10 @@ namespace fast_task::debug {
                         item.native_awake = false;
                         item.id = lookup_task_id(*c->reg, waiter.task_id);
                     }
-                    c->items.push_back(item);
+                    try {
+                        c->items.push_back(item);
+                    } catch (...) {
+                    }
                 },
                 &ctx
             );
@@ -214,7 +217,7 @@ namespace fast_task::debug {
             const debug_registry* reg;
         };
 
-        static void collect_rw_waiter(void*, void* data, const futex::waiter_info& waiter) {
+        static void collect_rw_waiter(void*, void* data, const futex::waiter_info& waiter) noexcept {
             auto* coll = reinterpret_cast<rw_waiter_collect*>(data);
             awake_item item{};
             item.awake_check = 0;
@@ -225,8 +228,11 @@ namespace fast_task::debug {
                 item.native_awake = false;
                 item.id = lookup_task_id(*coll->reg, waiter.task_id);
             }
-            coll->items.push_back(item);
-            coll->keys.push_back(waiter.key.data);
+            try {
+                coll->items.push_back(item);
+                coll->keys.push_back(waiter.key.data);
+            } catch (...) {
+            }
         }
 
         static void collect_rw_mut_inst(program_state_dump& dump, debug_registry& reg) {

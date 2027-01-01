@@ -7,7 +7,7 @@
 namespace fast_task {
     class to_start_override {
     public:
-        virtual void callback(task_object*) = 0;
+        virtual bool callback(task_object*) = 0;
         virtual void on_destruct(to_start_override*) = 0; //called when task is destructed and requires to_start_override to be freed
         virtual void mark_started() noexcept {}
 

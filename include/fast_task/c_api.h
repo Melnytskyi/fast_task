@@ -158,6 +158,8 @@ typedef struct ft_native_thread ft_native_thread_t;
 typedef struct ft_enter_state {
 #ifdef __cplusplus
     alignas(max_align_t) unsigned char data[120];
+#elif defined(_MSC_VER)
+    _Alignas(double) unsigned char data[120];
 #else
     _Alignas(max_align_t) unsigned char data[120];
 #endif
@@ -170,6 +172,8 @@ FT_API void ft_enter_state_release(ft_enter_state_t* state);
 typedef struct ft_net_state {
 #ifdef __cplusplus
     alignas(max_align_t) unsigned char data[248];
+#elif defined(_MSC_VER)
+    _Alignas(double) unsigned char data[248];
 #else
     _Alignas(max_align_t) unsigned char data[248];
 #endif

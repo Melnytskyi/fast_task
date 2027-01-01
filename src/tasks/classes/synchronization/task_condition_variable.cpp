@@ -132,12 +132,13 @@ namespace fast_task {
 
             cv_start_callback() = default;
 
-            virtual void callback(task_object* cb) override {
+            virtual bool callback(task_object* cb) override {
                 cb->on_start_override.store(nullptr, std::memory_order_release);
                 auto* on_start = cb->vtable->on_start;
                 void* user_data = cb->user_data();
                 pool_delete_medium(this);
                 on_start(user_data);
+                return true;
             }
 
             virtual void on_destruct(to_start_override* self) override {
@@ -200,22 +201,23 @@ namespace fast_task {
             cv_relock_override(mutex* m, to_start_override* prev) noexcept
                 : mut(m), prev_override(prev) {}
 
-            virtual void callback(task_object* cb) override {
+            virtual bool callback(task_object* cb) override {
                 if (!relocking) {
                     relocking = true;
                     auto* loc = get_loc();
                     if (loc && loc->curr_task) {
                         if (!mut->enter_wait(loc->curr_task, relock_state))
-                            return;
+                            return false;
                     }
                 }
                 auto* prev = prev_override;
                 cb->on_start_override.store(prev, std::memory_order_release);
                 pool_delete_medium(this);
                 if (prev)
-                    prev->callback(cb);
-                else if (cb->vtable && cb->vtable->on_start)
+                    return prev->callback(cb);
+                if (cb->vtable && cb->vtable->on_start)
                     cb->vtable->on_start(cb->user_data());
+                return true;
             }
 
             virtual void on_destruct(to_start_override* self) override {

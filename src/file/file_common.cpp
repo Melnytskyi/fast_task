@@ -482,17 +482,17 @@ namespace fast_task::file {
         return fut_write_impl(UINT64_MAX, data, size, is_win_append_mode());
     }
 
-    bool file_manager::enter_read_impl(const task& t, opaque_file_state& state, uint64_t offset, uint8_t* data, uint32_t size, bool require_all, uint32_t& out_bytes, bool adv_cursor, void* waiter, fast_task::time_point dl) {
+    bool file_manager::enter_read_impl(const task& t, opaque_file_state& op_state, uint64_t offset, uint8_t* data, uint32_t size, bool require_all, uint32_t& out_bytes, bool adv_cursor, void* waiter, fast_task::time_point dl) {
 #ifndef _WIN32
         (void)waiter;
         if (size == 0) {
             out_bytes = 0;
-            store_sync_file_enter_result(state, io_errors::no_error, 0);
+            store_sync_file_enter_result(op_state, io_errors::no_error, 0);
             return true;
         }
         if (!begin_op()) {
             out_bytes = 0;
-            store_sync_file_enter_result(state, io_errors::operation_canceled, 0);
+            store_sync_file_enter_result(op_state, io_errors::operation_canceled, 0);
             return true;
         }
         uint32_t done = 0;
@@ -502,36 +502,36 @@ namespace fast_task::file {
                 advance_read(done);
             end_op();
             out_bytes = done;
-            store_sync_file_enter_result(state, err, done);
+            store_sync_file_enter_result(op_state, err, done);
             return true;
         }
-        auto* st = state.use<file_enter_state>(this, _handle, reinterpret_cast<char*>(data), size, offset, true, require_all, &out_bytes, adv_cursor);
+        auto* st = op_state.use<file_enter_state>(this, _handle, reinterpret_cast<char*>(data), size, offset, true, require_all, &out_bytes, adv_cursor);
         return st->start_after_begin(t, done, true, dl);
 #else
-        auto* st = state.use<file_enter_state>(
+        auto* st = op_state.use<file_enter_state>(
             this, _handle, reinterpret_cast<char*>(data), size, offset, true, require_all, &out_bytes, adv_cursor,
             static_cast<io::detail::win_native_waiter*>(waiter));
         return st->start(t, dl);
 #endif
     }
 
-    bool file_manager::enter_read(const task& t, opaque_file_state& state, uint8_t* data, uint32_t size, bool require_all, uint32_t& out_bytes, fast_task::time_point dl) {
-        return enter_read_impl(t, state, read_pointer.load(std::memory_order_acquire), data, size, require_all, out_bytes, /*adv_cursor=*/true, nullptr, dl);
+    bool file_manager::enter_read(const task& t, opaque_file_state& op_state, uint8_t* data, uint32_t size, bool require_all, uint32_t& out_bytes, fast_task::time_point dl) {
+        return enter_read_impl(t, op_state, read_pointer.load(std::memory_order_acquire), data, size, require_all, out_bytes, /*adv_cursor=*/true, nullptr, dl);
     }
 
-    bool file_manager::enter_read_at(const task& t, opaque_file_state& state, uint64_t offset, uint8_t* data, uint32_t size, bool require_all, uint32_t& out_bytes, fast_task::time_point dl) {
-        return enter_read_impl(t, state, offset, data, size, require_all, out_bytes, /*adv_cursor=*/false, nullptr, dl);
+    bool file_manager::enter_read_at(const task& t, opaque_file_state& op_state, uint64_t offset, uint8_t* data, uint32_t size, bool require_all, uint32_t& out_bytes, fast_task::time_point dl) {
+        return enter_read_impl(t, op_state, offset, data, size, require_all, out_bytes, /*adv_cursor=*/false, nullptr, dl);
     }
 
-    bool file_manager::enter_write_impl(const task& t, opaque_file_state& state, uint64_t offset, const uint8_t* data, uint32_t size, bool adv_cursor, void* waiter, fast_task::time_point dl) {
+    bool file_manager::enter_write_impl(const task& t, opaque_file_state& op_state, uint64_t offset, const uint8_t* data, uint32_t size, bool adv_cursor, void* waiter, fast_task::time_point dl) {
 #ifndef _WIN32
         (void)waiter;
         if (size == 0) {
-            store_sync_file_enter_result(state, io_errors::no_error, 0);
+            store_sync_file_enter_result(op_state, io_errors::no_error, 0);
             return true;
         }
         if (!begin_op()) {
-            store_sync_file_enter_result(state, io_errors::operation_canceled, 0);
+            store_sync_file_enter_result(op_state, io_errors::operation_canceled, 0);
             return true;
         }
         uint32_t done = 0;
@@ -540,33 +540,33 @@ namespace fast_task::file {
             if (adv_cursor && done > 0)
                 advance_write(done);
             end_op();
-            store_sync_file_enter_result(state, err, done);
+            store_sync_file_enter_result(op_state, err, done);
             return true;
         }
-        auto* st = state.use<file_enter_state>(this, _handle, const_cast<char*>(reinterpret_cast<const char*>(data)), size, offset, false, true, nullptr, adv_cursor);
+        auto* st = op_state.use<file_enter_state>(this, _handle, const_cast<char*>(reinterpret_cast<const char*>(data)), size, offset, false, true, nullptr, adv_cursor);
         return st->start_after_begin(t, done, true, dl);
 #else
-        auto* st = state.use<file_enter_state>(
+        auto* st = op_state.use<file_enter_state>(
             this, _handle, const_cast<char*>(reinterpret_cast<const char*>(data)), size, offset, false, true, nullptr, adv_cursor,
             static_cast<io::detail::win_native_waiter*>(waiter));
         return st->start(t, dl);
 #endif
     }
 
-    bool file_manager::enter_write(const task& t, opaque_file_state& state, const uint8_t* data, uint32_t size, fast_task::time_point dl) {
+    bool file_manager::enter_write(const task& t, opaque_file_state& op_state, const uint8_t* data, uint32_t size, fast_task::time_point dl) {
         if (is_win_append_mode())
-            return enter_append(t, state, data, size, dl);
-        return enter_write_impl(t, state, write_pointer.load(std::memory_order_acquire), data, size, /*adv_cursor=*/true, nullptr, dl);
+            return enter_append(t, op_state, data, size, dl);
+        return enter_write_impl(t, op_state, write_pointer.load(std::memory_order_acquire), data, size, /*adv_cursor=*/true, nullptr, dl);
     }
 
-    bool file_manager::enter_write_at(const task& t, opaque_file_state& state, uint64_t offset, const uint8_t* data, uint32_t size, fast_task::time_point dl) {
+    bool file_manager::enter_write_at(const task& t, opaque_file_state& op_state, uint64_t offset, const uint8_t* data, uint32_t size, fast_task::time_point dl) {
         if (is_win_append_mode())
-            return enter_append(t, state, data, size, dl);
-        return enter_write_impl(t, state, offset, data, size, /*adv_cursor=*/false, nullptr, dl);
+            return enter_append(t, op_state, data, size, dl);
+        return enter_write_impl(t, op_state, offset, data, size, /*adv_cursor=*/false, nullptr, dl);
     }
 
-    bool file_manager::enter_append(const task& t, opaque_file_state& state, const uint8_t* data, uint32_t size, fast_task::time_point dl) {
-        return enter_write_impl(t, state, UINT64_MAX, data, size, is_win_append_mode(), nullptr, dl);
+    bool file_manager::enter_append(const task& t, opaque_file_state& op_state, const uint8_t* data, uint32_t size, fast_task::time_point dl) {
+        return enter_write_impl(t, op_state, UINT64_MAX, data, size, is_win_append_mode(), nullptr, dl);
     }
 
     bool file_manager::seek_pos(int64_t offset, pointer_offset off_mode, pointer ptr) {

@@ -388,13 +388,15 @@ namespace fast_task::pool_ops_detail {
                     if (s2.sum > target_sum || (!IncludeSelf && s2.sum == 0))
                         return false;
                     if (++negative_stable_spins >= max_negative_stable_spins) {
-                        if constexpr (!IncludeSelf)
+                        if constexpr (!IncludeSelf) {
                             return false;
-                        std::lock_guard<fast_task::native::spin_lock> fold_lk(base.runtime.counter_fold_lock);
-                        sample_exec<R>(base, s2);
-                        if (s2.sum != 0)
-                            return false;
-                        break;
+                        } else {
+                            std::lock_guard<fast_task::native::spin_lock> fold_lk(base.runtime.counter_fold_lock);
+                            sample_exec<R>(base, s2);
+                            if (s2.sum != 0)
+                                return false;
+                            break;
+                        }
                     }
                     std::this_thread::yield();
                 } else if (s2.sum > target_sum) {
