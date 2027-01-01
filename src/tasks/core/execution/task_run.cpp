@@ -74,6 +74,10 @@ namespace fast_task {
                         task_mark_completed(*data, &loc, acc_pool_slot, false);
                 }
             }
+            if (clear_restartable || !data->get_is_restartable()) {
+                if (data->tls_slot.load(std::memory_order_relaxed) != nullptr)
+                    destroy_task_local_storage(*data);
+            }
             // Hold run_guard (in_run >= 1) across task_mark_completed and publish_ended_status
             // so quiescent observers cannot see idle before ended status is published (E-06).
             const bool need_wake = data->publish_ended_status(clear_resume_requested, clear_restartable);

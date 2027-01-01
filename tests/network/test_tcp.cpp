@@ -711,6 +711,27 @@ namespace {
         return count;
 #endif
     }
+
+    std::string dump_open_fds() {
+#ifdef _WIN32
+        return "(unavailable on Windows)";
+#else
+        std::string out;
+        std::error_code ec;
+        for (auto it = std::filesystem::directory_iterator("/proc/self/fd", ec);
+             !ec && it != std::filesystem::directory_iterator();
+             it.increment(ec)) {
+            std::error_code link_ec;
+            const auto target = std::filesystem::read_symlink(it->path(), link_ec);
+            if (!out.empty())
+                out += ", ";
+            out += it->path().filename().string();
+            out += "->";
+            out += link_ec ? std::string("?") : target.string();
+        }
+        return out;
+#endif
+    }
 } // namespace
 
 TEST_F(TcpTest, ConcurrentAcceptImmediateCancelNoFdLeak) {
@@ -769,7 +790,7 @@ TEST_F(TcpTest, ConcurrentAcceptImmediateCancelNoFdLeak) {
         // Drain any remaining queued backlog connections on listener before closing.
         listener->close();
         const size_t after_fds = count_open_fds();
-        EXPECT_LE(after_fds, baseline_fds);
+        EXPECT_LE(after_fds, baseline_fds) << "open fds: " << dump_open_fds();
     });
 }
 

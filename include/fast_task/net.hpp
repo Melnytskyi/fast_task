@@ -155,10 +155,10 @@ namespace fast_task::net {
         bool is_loopback() const noexcept;
         static size_t data_size() noexcept;
 
-        static bool enter_resolve(const task& t, opaque_network_state& state, address& res, std::string_view host, std::string_view service, address::family preferred_family = address::family::none, fast_task::time_point deadline = fast_task::time_point::max());
-        static bool enter_resolve(const task& t, opaque_network_state& state, address& res, std::string_view host, std::string_view service, uint16_t port, address::family preferred_family = address::family::none, fast_task::time_point deadline = fast_task::time_point::max());
-        static bool enter_resolve_multiple(const task& t, opaque_network_state& state, std::vector<address>& res, std::string_view host, std::string_view service, address::family preferred_family = address::family::none, fast_task::time_point deadline = fast_task::time_point::max());
-        static bool enter_resolve_multiple(const task& t, opaque_network_state& state, std::vector<address>& res, std::string_view host, std::string_view service, uint16_t port, address::family preferred_family = address::family::none, fast_task::time_point deadline = fast_task::time_point::max());
+        static bool enter_resolve(const task& t, opaque_network_state& state, address& res, std::string_view host, std::string_view service, address::family preferred_family = address::family::none, fast_task::time_point deadline = (fast_task::time_point::max)());
+        static bool enter_resolve(const task& t, opaque_network_state& state, address& res, std::string_view host, std::string_view service, uint16_t port, address::family preferred_family = address::family::none, fast_task::time_point deadline = (fast_task::time_point::max)());
+        static bool enter_resolve_multiple(const task& t, opaque_network_state& state, std::vector<address>& res, std::string_view host, std::string_view service, address::family preferred_family = address::family::none, fast_task::time_point deadline = (fast_task::time_point::max)());
+        static bool enter_resolve_multiple(const task& t, opaque_network_state& state, std::vector<address>& res, std::string_view host, std::string_view service, uint16_t port, address::family preferred_family = address::family::none, fast_task::time_point deadline = (fast_task::time_point::max)());
 
 #if FT_HAS_CXX20
         static auto async_resolve(std::string_view host, std::string_view service, address::family preferred_family = address::family::none) {
@@ -241,22 +241,22 @@ namespace fast_task::net {
         address local_address() const noexcept;
         address remote_address() const noexcept;
 
-        static bool enter_connect(const task& t, opaque_network_state& state, std::optional<tcp_socket>& res, const address& ip_port, const tcp_configuration& config = {}, fast_task::time_point deadline = fast_task::time_point::max());
-        static bool enter_connect(const task& t, opaque_network_state& state, std::optional<tcp_socket>& res, const address& ip_port, uint8_t* data, int32_t& size, const tcp_configuration& config = {}, fast_task::time_point deadline = fast_task::time_point::max());
+        static bool enter_connect(const task& t, opaque_network_state& state, std::optional<tcp_socket>& res, const address& ip_port, const tcp_configuration& config = {}, fast_task::time_point deadline = (fast_task::time_point::max)());
+        static bool enter_connect(const task& t, opaque_network_state& state, std::optional<tcp_socket>& res, const address& ip_port, uint8_t* data, int32_t& size, const tcp_configuration& config = {}, fast_task::time_point deadline = (fast_task::time_point::max)());
 
-        bool enter_recv(const task& t, opaque_network_state& state, int32_t& bytes_read, std::span<uint8_t> data, fast_task::time_point deadline = fast_task::time_point::max());
-        bool enter_recvv(const task& t, opaque_network_state& state, int32_t& bytes_read, std::span<std::span<uint8_t>> data, fast_task::time_point deadline = fast_task::time_point::max());
-        bool enter_send(const task& t, opaque_network_state& state, int32_t& bytes_sent, std::span<const uint8_t> data, fast_task::time_point deadline = fast_task::time_point::max());
-        bool enter_sendv(const task& t, opaque_network_state& state, int32_t& bytes_sent, std::span<const std::span<const uint8_t>> data, fast_task::time_point deadline = fast_task::time_point::max());
-        bool enter_send_file(const task& t, opaque_network_state& state, int32_t& bytes_sent, const char* file_path, size_t file_path_len, uint32_t data_len, uint64_t offset, uint32_t chunks_size, fast_task::time_point deadline = fast_task::time_point::max());
-        bool enter_send_file(const task& t, opaque_network_state& state, int32_t& bytes_sent, class fast_task::file::file_handle& file_path, uint32_t data_len, uint64_t offset, uint32_t chunks_size, fast_task::time_point deadline = fast_task::time_point::max());
+        bool enter_recv(const task& t, opaque_network_state& state, int32_t& bytes_read, std::span<uint8_t> data, fast_task::time_point deadline = (fast_task::time_point::max)());
+        bool enter_recvv(const task& t, opaque_network_state& state, int32_t& bytes_read, std::span<std::span<uint8_t>> data, fast_task::time_point deadline = (fast_task::time_point::max)());
+        bool enter_send(const task& t, opaque_network_state& state, int32_t& bytes_sent, std::span<const uint8_t> data, fast_task::time_point deadline = (fast_task::time_point::max)());
+        bool enter_sendv(const task& t, opaque_network_state& state, int32_t& bytes_sent, std::span<const std::span<const uint8_t>> data, fast_task::time_point deadline = (fast_task::time_point::max)());
+        bool enter_send_file(const task& t, opaque_network_state& state, int32_t& bytes_sent, const char* file_path, size_t file_path_len, uint32_t data_len, uint64_t offset, uint32_t chunks_size, fast_task::time_point deadline = (fast_task::time_point::max)());
+        bool enter_send_file(const task& t, opaque_network_state& state, int32_t& bytes_sent, class fast_task::file::file_handle& file_path, uint32_t data_len, uint64_t offset, uint32_t chunks_size, fast_task::time_point deadline = (fast_task::time_point::max)());
 
-        bool enter_sendv_file(const task& t, opaque_network_state& state, int32_t& bytes_sent, const std::span<const uint8_t> prefix, const std::span<const uint8_t> postfix, const char* file_path, size_t file_path_len, uint32_t data_len, uint64_t offset, uint32_t chunks_size, fast_task::time_point deadline = fast_task::time_point::max());
-        bool enter_sendv_file(const task& t, opaque_network_state& state, int32_t& bytes_sent, const std::span<const uint8_t> prefix, const std::span<const uint8_t> postfix, class fast_task::file::file_handle& file_path, uint32_t data_len, uint64_t offset, uint32_t chunks_size, fast_task::time_point deadline = fast_task::time_point::max());
+        bool enter_sendv_file(const task& t, opaque_network_state& state, int32_t& bytes_sent, const std::span<const uint8_t> prefix, const std::span<const uint8_t> postfix, const char* file_path, size_t file_path_len, uint32_t data_len, uint64_t offset, uint32_t chunks_size, fast_task::time_point deadline = (fast_task::time_point::max)());
+        bool enter_sendv_file(const task& t, opaque_network_state& state, int32_t& bytes_sent, const std::span<const uint8_t> prefix, const std::span<const uint8_t> postfix, class fast_task::file::file_handle& file_path, uint32_t data_len, uint64_t offset, uint32_t chunks_size, fast_task::time_point deadline = (fast_task::time_point::max)());
 
         bool enter_shutdown(const task& t, opaque_network_state& state, shutdown_mode mode);
-        bool enter_reset(const task& t, opaque_network_state& state, fast_task::time_point deadline = fast_task::time_point::max());
-        bool enter_close(const task& t, opaque_network_state& state, fast_task::time_point deadline = fast_task::time_point::max());
+        bool enter_reset(const task& t, opaque_network_state& state, fast_task::time_point deadline = (fast_task::time_point::max)());
+        bool enter_close(const task& t, opaque_network_state& state, fast_task::time_point deadline = (fast_task::time_point::max)());
 
 #if FT_HAS_CXX20
         static auto async_connect(const address& ip_port, const tcp_configuration& config = {}) {
@@ -410,8 +410,8 @@ namespace fast_task::net {
         bool is_open() const noexcept;
         address local_address() const noexcept;
 
-        bool enter_accept(const task& t, opaque_network_state& state, std::optional<tcp_socket>& res, fast_task::time_point deadline = fast_task::time_point::max());
-        bool enter_close(const task& t, opaque_network_state& state, fast_task::time_point deadline = fast_task::time_point::max());
+        bool enter_accept(const task& t, opaque_network_state& state, std::optional<tcp_socket>& res, fast_task::time_point deadline = (fast_task::time_point::max)());
+        bool enter_close(const task& t, opaque_network_state& state, fast_task::time_point deadline = (fast_task::time_point::max)());
 
 #if FT_HAS_CXX20
         inline auto async_accept() {
@@ -475,11 +475,11 @@ namespace fast_task::net {
         address local_address();
         void close();
 
-        bool enter_recv(const task& t, opaque_network_state& state, uint32_t& bytes_read, std::span<uint8_t> data, address& sender, fast_task::time_point deadline = fast_task::time_point::max());
-        bool enter_send(const task& t, opaque_network_state& state, uint32_t& bytes_sent, std::span<const uint8_t> data, const address& to, fast_task::time_point deadline = fast_task::time_point::max());
-        bool enter_recvv(const task& t, opaque_network_state& state, uint32_t& bytes_read, std::span<std::span<uint8_t>> buffers, address& sender, fast_task::time_point deadline = fast_task::time_point::max());
-        bool enter_sendv(const task& t, opaque_network_state& state, uint32_t& bytes_sent, std::span<const std::span<const uint8_t>> data, const address& to, fast_task::time_point deadline = fast_task::time_point::max());
-        bool enter_close(const task& t, opaque_network_state& state, fast_task::time_point deadline = fast_task::time_point::max());
+        bool enter_recv(const task& t, opaque_network_state& state, uint32_t& bytes_read, std::span<uint8_t> data, address& sender, fast_task::time_point deadline = (fast_task::time_point::max)());
+        bool enter_send(const task& t, opaque_network_state& state, uint32_t& bytes_sent, std::span<const uint8_t> data, const address& to, fast_task::time_point deadline = (fast_task::time_point::max)());
+        bool enter_recvv(const task& t, opaque_network_state& state, uint32_t& bytes_read, std::span<std::span<uint8_t>> buffers, address& sender, fast_task::time_point deadline = (fast_task::time_point::max)());
+        bool enter_sendv(const task& t, opaque_network_state& state, uint32_t& bytes_sent, std::span<const std::span<const uint8_t>> data, const address& to, fast_task::time_point deadline = (fast_task::time_point::max)());
+        bool enter_close(const task& t, opaque_network_state& state, fast_task::time_point deadline = (fast_task::time_point::max)());
 
 #if FT_HAS_CXX20
         inline auto async_recv(std::span<uint8_t> data, address& sender) {
@@ -550,11 +550,11 @@ namespace fast_task::net {
         address remote_address();
         void close();
 
-        bool enter_recv(const task& t, opaque_network_state& state, uint32_t& bytes_read, std::span<uint8_t> data, fast_task::time_point deadline = fast_task::time_point::max());
-        bool enter_send(const task& t, opaque_network_state& state, uint32_t& bytes_sent, std::span<const uint8_t> data, fast_task::time_point deadline = fast_task::time_point::max());
-        bool enter_recvv(const task& t, opaque_network_state& state, uint32_t& bytes_read, std::span<std::span<uint8_t>> buffers, fast_task::time_point deadline = fast_task::time_point::max());
-        bool enter_sendv(const task& t, opaque_network_state& state, uint32_t& bytes_sent, std::span<const std::span<const uint8_t>> data, fast_task::time_point deadline = fast_task::time_point::max());
-        bool enter_close(const task& t, opaque_network_state& state, fast_task::time_point deadline = fast_task::time_point::max());
+        bool enter_recv(const task& t, opaque_network_state& state, uint32_t& bytes_read, std::span<uint8_t> data, fast_task::time_point deadline = (fast_task::time_point::max)());
+        bool enter_send(const task& t, opaque_network_state& state, uint32_t& bytes_sent, std::span<const uint8_t> data, fast_task::time_point deadline = (fast_task::time_point::max)());
+        bool enter_recvv(const task& t, opaque_network_state& state, uint32_t& bytes_read, std::span<std::span<uint8_t>> buffers, fast_task::time_point deadline = (fast_task::time_point::max)());
+        bool enter_sendv(const task& t, opaque_network_state& state, uint32_t& bytes_sent, std::span<const std::span<const uint8_t>> data, fast_task::time_point deadline = (fast_task::time_point::max)());
+        bool enter_close(const task& t, opaque_network_state& state, fast_task::time_point deadline = (fast_task::time_point::max)());
 
 #if FT_HAS_CXX20
         inline auto async_recv(std::span<uint8_t> data) {

@@ -74,7 +74,7 @@ namespace fast_task::net {
         template <class Result, bool SupportsTimeout, bool Expect, bool Timed, class Starter>
         class [[nodiscard("network operations must be awaited")]] net_lazy_awaiter {
             Starter starter_;
-            fast_task::time_point deadline_{fast_task::time_point::max()};
+            fast_task::time_point deadline_{(fast_task::time_point::max)()};
             opaque_network_state state_{};
             bool timed_out_early_ = false;
 
@@ -88,7 +88,7 @@ namespace fast_task::net {
             using final_ret_t = std::conditional_t<Expect, polyfill::expected<raw_ret_t, std::error_code>, raw_ret_t>;
 
         public:
-            explicit net_lazy_awaiter(Starter s, fast_task::time_point dl = fast_task::time_point::max())
+            explicit net_lazy_awaiter(Starter s, fast_task::time_point dl = (fast_task::time_point::max)())
                 : starter_(std::move(s)), deadline_(dl) {}
 
             net_lazy_awaiter(const net_lazy_awaiter&) = delete;
@@ -111,7 +111,7 @@ namespace fast_task::net {
                 if constexpr (Timed)
                     return !starter_.start(fast_task::detail::await_task_for(h), state_, deadline_);
                 else
-                    return !starter_.start(fast_task::detail::await_task_for(h), state_, fast_task::time_point::max());
+                    return !starter_.start(fast_task::detail::await_task_for(h), state_, (fast_task::time_point::max)());
             }
 
             final_ret_t await_resume() {

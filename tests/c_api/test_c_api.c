@@ -242,7 +242,7 @@ int main(void) {
     FT_CHECK(FAST_TASK_VERSION_STRING != NULL);
 
     atomic_int log_cnt = 0;
-    ft_set_log_callback(log_sink_fn, &log_cnt);
+    ft_set_log_callback(log_sink_fn, (void*)&log_cnt);
     ft_reset_log_callback();
 
     int64_t now_ns = ft_clock_now_ns();
@@ -316,7 +316,7 @@ int main(void) {
     FT_CHECK(st == FT_STATUS_OK);
     atomic_int bar_completions = 0;
     atomic_int bar_steps = 0;
-    ft_barrier_t* bar = ft_barrier_create(3, barrier_complete_cb, &bar_completions, &st);
+    ft_barrier_t* bar = ft_barrier_create(3, barrier_complete_cb, (void*)&bar_completions, &st);
     FT_CHECK(st == FT_STATUS_OK);
     ft_manual_reset_event_t* mre = ft_manual_reset_event_create(false);
     ft_auto_reset_event_t* are = ft_auto_reset_event_create(false);
@@ -349,8 +349,8 @@ int main(void) {
 
     /* once_flag */
     atomic_int once_cnt = 0;
-    FT_CHECK(ft_call_once(&g_once_flag, once_init_fn, &once_cnt) == FT_STATUS_OK);
-    FT_CHECK(ft_call_once(&g_once_flag, once_init_fn, &once_cnt) == FT_STATUS_OK);
+    FT_CHECK(ft_call_once(&g_once_flag, once_init_fn, (void*)&once_cnt) == FT_STATUS_OK);
+    FT_CHECK(ft_call_once(&g_once_flag, once_init_fn, (void*)&once_cnt) == FT_STATUS_OK);
     FT_CHECK(ft_once_flag_is_done(&g_once_flag));
     FT_CHECK(atomic_load(&once_cnt) == 1);
 
@@ -469,7 +469,7 @@ int main(void) {
     FT_CHECK(bad_ticker == NULL && bad_enum_st == FT_STATUS_INVALID_ARGUMENT);
 
     atomic_int cur_pool_ok = 0;
-    ft_task_t* cur_pool_t = ft_task_create(current_pool_check_fn, &cur_pool_ok, NULL, NULL, FT_PRIORITY_HIGH, false);
+    ft_task_t* cur_pool_t = ft_task_create(current_pool_check_fn, (void*)&cur_pool_ok, NULL, NULL, FT_PRIORITY_HIGH, false);
     FT_CHECK(cur_pool_t != NULL);
     FT_CHECK(ft_worker_pool_post(pool, cur_pool_t) == FT_STATUS_OK);
     FT_CHECK(ft_task_await(cur_pool_t) == FT_STATUS_OK);
@@ -479,12 +479,12 @@ int main(void) {
     /* Phase 5 C API helpers: simple task creation, FT_MISSED_TICK_DELAY, file shortcuts, disable_delay, IO config */
     FT_CHECK(def_tcfg.disable_delay == true);
     atomic_int simple_hits = 0;
-    ft_task_t* simple_created = ft_task_create_simple(current_pool_check_fn, &simple_hits);
+    ft_task_t* simple_created = ft_task_create_simple(current_pool_check_fn, (void*)&simple_hits);
     FT_CHECK(simple_created != NULL);
     FT_CHECK(ft_scheduler_start(simple_created) == FT_STATUS_OK);
     FT_CHECK(ft_task_await(simple_created) == FT_STATUS_OK);
     ft_task_release(simple_created);
-    ft_task_t* simple_ran = ft_task_run_simple(current_pool_check_fn, &simple_hits);
+    ft_task_t* simple_ran = ft_task_run_simple(current_pool_check_fn, (void*)&simple_hits);
     FT_CHECK(simple_ran != NULL);
     FT_CHECK(ft_task_await(simple_ran) == FT_STATUS_OK);
     ft_task_release(simple_ran);
@@ -537,7 +537,7 @@ int main(void) {
     ft_task_local_key_t k1 = ft_task_local_key_create();
     ft_task_local_key_t k2 = ft_task_local_key_create();
     FT_CHECK(k1 != 0 && k2 != 0 && k1 != k2);
-    ft_task_t* tls_task = ft_task_create_simple(current_pool_check_fn, &simple_hits);
+    ft_task_t* tls_task = ft_task_create_simple(current_pool_check_fn, (void*)&simple_hits);
     FT_CHECK(tls_task != NULL);
     int tls_marker = 123;
     FT_CHECK(ft_task_local_set(tls_task, k1, &tls_marker, NULL) == FT_STATUS_OK);

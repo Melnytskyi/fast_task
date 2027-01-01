@@ -16,8 +16,6 @@
 #include <tasks/util/cpu_relax.hpp>
 
 namespace fast_task {
-    void destroy_task_local_storage(task_object& obj) noexcept;
-
     static_assert(sizeof(task_object) == 128, "task_object must match global_task_allocator::block_size");
     static_assert(alignof(task_object) == 64, "task_object must be cache-line aligned");
     static_assert(offsetof(task_object, fiber_hdr) == 0);

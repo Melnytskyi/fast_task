@@ -26,7 +26,7 @@ namespace fast_task {
 
     // Sentinel for "no deadline". The whole library uses time_point::min() as
     // the disabled deadline value.
-    inline constexpr time_point no_deadline = time_point::min();
+    inline constexpr time_point no_deadline = (time_point::min)();
 
     // Saturating "now + d". A caller may pass duration::max() (for example a
     // user-supplied "infinite" timeout), and a plain now() + d would overflow
@@ -36,17 +36,17 @@ namespace fast_task {
         const auto now = clock::now();
         if (d <= duration::zero()) {
             const duration min_rem = (now > time_point{})
-                ? duration::min()
-                : (time_point::min() + duration(1)) - now;
+                ? (duration::min)()
+                : ((time_point::min)() + duration(1)) - now;
             if (d <= min_rem)
                 return now + min_rem;
             return now + d;
         }
         const duration max_rem = (now < time_point{})
-            ? duration::max()
-            : time_point::max() - now;
+            ? (duration::max)()
+            : (time_point::max)() - now;
         if (d >= max_rem)
-            return time_point::max();
+            return (time_point::max)();
         return now + d;
     }
 
@@ -66,19 +66,19 @@ namespace fast_task {
         const ld_duration d_ld = std::chrono::duration_cast<ld_duration>(d);
         if (d > input_duration::zero()) {
             const duration max_rem = (now < time_point{})
-                ? duration::max()
-                : time_point::max() - now;
+                ? (duration::max)()
+                : (time_point::max)() - now;
             const long double max_rem_bound = std::nextafter(static_cast<long double>(max_rem.count()), 0.0L);
             if (!(d_ld.count() <= max_rem_bound))
-                return time_point::max();
+                return (time_point::max)();
             const auto converted = std::chrono::duration_cast<duration>(d);
             if (converted >= max_rem)
-                return time_point::max();
+                return (time_point::max)();
             return now + converted;
         } else {
             const duration min_rem = (now > time_point{})
-                ? duration::min()
-                : (time_point::min() + duration(1)) - now;
+                ? (duration::min)()
+                : ((time_point::min)() + duration(1)) - now;
             const long double min_rem_bound = std::nextafter(static_cast<long double>(min_rem.count()), 0.0L);
             if (!(d_ld.count() >= min_rem_bound))
                 return now + min_rem;

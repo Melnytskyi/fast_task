@@ -143,6 +143,7 @@ jobs:
           EOF
           cat > consumer-smoke/main_module.cpp << 'EOF'
           #include <new>
+          #include <typeinfo>
           import fast_task;
           int main() {
               auto f = fast_task::future<int>::start([] { return 42; });
@@ -192,7 +193,9 @@ jobs:
             arch: x64
             config: ASan
             build_type: RelWithDebInfo
-            cmake_args: "-DFAST_TASK_SANITIZERS=address -DCMAKE_C_FLAGS=/fsanitize=address -DCMAKE_CXX_FLAGS=/fsanitize=address"
+            cmake_args: "-DFAST_TASK_SANITIZERS=address"
+            cflags: "/fsanitize=address"
+            cxxflags: "/fsanitize=address"
             timeout: 30
           - os: windows-latest
             arch: x64
@@ -220,6 +223,9 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Configure CMake
+        env:
+          CFLAGS: ${{ matrix.cflags || '' }}
+          CXXFLAGS: ${{ matrix.cxxflags || '' }}
         run: >
           cmake -B build
           -DFAST_TASK_BUILD_TESTS=ON

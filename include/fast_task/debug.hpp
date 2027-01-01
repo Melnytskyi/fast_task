@@ -99,7 +99,7 @@ namespace fast_task::debug {
         size_t len;
 
         static T* allocate_elements(size_t count) {
-            if (count > std::numeric_limits<size_t>::max() / sizeof(T))
+            if (count > (std::numeric_limits<size_t>::max)() / sizeof(T))
                 throw std::bad_array_new_length();
             const size_t bytes = count * sizeof(T);
             void* p = nullptr;

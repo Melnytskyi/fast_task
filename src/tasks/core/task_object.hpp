@@ -230,6 +230,8 @@ namespace fast_task {
 
         size_t get_id() const noexcept;
     };
+
+    void destroy_task_local_storage(task_object& obj) noexcept;
 }
 
 #endif /* FAST_TASK_CORE_TASK_OBJECT */

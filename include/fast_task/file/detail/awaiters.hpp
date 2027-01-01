@@ -39,7 +39,7 @@ namespace fast_task::file {
         class [[nodiscard("I/O operations must be awaited or explicitly canceled")]] io_op_awaiter {
             using storage_t = std::conditional_t<Owned, file::io_operation<T>, file::io_operation<T>*>;
             storage_t op_;
-            fast_task::time_point deadline_{fast_task::time_point::max()};
+            fast_task::time_point deadline_{(fast_task::time_point::max)()};
             enter_state state_{};
             enter_state timer_state_{};
 
@@ -60,7 +60,7 @@ namespace fast_task::file {
             using final_ret_t = std::conditional_t<Expect, polyfill::expected<raw_ret_t, io_errors>, raw_ret_t>;
 
         public:
-            explicit io_op_awaiter(storage_t op, fast_task::time_point dl = fast_task::time_point::max()) noexcept
+            explicit io_op_awaiter(storage_t op, fast_task::time_point dl = (fast_task::time_point::max)()) noexcept
                 : op_(std::move(op)), deadline_(dl) {}
 
             io_op_awaiter(const io_op_awaiter&) = delete;
@@ -202,7 +202,7 @@ namespace fast_task::file {
         template <class Result, bool Expect, bool Timed, class Starter>
         class [[nodiscard("I/O operations must be awaited or explicitly canceled")]] file_lazy_awaiter {
             Starter starter_;
-            fast_task::time_point deadline_{fast_task::time_point::max()};
+            fast_task::time_point deadline_{(fast_task::time_point::max)()};
             opaque_file_state state_{};
             bool timed_out_early_ = false;
 
@@ -216,7 +216,7 @@ namespace fast_task::file {
             using final_ret_t = std::conditional_t<Expect, polyfill::expected<raw_ret_t, io_errors>, raw_ret_t>;
 
         public:
-            explicit file_lazy_awaiter(Starter s, fast_task::time_point dl = fast_task::time_point::max())
+            explicit file_lazy_awaiter(Starter s, fast_task::time_point dl = (fast_task::time_point::max)())
                 : starter_(std::move(s)), deadline_(dl) {}
 
             file_lazy_awaiter(const file_lazy_awaiter&) = delete;
@@ -239,7 +239,7 @@ namespace fast_task::file {
                 if constexpr (Timed)
                     return !starter_.start(fast_task::detail::await_task_for(h), state_, deadline_);
                 else
-                    return !starter_.start(fast_task::detail::await_task_for(h), state_, fast_task::time_point::max());
+                    return !starter_.start(fast_task::detail::await_task_for(h), state_, (fast_task::time_point::max)());
             }
 
             final_ret_t await_resume() {

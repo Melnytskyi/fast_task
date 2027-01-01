@@ -39,7 +39,7 @@ namespace fast_task {
         allocator(const allocator<U>&) noexcept {}
 
         [[nodiscard]] T* allocate(size_type n) {
-            if (n > std::numeric_limits<size_type>::max() / sizeof(T))
+            if (n > (std::numeric_limits<size_type>::max)() / sizeof(T))
                 throw std::bad_array_new_length();
             const std::size_t bytes = n == 0 ? 1 : n * sizeof(T);
             void* p = nullptr;

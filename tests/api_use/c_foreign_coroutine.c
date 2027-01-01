@@ -600,7 +600,7 @@ int main(void) {
     {
         atomic_int child_acc = 0;
         ft_task_t* child = ft_task_create(
-            child_increment_fn, &child_acc, NULL, NULL, FT_PRIORITY_NORMAL, false
+            child_increment_fn, (void*)&child_acc, NULL, NULL, FT_PRIORITY_NORMAL, false
         );
         FT_CHECK(child != NULL);
         FT_CHECK(ft_worker_pool_post(pool, child) == FT_STATUS_OK);
