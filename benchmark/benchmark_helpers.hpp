@@ -15,12 +15,14 @@
     #pragma comment(lib, "psapi.lib")
 #else
     #include <dirent.h>
-    #include <linux/perf_event.h>
+    #ifdef __linux__
+        #include <linux/perf_event.h>
+        #include <sys/prctl.h>
+        #include <sys/syscall.h>
+    #endif
     #include <sched.h>
     #include <sys/ioctl.h>
-    #include <sys/prctl.h>
     #include <sys/resource.h>
-    #include <sys/syscall.h>
     #include <sys/wait.h>
     #include <unistd.h>
 #endif

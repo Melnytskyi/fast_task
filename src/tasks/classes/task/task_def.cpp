@@ -422,7 +422,7 @@ namespace fast_task {
         if (!obj->vtable || !obj->vtable->on_start)
             return true;
         if (!obj->is_scheduled() && !obj->get_is_restartable())
-            return true;
+            return false;
         if (task_needs_global_worker(*obj))
             scheduler::ensure_global_worker();
         obj->wait_until(time_point);
@@ -435,7 +435,7 @@ namespace fast_task {
 
     namespace {
         struct FT_API_LOCAL coro_retry_override : public to_start_override {
-            bool (*fn)(void*) = nullptr;
+            std::atomic<bool (*)(void*)> fn{nullptr};
             void* ctx = nullptr;
             to_start_override* prev_override = nullptr;
 
@@ -443,7 +443,8 @@ namespace fast_task {
                 : fn(f), ctx(c), prev_override(prev) {}
 
             void callback(task_object* cb) override {
-                if (fn && !fn(ctx))
+                auto f = fn.load(std::memory_order_acquire);
+                if (f && !f(ctx))
                     return;
                 auto* prev = prev_override;
                 cb->on_start_override.store(prev, std::memory_order_release);
@@ -485,6 +486,8 @@ namespace fast_task {
         to_start_override* expected = target;
         if (td.on_start_override.compare_exchange_strong(expected, target->prev_override, std::memory_order_acq_rel, std::memory_order_acquire))
             pool_delete_small(target);
+        else
+            target->fn.store(nullptr, std::memory_order_release);
     }
 
     namespace detail {

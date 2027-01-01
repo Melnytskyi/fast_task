@@ -33,19 +33,14 @@ namespace fast_task::io::detail {
         struct epoll_reactor_state final : linux_io_backend {
             int epfd = -1;
             epoll_fd_table fds;
-            file_pool_state file_pool;
+            file_pool_state& file_pool;
             std::vector<epoll_event> event_buf;
             std::atomic<bool> event_buf_in_use{false};
             uint16_t max_events_per_wait = 64;
-            bool file_inline_on_worker = false;
+            bool (*submit_one_fn)(epoll_reactor_state&, io_request*, bool, bool, bool, bool, bool&) = nullptr;
+            bool (*poll_fn)(epoll_reactor_state&, int, bool) = nullptr;
 
-            explicit epoll_reactor_state(const epoll_options& opts)
-                : fds(opts.fast_fd_table_limit >= 64 ? opts.fast_fd_table_limit : 4096),
-                  event_buf(std::clamp<uint16_t>(opts.max_events_per_wait, 8, 512)),
-                  max_events_per_wait(std::clamp<uint16_t>(opts.max_events_per_wait, 8, 512)),
-                  file_inline_on_worker(opts.file_inline_on_worker) {
-                file_pool.max_threads = opts.file_pool_threads;
-            }
+            explicit epoll_reactor_state(const epoll_options& opts);
 
             ~epoll_reactor_state() override {
                 shutdown_drain();
@@ -66,13 +61,12 @@ namespace fast_task::io::detail {
                 return file_pool.ready_completions.load(std::memory_order_acquire) != 0;
             }
 
-            bool poll_impl(int timeout_ms, bool allow_when_stopped);
             bool poll(int timeout_ms) override {
-                return poll_impl(timeout_ms, false);
+                return poll_fn(*this, timeout_ms, false);
             }
             bool poll_one_for_cancel() noexcept override {
                 try {
-                    return poll_impl(1, true);
+                    return poll_fn(*this, 1, true);
                 } catch (...) {
                     return false;
                 }
@@ -104,18 +98,7 @@ namespace fast_task::io::detail {
             if (!h)
                 return;
             release_fd_epoch_ref(static_cast<epoll_reactor_state&>(base), h);
-            completing_request_guard comp_guard(h);
-            auto cb = linux_io_access::callback(h);
-            on_io_op_finished();
-            if (!cb) {
-                h->mark_completed();
-                return;
-            }
-            try {
-                cb(h, res, flags);
-            } catch (...) {
-                h->mark_completed();
-            }
+            complete_io_handle</*FinishGlobalOp=*/true>(h, res, flags);
         }
 
         void complete_detached_slots(epoll_reactor_state& st, const detached_fd_slots& out, int32_t res) noexcept {
@@ -458,12 +441,13 @@ namespace fast_task::io::detail {
                 complete_detached_slots(st, err_slots, err_code);
         }
 
-        bool epoll_reactor_state::poll_impl(int timeout_ms, bool allow_when_stopped) {
-            if (epfd < 0 || (!allow_when_stopped && reactor_context().stopped.load(std::memory_order_acquire)))
+        template <bool UseStack64>
+        bool epoll_poll_impl(epoll_reactor_state& self, int timeout_ms, bool allow_when_stopped) {
+            if (self.epfd < 0 || (!allow_when_stopped && reactor_context().stopped.load(std::memory_order_acquire)))
                 return false;
             bool progressed = false;
-            clear_wake_sent();
-            while (build_submissions_epoll(*this) || file_pool_drain_completions(*this, file_pool, &complete_epoll_handle))
+            self.clear_wake_sent();
+            while (build_submissions_epoll(self) || file_pool_drain_completions(self, self.file_pool, &complete_epoll_handle))
                 progressed = true;
 
             epoll_event stack_events[64];
@@ -476,23 +460,25 @@ namespace fast_task::io::detail {
             } buf_lease;
 
             epoll_event* events = stack_events;
-            int actual_cap = std::min<int>(static_cast<int>(max_events_per_wait), 64);
-            if (max_events_per_wait > 64 && !event_buf.empty() &&
-                !event_buf_in_use.exchange(true, std::memory_order_acq_rel)) {
-                buf_lease.flag = &event_buf_in_use;
-                events = event_buf.data();
-                actual_cap = static_cast<int>(event_buf.size());
+            int actual_cap = std::min<int>(static_cast<int>(self.max_events_per_wait), 64);
+            if constexpr (!UseStack64) {
+                if (!self.event_buf.empty() &&
+                    !self.event_buf_in_use.exchange(true, std::memory_order_acq_rel)) {
+                    buf_lease.flag = &self.event_buf_in_use;
+                    events = self.event_buf.data();
+                    actual_cap = static_cast<int>(self.event_buf.size());
+                }
             }
 
-            int wait_ms = (progressed || pending_submissions.load(std::memory_order_acquire) != 0) ? 0 : timeout_ms;
+            int wait_ms = (progressed || self.pending_submissions.load(std::memory_order_acquire) != 0) ? 0 : timeout_ms;
             for (;;) {
                 if (!allow_when_stopped && reactor_context().stopped.load(std::memory_order_acquire))
                     break;
-                const int n = ::epoll_wait(epfd, events, actual_cap, wait_ms);
+                const int n = ::epoll_wait(self.epfd, events, actual_cap, wait_ms);
                 if (n < 0) {
                     if (errno == EINTR) {
-                        clear_wake_sent();
-                        while (build_submissions_epoll(*this) || file_pool_drain_completions(*this, file_pool, &complete_epoll_handle))
+                        self.clear_wake_sent();
+                        while (build_submissions_epoll(self) || file_pool_drain_completions(self, self.file_pool, &complete_epoll_handle))
                             progressed = true;
                         return progressed;
                     }
@@ -506,21 +492,21 @@ namespace fast_task::io::detail {
                     if (events[i].data.u64 == EPOLL_WAKEUP_TAG) {
                         got_wakeup = true;
                     } else {
-                        dispatch_epoll_event(*this, events[i]);
+                        dispatch_epoll_event(self, events[i]);
                         progressed = true;
                     }
                 }
                 if (got_wakeup)
-                    drain_eventfd(wakeup_eventfd);
+                    drain_eventfd(self.wakeup_eventfd);
 
-                clear_wake_sent();
+                self.clear_wake_sent();
                 bool more = false;
-                while (build_submissions_epoll(*this) || file_pool_drain_completions(*this, file_pool, &complete_epoll_handle)) {
+                while (build_submissions_epoll(self) || file_pool_drain_completions(self, self.file_pool, &complete_epoll_handle)) {
                     more = true;
                     progressed = true;
                 }
 
-                if (n < actual_cap && !more && pending_submissions.load(std::memory_order_acquire) == 0)
+                if (n < actual_cap && !more && self.pending_submissions.load(std::memory_order_acquire) == 0)
                     break;
                 wait_ms = 0;
             }
@@ -622,6 +608,7 @@ namespace fast_task::io::detail {
                 complete_epoll_handle(*this, dh, -ECANCELED, 0);
         }
 
+        template <bool InlineFiles>
         static bool epoll_submit_one(
             epoll_reactor_state& self,
             io_request* handle,
@@ -667,7 +654,7 @@ namespace fast_task::io::detail {
             }
 
             if (is_file_pool_op(req.opcode)) {
-                if (self.file_inline_on_worker) {
+                if constexpr (InlineFiles) {
                     const int32_t res = file_pool_execute_inline(self, handle);
                     complete_epoll_handle(self, handle, res, 0);
                     return false;
@@ -718,9 +705,22 @@ namespace fast_task::io::detail {
             return true;
         }
 
+        epoll_reactor_state::epoll_reactor_state(const epoll_options& opts)
+            : fds(opts.fast_fd_table_limit >= 64 ? opts.fast_fd_table_limit : 4096),
+              file_pool(get_global_blocking_pool()),
+              event_buf(std::clamp<uint16_t>(opts.max_events_per_wait, 8, 512)),
+              max_events_per_wait(std::clamp<uint16_t>(opts.max_events_per_wait, 8, 512)),
+              submit_one_fn(opts.file_inline_on_worker ? &epoll_submit_one<true> : &epoll_submit_one<false>),
+              poll_fn(max_events_per_wait <= 64 ? &epoll_poll_impl<true> : &epoll_poll_impl<false>) {
+            file_pool.configure(
+                blocking_pool_lane_config{opts.file_pool_threads, opts.max_fast_queue},
+                blocking_pool_lane_config{opts.slow_pool_threads, opts.max_slow_queue}
+            );
+        }
+
         void epoll_reactor_state::submit(io_request* handle, bool allow_spawn, bool is_resubmit) {
             bool need_notify = false;
-            (void)epoll_submit_one(*this, handle, allow_spawn, is_resubmit, /*pre_marked=*/false, /*bulk_mode=*/false, need_notify);
+            (void)submit_one_fn(*this, handle, allow_spawn, is_resubmit, /*pre_marked=*/false, /*bulk_mode=*/false, need_notify);
         }
 
         void epoll_reactor_state::submit_bulk(io_request** handles, size_t count, bool allow_spawn, bool pre_marked) {
@@ -733,7 +733,7 @@ namespace fast_task::io::detail {
             }
             bool need_notify = false;
             for (size_t i = 0; i < count; ++i)
-                (void)epoll_submit_one(*this, handles[i], allow_spawn, /*is_resubmit=*/false, /*pre_marked=*/true, /*bulk_mode=*/true, need_notify);
+                (void)submit_one_fn(*this, handles[i], allow_spawn, /*is_resubmit=*/false, /*pre_marked=*/true, /*bulk_mode=*/true, need_notify);
             if (need_notify)
                 notify_submission_coalesced(allow_spawn);
         }

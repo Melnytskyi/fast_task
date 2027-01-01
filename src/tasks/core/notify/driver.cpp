@@ -162,20 +162,28 @@ namespace fast_task {
         return true;
     }
 
+    fast_task::time_point driver_context::earliest_timer_deadline() const noexcept {
+        if (!glob.timing.enabled.load(std::memory_order_acquire))
+            return fast_task::time_point::max();
+        auto deadline = glob.timing.wheel.next_deadline();
+        const auto local_next = glob.timing.locals.earliest_deadline();
+        return local_next < deadline ? local_next : deadline;
+    }
+
+    bool driver_context::has_due_timers(bool drain) const noexcept {
+        if (!glob.timing.enabled.load(std::memory_order_acquire) || all_timing_wheels_empty())
+            return false;
+        return drain || earliest_timer_deadline() <= fast_task::clock::now();
+    }
+
     void driver_context::park_until(executors_local* loc, fast_task::time_point max_wait, uint32_t token_before, uint32_t work_epoch_before) {
         using clock = fast_task::clock;
 
-        const bool timers_live = glob.timing.enabled.load(std::memory_order_acquire);
         auto deadline = max_wait;
         armed_deadline_ticks.store(UINT64_MAX, std::memory_order_seq_cst);
-        if (timers_live) {
-            auto next_deadline = glob.timing.wheel.next_deadline();
-            if (next_deadline < deadline)
-                deadline = next_deadline;
-            auto local_next = glob.timing.locals.earliest_deadline();
-            if (local_next < deadline)
-                deadline = local_next;
-        }
+        const auto timer_dl = earliest_timer_deadline();
+        if (timer_dl < deadline)
+            deadline = timer_dl;
 
         int timeout_ms = -1;
         if (deadline != clock::time_point::max()) {
@@ -305,16 +313,10 @@ namespace fast_task {
         bool try_driver_pools_self_first(driver_context& drv, Fn&& fn) noexcept {
             uint8_t skip_idx = UINT8_MAX;
             if (auto* loc = get_loc(); loc && loc->owner_pool && !loc->owner_pool->is_global) {
-                const uint8_t idx = loc->pool_index;
-                if (idx < user_pool_count) {
-                    skip_idx = idx;
-                    if (auto pool = acquire_pool_ref(idx)) {
-                        if (fn(*pool))
-                            return true;
-                    }
-                }
+                if (loc->pool_index < user_pool_count)
+                    skip_idx = loc->pool_index;
             }
-            return drv.for_each_user_driver_pool(skip_idx, [&](uint8_t idx) noexcept {
+            return drv.for_each_user_driver_pool_self_first(skip_idx, [&](uint8_t idx) noexcept {
                 if (auto pool = acquire_pool_ref(idx))
                     return fn(*pool);
                 return false;
@@ -398,12 +400,13 @@ namespace fast_task {
             futex::wake_on_address(&glob.no_tasks.epoch, SIZE_MAX);
         }
         if (wake_pool_idle && glob.no_tasks.pool_idle_waiters.load(std::memory_order_relaxed) != 0) {
-            for (uint16_t i = 0; i < pool_table_size; ++i) {
-                if (auto p = acquire_pool_ref(static_cast<uint8_t>(i))) {
+            glob.pools.for_each_active_pool([](uint8_t idx) noexcept {
+                if (auto p = acquire_pool_ref(idx)) {
                     if (p->runtime.idle_waiters.load(std::memory_order_relaxed) != 0)
                         p->runtime.idle_event.notify_all();
                 }
-            }
+                return false;
+            });
         }
     }
 

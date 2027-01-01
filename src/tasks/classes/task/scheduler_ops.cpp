@@ -30,7 +30,7 @@ namespace fast_task::scheduler {
             const bool self_has_counter_slot = exclude_self && self_loc->counter_slot != nullptr;
 
             uint64_t tok1[pool_table_size]{};
-            bool active1[pool_table_size]{};
+            uint64_t mask1[4]{};
 
             auto globals_quiet = [exclude_self]() noexcept {
                 if (glob.driver.polling.load(std::memory_order_acquire))
@@ -57,16 +57,19 @@ namespace fast_task::scheduler {
                 if (!globals_quiet())
                     return false;
 
-                for (uint16_t i = 0; i < pool_table_size; ++i) {
-                    active1[i] = false;
+                for (size_t w = 0; w < 4; ++w)
+                    mask1[w] = 0;
+
+                const bool busy1 = glob.pools.for_each_active_pool([&](uint8_t i) noexcept {
                     tok1[i] = 0;
-                    auto pool = acquire_pool_ref(static_cast<uint8_t>(i));
+                    auto pool = acquire_pool_ref(i);
                     if (!pool)
-                        continue;
-                    active1[i] = true;
-                    if (!snapshot_pool(*pool, tok1[i]))
                         return false;
-                }
+                    mask1[i >> 6] |= (uint64_t(1) << (i & 63));
+                    return !snapshot_pool(*pool, tok1[i]);
+                });
+                if (busy1)
+                    return false;
 
                 std::atomic_thread_fence(std::memory_order_seq_cst);
 
@@ -74,20 +77,28 @@ namespace fast_task::scheduler {
                     return false;
 
                 bool changed = false;
-                for (uint16_t i = 0; i < pool_table_size; ++i) {
-                    auto pool = acquire_pool_ref(static_cast<uint8_t>(i));
-                    if (static_cast<bool>(pool) != active1[i]) {
-                        changed = true;
-                        break;
-                    }
-                    if (!pool)
-                        continue;
-                    uint64_t tok2 = 0;
-                    if (!snapshot_pool(*pool, tok2))
-                        return false;
-                    if (tok2 != tok1[i]) {
-                        changed = true;
-                        break;
+                for (size_t w = 0; w < 4 && !changed; ++w) {
+                    const uint64_t cur_mask = glob.pools.active_pools_mask[w].load(std::memory_order_acquire);
+                    uint64_t union_mask = mask1[w] | cur_mask;
+                    while (union_mask != 0) {
+                        const uint32_t bit = static_cast<uint32_t>(std::countr_zero(union_mask));
+                        union_mask &= (union_mask - 1);
+                        const uint8_t i = static_cast<uint8_t>(w * 64 + bit);
+                        const bool was_active = (mask1[w] & (uint64_t(1) << bit)) != 0;
+                        auto pool = acquire_pool_ref(i);
+                        if (static_cast<bool>(pool) != was_active) {
+                            changed = true;
+                            break;
+                        }
+                        if (!pool)
+                            continue;
+                        uint64_t tok2 = 0;
+                        if (!snapshot_pool(*pool, tok2))
+                            return false;
+                        if (tok2 != tok1[i]) {
+                            changed = true;
+                            break;
+                        }
                     }
                 }
                 if (!changed)
@@ -106,43 +117,29 @@ namespace fast_task::scheduler {
         }
 
         void wake_all_pools() {
-            for (uint16_t i = 0; i < pool_table_size; ++i) {
-                if (auto pool = acquire_pool_ref(static_cast<uint8_t>(i)))
+            glob.pools.for_each_active_pool([](uint8_t i) noexcept {
+                if (auto pool = acquire_pool_ref(i))
                     wake_control(*pool);
-            }
+                return false;
+            });
         }
 
         void resume_all_pools() {
-            for (uint16_t i = 0; i < pool_table_size; ++i) {
-                auto pool = acquire_pool_ref(static_cast<uint8_t>(i));
+            glob.pools.for_each_active_pool([](uint8_t i) noexcept {
+                auto pool = acquire_pool_ref(i);
                 if (!pool)
-                    continue;
+                    return false;
                 if (pool->runtime.paused.load(std::memory_order_acquire)) {
                     pool->runtime.paused.store(false, std::memory_order_release);
                     wake_control(*pool);
                 }
-            }
+                return false;
+            });
         }
     }
 
     void ensure_global_worker() {
-        auto& storage = global_storage();
-        if (storage.closing.load(std::memory_order_acquire) ||
-            storage.runtime.stop_requested.load(std::memory_order_acquire) ||
-            storage.runtime.paused.load(std::memory_order_acquire))
-            return;
-        if (storage.config.fixed_workers) {
-            const uint16_t max_workers = storage.threads.max_limit();
-            if (max_workers != 0 && storage.threads.target() == 0)
-                spawn_pool_worker(storage, max_workers);
-            return;
-        }
-        if (storage.threads.active() == 0 && storage.threads.target() == 0 && storage.threads.max_limit() != 0) {
-            spawn_pool_worker(storage, 1);
-            return;
-        }
-        if (storage.threads.dormant() != 0)
-            storage.dormant_event.notify_one();
+        ensure_pool_worker(global_storage(), false);
     }
 
     void schedule_until(task&& task, fast_task::time_point time_point) {
@@ -157,35 +154,17 @@ namespace fast_task::scheduler {
         {
             auto& td = get_data(lgr_task);
             bool was_created = false;
-            uint64_t cur = td.control.load(std::memory_order_acquire);
-            unsigned mig_spins = 0;
-            for (;;) {
-                const auto st = task_object::extract_status(cur);
-                if (st == task_object::status_e::running ||
-                    st == task_object::status_e::ended ||
-                    st == task_object::status_e::cancelling) {
+            uint64_t prev_ctrl = 0;
+            if (!td.try_claim_schedule(was_created, &prev_ctrl)) {
 #ifdef FT_ENABLE_ABORT_IF_ALREADY_STARTED
-                    assert(false && "The task is already running or stopped.");
-                    std::abort();
-#endif
-                    return;
-                }
-                if (st == task_object::status_e::scheduled) {
-#ifdef FT_ENABLE_ABORT_IF_ALREADY_STARTED
+                const auto st = task_object::extract_status(prev_ctrl);
+                if (st == task_object::status_e::scheduled)
                     assert(false && "The task is already started.");
-                    std::abort();
+                else
+                    assert(false && "The task is already running or stopped.");
+                std::abort();
 #endif
-                    return;
-                }
-                if ((cur & task_object::ctrl_pool_migrating_bit) != 0) {
-                    spin_backoff(mig_spins);
-                    cur = td.control.load(std::memory_order_acquire);
-                    continue;
-                }
-                was_created = (st == task_object::status_e::created);
-                const uint64_t next = task_object::with_status(cur, task_object::status_e::scheduled);
-                if (td.control.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire))
-                    break;
+                return;
             }
             if (was_created)
                 task_mark_created(td);
@@ -398,10 +377,11 @@ namespace fast_task::scheduler {
             return threads_manager::total_active() == 0;
         });
 
-        for (uint16_t i = 0; i < pool_table_size; ++i) {
-            if (auto pool = acquire_pool_ref(static_cast<uint8_t>(i)))
+        glob.pools.for_each_active_pool([](uint8_t i) noexcept {
+            if (auto pool = acquire_pool_ref(i))
                 pool->threads.set_target(0);
-        }
+            return false;
+        });
         glob.shutdown.lifecycle_wait.wait([self_serving] {
             return glob.stw.serving_contexts.load(std::memory_order_acquire) <= self_serving;
         });
@@ -441,7 +421,6 @@ namespace fast_task::scheduler {
         auto& global = global_storage();
         global.ops.queue.drain_cold(global);
         glob.allocators.gba.claim_unused();
-        glob.allocators.timing_alloc.claim_unused();
         glob.allocators.small_64.claim_unused();
         glob.allocators.exec_128.claim_unused();
         glob.allocators.medium_256.claim_unused();

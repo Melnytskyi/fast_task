@@ -21,8 +21,6 @@ namespace fast_task::net {
     struct opaque_network_state;
 
     namespace detail {
-        FT_API void set_next_net_deadline(fast_task::time_point tp) noexcept;
-        FT_API void clear_next_net_deadline() noexcept;
         FT_API bool net_state_timed_out(const opaque_network_state& state) noexcept;
 
         // Starter producing Result directly via fn(task, state, Result&).
@@ -31,8 +29,8 @@ namespace fast_task::net {
             StartFn fn;
             Result res{};
 
-            bool start(const task& t, opaque_network_state& st) {
-                return fn(t, st, res);
+            bool start(const task& t, opaque_network_state& st, fast_task::time_point dl) {
+                return fn(t, st, res, dl);
             }
 
             Result take(std::error_code&) {
@@ -46,8 +44,8 @@ namespace fast_task::net {
             StartFn fn;
             std::optional<Result> res{};
 
-            bool start(const task& t, opaque_network_state& st) {
-                return fn(t, st, res);
+            bool start(const task& t, opaque_network_state& st, fast_task::time_point dl) {
+                return fn(t, st, res, dl);
             }
 
             Result take(std::error_code& ec) {
@@ -65,8 +63,8 @@ namespace fast_task::net {
         struct net_void_starter {
             StartFn fn;
 
-            bool start(const task& t, opaque_network_state& st) {
-                return fn(t, st);
+            bool start(const task& t, opaque_network_state& st, fast_task::time_point dl) {
+                return fn(t, st, dl);
             }
         };
 
@@ -111,14 +109,9 @@ namespace fast_task::net {
             template <class Promise>
             bool await_suspend(std::coroutine_handle<Promise> h) {
                 if constexpr (Timed)
-                    set_next_net_deadline(deadline_);
-                const bool sync_done = starter_.start(fast_task::detail::await_task_for(h), state_);
-                if (sync_done) {
-                    if constexpr (Timed)
-                        clear_next_net_deadline();
-                    return false;
-                }
-                return true;
+                    return !starter_.start(fast_task::detail::await_task_for(h), state_, deadline_);
+                else
+                    return !starter_.start(fast_task::detail::await_task_for(h), state_, fast_task::time_point::max());
             }
 
             final_ret_t await_resume() {

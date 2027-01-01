@@ -22,6 +22,7 @@ namespace fast_task {
             fast_task::native::spin_lock lock;
             std::queue<T> values;
             bool is_finished = false;
+            bool consumer_closed = false;
             std::exception_ptr ex;
             fast_task::task consumer_signal;
             fast_task::task producer_signal;
@@ -114,7 +115,7 @@ namespace fast_task {
                                 state->consumer_signal.reset();
                             }
 
-                            if (state->values.size() > 40) {
+                            if (!state->consumer_closed && state->values.size() > 40) {
                                 if (!state->producer_signal)
                                     state->producer_signal = fast_task::task::create(nullptr);
                                 producer_sig = state->producer_signal;
@@ -172,6 +173,7 @@ namespace fast_task {
                     fast_task::task producer_sig;
                     {
                         fast_task::lock_guard guard(state->lock);
+                        state->consumer_closed = true;
                         if (state->producer_signal) {
                             producer_sig = std::move(state->producer_signal);
                             state->producer_signal.reset();
@@ -195,12 +197,16 @@ namespace fast_task {
             std::shared_ptr<gen_state> state;
 
             bool await_ready() {
+                if (!state)
+                    return true;
                 fast_task::lock_guard guard(state->lock);
                 return !state->values.empty() || state->is_finished;
             }
 
             template <class Promise>
             bool await_suspend(std::coroutine_handle<Promise> h) {
+                if (!state)
+                    return false;
                 fast_task::task signal;
                 {
                     fast_task::lock_guard guard(state->lock);
@@ -222,6 +228,8 @@ namespace fast_task {
             }
 
             std::optional<T> await_resume() {
+                if (!state)
+                    return std::nullopt;
                 fast_task::task producer_sig;
                 std::optional<T> res;
                 {

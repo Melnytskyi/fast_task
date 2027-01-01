@@ -71,27 +71,31 @@ namespace fast_task::io {
     };
 
     namespace {
-        std::mutex g_worker_rings_mtx;
-        worker_uring* g_worker_rings_head = nullptr;
         thread_local worker_uring* tl_worker_ring = nullptr;
 
+        inline worker_uring*& worker_rings_head() noexcept {
+            return reinterpret_cast<worker_uring*&>(detail::reactor_context().worker_rings_head);
+        }
+
         void register_worker_ring(worker_uring* r) noexcept {
-            std::lock_guard<std::mutex> lk(g_worker_rings_mtx);
+            std::lock_guard<std::mutex> lk(detail::reactor_context().worker_rings_mtx);
+            worker_uring*& head = worker_rings_head();
             r->reg_prev = nullptr;
-            r->reg_next = g_worker_rings_head;
-            if (g_worker_rings_head)
-                g_worker_rings_head->reg_prev = r;
-            g_worker_rings_head = r;
+            r->reg_next = head;
+            if (head)
+                head->reg_prev = r;
+            head = r;
             r->in_registry = true;
         }
 
         void unregister_worker_ring_locked(worker_uring* r) noexcept {
             if (!r->in_registry)
                 return;
+            worker_uring*& head = worker_rings_head();
             if (r->reg_prev)
                 r->reg_prev->reg_next = r->reg_next;
             else
-                g_worker_rings_head = r->reg_next;
+                head = r->reg_next;
             if (r->reg_next)
                 r->reg_next->reg_prev = r->reg_prev;
             r->reg_prev = nullptr;
@@ -100,7 +104,7 @@ namespace fast_task::io {
         }
 
         bool is_ring_registered_locked(const detail::linux_io_engine* ptr) noexcept {
-            for (worker_uring* r = g_worker_rings_head; r; r = r->reg_next) {
+            for (worker_uring* r = worker_rings_head(); r; r = r->reg_next) {
                 if (static_cast<const detail::linux_io_engine*>(r) == ptr)
                     return true;
             }
@@ -290,183 +294,116 @@ namespace fast_task::io {
             }
         }
 
-        bool drain_cqes(worker_uring* r, bool draining_for_exit) noexcept {
-            if (!r || !r->core.ring_initialized)
+        struct worker_cqe_policy {
+            static constexpr bool single_lock = true;
+            worker_uring* r;
+
+            interrupt_unsafe_region lock_cq_and_ring() const noexcept {
+                return interrupt_unsafe_region{};
+            }
+
+            int wakeup_fd() const noexcept {
+                return r->core.wakeup_eventfd;
+            }
+
+            void on_wakeup_drained() const noexcept {
+                r->wake_sent.store(false, std::memory_order_release);
+            }
+
+            bool on_tier2_poll() const noexcept {
+                r->tier2_poll_armed = false;
+                r->tier2_poll_fired = true;
+                return true;
+            }
+
+            bool is_stopped() const noexcept {
+                return detail::reactor_context().stopped.load(std::memory_order_acquire);
+            }
+
+            bool handle_draining(io_request* handle, detail::linux_request_data& req, int32_t& res) const noexcept {
+                const bool user_cancelled = detail::linux_io_access::cancel_requested(handle).load(std::memory_order_acquire);
+                const bool runtime_stopping = detail::reactor_context().stopped.load(std::memory_order_acquire) ||
+                                              glob.shutdown.executors_down.load(std::memory_order_acquire);
+                if (req.opcode == detail::operations::close) {
+                    if (res == -ECANCELED && req.fd >= 0)
+                        res = (::close(req.fd) == 0) ? 0 : -errno;
+                    return false;
+                }
+                if (req.opcode == detail::operations::sendfile || req.opcode == detail::operations::sendv_file) {
+                    if (runtime_stopping || user_cancelled) {
+                        res = -ECANCELED;
+                        return false;
+                    }
+                    if (res == -ECANCELED) {
+                        if (migrate_op_to_tier2(r, handle))
+                            return true;
+                        res = -ECANCELED;
+                        return false;
+                    }
+                    if (detail::advance_uring_splice_cqe(handle, req, res)) {
+                        if (migrate_op_to_tier2(r, handle))
+                            return true;
+                        res = -ECANCELED;
+                    }
+                    return false;
+                }
+                if (!runtime_stopping && !user_cancelled && res == -ECANCELED) {
+                    if (migrate_op_to_tier2(r, handle))
+                        return true;
+                }
+                res = runtime_stopping ? -ECANCELED : res;
                 return false;
+            }
 
-            static constexpr unsigned MAX_CQE_BATCH = 64;
-            detail::uring_core::raw_cqe batch[MAX_CQE_BATCH];
-            bool ready[MAX_CQE_BATCH];
-            bool progressed = false;
-
-            for (;;) {
-                unsigned n = 0;
-                bool need_rearm_wake = false;
+            bool resubmit_splice(io_request* handle, detail::linux_request_data&, int32_t& res) const noexcept {
+                bool resubmitted = false;
                 {
                     interrupt_unsafe_region ir;
-                    n = r->core.peek_raw_cqes(batch, MAX_CQE_BATCH);
-                    if (n == 0)
-                        break;
-
-                    for (unsigned i = 0; i < n; ++i) {
-                        ready[i] = false;
-                        const uintptr_t ud = batch[i].user_data;
-                        if (ud == static_cast<uintptr_t>(LIBURING_UDATA_TIMEOUT))
-                            continue;
-                        if (ud == detail::uring_core::TIER2_POLL_USER_DATA) {
-                            r->tier2_poll_armed = false;
-                            r->tier2_poll_fired = true;
-                            progressed = true;
-                            continue;
-                        }
-                        if (ud == detail::uring_core::WAKEUP_USER_DATA) {
-                            detail::drain_eventfd(r->core.wakeup_eventfd);
-                            r->wake_sent.store(false, std::memory_order_release);
-#ifdef IORING_CQE_F_MORE
-                            if ((batch[i].flags & IORING_CQE_F_MORE) == 0) {
-                                r->core.wake_armed = false;
-                                if (batch[i].res == -EINVAL)
-                                    r->core.multishot_poll_supported = false;
-                                need_rearm_wake = true;
-                            }
-#else
-                            r->core.wake_armed = false;
-                            need_rearm_wake = true;
-#endif
-                            continue;
-                        }
-                        if (r->core.resolve_cqe_locked(batch[i])) {
-                            ready[i] = true;
-                            progressed = true;
-                        }
+                    const auto st = r->core.prep_sqe(handle);
+                    if (st == detail::uring_core::prep_status::ok) {
+                        ++r->pending_sq;
+                        resubmitted = true;
+                    } else if (st == detail::uring_core::prep_status::cancelled) {
+                        res = -ECANCELED;
                     }
-
-                    if (need_rearm_wake && !draining_for_exit && !detail::reactor_context().stopped.load(std::memory_order_acquire))
-                        r->core.arm_wakeup();
                 }
-
-                unsigned to_complete[MAX_CQE_BATCH];
-                unsigned to_complete_count = 0;
-
-                for (unsigned i = 0; i < n; ++i) {
-                    if (!ready[i])
-                        continue;
-                    auto* handle = reinterpret_cast<io_request*>(batch[i].user_data & ~detail::uring_core::LINKED_PREREQ_TAG);
-                    int32_t res = batch[i].res;
-                    auto& req = detail::linux_io_access::data(handle);
-                    auto cb = detail::linux_io_access::callback(handle);
-
-                    if (req.opcode == detail::operations::async_cancel || !cb) {
-                        to_complete[to_complete_count++] = i;
-                        continue;
-                    }
-
-                    // Normalize linked_error BEFORE draining_for_exit so failed fast-connect is not
-                    // misclassified as cancel and migrated (A-03).
-                    if (res == -ECANCELED && req.linked_error < 0)
-                        res = req.linked_error;
-
-                    if (draining_for_exit) {
-                        const bool user_cancelled = detail::linux_io_access::cancel_requested(handle).load(std::memory_order_acquire);
-                        const bool runtime_stopping = detail::reactor_context().stopped.load(std::memory_order_acquire) ||
-                                                      glob.shutdown.executors_down.load(std::memory_order_acquire);
-                        if (req.opcode == detail::operations::close) {
-                            if (res == -ECANCELED && req.fd >= 0)
-                                batch[i].res = (::close(req.fd) == 0) ? 0 : -errno;
-                            to_complete[to_complete_count++] = i;
-                            continue;
-                        }
-                        if (req.opcode == detail::operations::sendfile ||
-                            req.opcode == detail::operations::sendv_file ||
-                            req.opcode == detail::operations::sendv_file_postfix) {
-                            if (runtime_stopping || user_cancelled) {
-                                batch[i].res = -ECANCELED;
-                                to_complete[to_complete_count++] = i;
-                                continue;
-                            }
-                            if (res == -ECANCELED) {
-                                if (migrate_op_to_tier2(r, handle))
-                                    continue;
-                                batch[i].res = -ECANCELED;
-                                to_complete[to_complete_count++] = i;
-                                continue;
-                            }
-                            if (detail::advance_uring_splice_cqe(handle, req, res)) {
-                                if (migrate_op_to_tier2(r, handle))
-                                    continue;
-                                res = -ECANCELED;
-                            }
-                            batch[i].res = res;
-                            to_complete[to_complete_count++] = i;
-                            continue;
-                        }
-                        if (!runtime_stopping && !user_cancelled && res == -ECANCELED) {
-                            if (migrate_op_to_tier2(r, handle))
-                                continue;
-                        }
-                        batch[i].res = runtime_stopping ? -ECANCELED : res;
-                        to_complete[to_complete_count++] = i;
-                        continue;
-                    }
-
-                    if (req.opcode == detail::operations::write &&
-                        req.offset == UINT64_MAX &&
-                        (res == -EOPNOTSUPP || res == -ENOTSUP || res == -EINVAL || res == -ENOSYS)) {
-                        res = detail::fallback_append_write(req.fd, req.b.buf, req.b.len);
-                    }
-
-                    if (req.opcode == detail::operations::sendfile ||
-                        req.opcode == detail::operations::sendv_file ||
-                        req.opcode == detail::operations::sendv_file_postfix) {
-                        if (detail::advance_uring_splice_cqe(handle, req, res)) {
-                            bool resubmitted = false;
-                            {
-                                interrupt_unsafe_region ir;
-                                const auto st = r->core.prep_sqe(handle);
-                                if (st == detail::uring_core::prep_status::ok) {
-                                    ++r->pending_sq;
-                                    resubmitted = true;
-                                } else if (st == detail::uring_core::prep_status::cancelled) {
-                                    res = -ECANCELED;
-                                }
-                            }
-                            if (resubmitted)
-                                continue;
-                            if (res != -ECANCELED && migrate_op_to_tier2(r, handle))
-                                continue;
-                            if (res != -ECANCELED)
-                                res = -ENOMEM;
-                        }
-                    }
-
-                    batch[i].res = res;
-                    to_complete[to_complete_count++] = i;
-                }
-
-                if (to_complete_count > 0) {
-                    ++r->local_callback_depth;
-                    detail::completing_batch_guard batch_guard(/*is_tier1_local=*/true);
-                    local_in_flight_dec(r, to_complete_count);
-                    for (unsigned k = 0; k < to_complete_count; ++k) {
-                        const unsigned idx = to_complete[k];
-                        auto* handle = reinterpret_cast<io_request*>(batch[idx].user_data & ~detail::uring_core::LINKED_PREREQ_TAG);
-                        batch_guard.set_request(handle);
-                        detail::linux_io_access::owner_engine(handle).store(nullptr, std::memory_order_release);
-                        auto cb = detail::linux_io_access::callback(handle);
-                        if (!cb) {
-                            handle->mark_completed();
-                            continue;
-                        }
-                        try {
-                            cb(handle, batch[idx].res, batch[idx].flags);
-                        } catch (...) {
-                            handle->mark_completed();
-                        }
-                    }
-                    --r->local_callback_depth;
-                }
+                if (resubmitted)
+                    return true;
+                if (res != -ECANCELED && migrate_op_to_tier2(r, handle))
+                    return true;
+                if (res != -ECANCELED)
+                    res = -ENOMEM;
+                return false;
             }
-            return progressed;
+
+            void complete_batch(const detail::uring_core::raw_cqe* batch, const unsigned* to_complete, unsigned to_complete_count) const noexcept {
+                ++r->local_callback_depth;
+                detail::completing_batch_guard batch_guard(/*is_tier1_local=*/true);
+                local_in_flight_dec(r, to_complete_count);
+                for (unsigned k = 0; k < to_complete_count; ++k) {
+                    const unsigned idx = to_complete[k];
+                    auto* handle = reinterpret_cast<io_request*>(batch[idx].user_data & ~detail::uring_core::LINKED_PREREQ_TAG);
+                    batch_guard.set_request(handle);
+                    detail::linux_io_access::owner_engine(handle).store(nullptr, std::memory_order_release);
+                    auto cb = detail::linux_io_access::callback(handle);
+                    if (!cb) {
+                        handle->mark_completed();
+                        continue;
+                    }
+                    try {
+                        cb(handle, batch[idx].res, batch[idx].flags);
+                    } catch (...) {
+                        handle->mark_completed();
+                    }
+                }
+                --r->local_callback_depth;
+            }
+        };
+
+        bool drain_cqes(worker_uring* r, bool draining_for_exit) noexcept {
+            if (!r)
+                return false;
+            return r->core.drain_cqes_with(worker_cqe_policy{r}, draining_for_exit);
         }
 
         worker_io_state* ensure_worker_io_state(executors_local* loc) noexcept {
@@ -492,7 +429,7 @@ namespace fast_task::io {
             tl_worker_ring = r;
 
             {
-                std::lock_guard<std::mutex> lk(g_worker_rings_mtx);
+                std::lock_guard<std::mutex> lk(detail::reactor_context().worker_rings_mtx);
                 r->exiting.store(true, std::memory_order_release);
                 r->owner_pool = nullptr;
                 unregister_worker_ring_locked(r);
@@ -514,54 +451,13 @@ namespace fast_task::io {
             if (same_pid && r->core.ring_initialized) {
                 bool wake_cancel_pending = r->core.wake_armed;
                 bool tier2_cancel_pending = r->tier2_poll_armed;
-                for (int stall_retries = 0; stall_retries < 16;) {
-                    void* cancel_batch[64]{};
-                    io_request* cancel_reqs[64]{};
-                    size_t cancel_count = 0;
-                    bool stalled = false;
-                    {
-                        interrupt_unsafe_region ir;
-                        cancel_count = r->core.collect_cancel_batch(
-                            cancel_batch, cancel_reqs, 64, wake_cancel_pending, tier2_cancel_pending);
-                        if (cancel_count > 0) {
-                            const size_t sent = r->core.submit_cancel_batch_sqes(cancel_batch, cancel_count, stalled);
-                            // Only mark URING_CANCEL_SENT for requests whose cancel SQEs actually allocated (A-04).
-                            r->core.mark_cancel_batch_sent(cancel_reqs, cancel_count, sent);
-                            if (io_uring_sq_ready(&r->core.ring) > 0)
-                                io_uring_submit(&r->core.ring);
-                        }
-                    }
-                    if (cancel_count == 0)
-                        break;
-                    if (stalled) {
-                        drain_cqes(r, /*draining_for_exit=*/true);
-                        ++stall_retries;
-                    }
-                }
-
-                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
-                for (;;) {
-                    drain_cqes(r, /*draining_for_exit=*/true);
-                    if (!r->core.in_ring_head)
-                        break;
-                    if (std::chrono::steady_clock::now() >= deadline) {
-                        fast_task::detail::log_printf(
-                            fast_task::log_level::warning,
-                            "io/worker_uring",
-                            "thread-exit drain timed out with %zu in-flight requests remaining",
-                            r->core.in_ring_count
-                        );
-                        break;
-                    }
-                    __kernel_timespec ts{};
-                    ts.tv_sec = 0;
-                    ts.tv_nsec = 20000000LL;
-                    io_uring_cqe* cqe = nullptr;
-                    const int wret = io_uring_submit_and_wait_timeout(&r->core.ring, &cqe, 1, &ts, nullptr);
-                    drain_cqes(r, /*draining_for_exit=*/true);
-                    if (wret < 0 && wret != -ETIME && wret != -EINTR && wret != -EBUSY && wret != -EAGAIN)
-                        break;
-                }
+                r->core.cancel_and_drain_all(
+                    worker_cqe_policy{r},
+                    wake_cancel_pending,
+                    tier2_cancel_pending,
+                    /*wait_step_ms=*/20,
+                    "io/worker_uring"
+                );
             }
 
             // Exit kernel ring BEFORE completing timed-out leftovers (never migrate or manually
@@ -763,7 +659,7 @@ namespace fast_task::io {
                 return false;
             }
 
-            std::lock_guard<std::mutex> lk(g_worker_rings_mtx);
+            std::lock_guard<std::mutex> lk(detail::reactor_context().worker_rings_mtx);
             if (!is_ring_registered_locked(raw_owner))
                 return false;
             auto* r = static_cast<worker_uring*>(raw_owner);
@@ -788,10 +684,6 @@ namespace fast_task::io {
                     r->owner_pool->dormant_event.notify_all();
             }
             return true;
-        }
-
-        bool is_current_worker_ring(const linux_io_engine* engine) noexcept {
-            return tl_worker_ring && static_cast<const linux_io_engine*>(tl_worker_ring) == engine;
         }
     }
 
@@ -970,16 +862,10 @@ namespace fast_task::io {
                     deadline = local_dl;
             }
             if (owns_driver) {
-                const bool timers_live = glob.timing.enabled.load(std::memory_order_acquire);
                 glob.driver.armed_deadline_ticks.store(UINT64_MAX, std::memory_order_seq_cst);
-                if (timers_live) {
-                    const auto next_dl = glob.timing.wheel.next_deadline();
-                    if (next_dl < deadline)
-                        deadline = next_dl;
-                    const auto locals_dl = glob.timing.locals.earliest_deadline();
-                    if (locals_dl < deadline)
-                        deadline = locals_dl;
-                }
+                const auto timer_dl = glob.driver.earliest_timer_deadline();
+                if (timer_dl < deadline)
+                    deadline = timer_dl;
             }
             if (deadline != fast_task::time_point::max()) {
                 const auto now = fast_task::clock::now();
@@ -1104,10 +990,7 @@ namespace fast_task::io {
             if (owns_driver) {
                 const bool t2_fired = r->tier2_poll_fired;
                 r->tier2_poll_fired = false;
-                const bool timers_due = glob.timing.enabled.load(std::memory_order_acquire) &&
-                                        (!all_timing_wheels_empty()) &&
-                                        ((!glob.timing.wheel.empty() && glob.timing.wheel.next_deadline() <= fast_task::clock::now()) ||
-                                         glob.timing.locals.has_any_due(glob.timing.wheel.to_ticks(fast_task::clock::now())));
+                const bool timers_due = glob.driver.has_due_timers(false);
                 if (t2_fired || timers_due || io_reactor::has_ready_work())
                     glob.driver.poll(loc);
                 driver_guard->unlock();
@@ -1143,8 +1026,8 @@ namespace fast_task::io {
         }
 
         bool has_any_in_flight() noexcept {
-            std::lock_guard<std::mutex> lk(g_worker_rings_mtx);
-            for (worker_uring* r = g_worker_rings_head; r; r = r->reg_next) {
+            std::lock_guard<std::mutex> lk(detail::reactor_context().worker_rings_mtx);
+            for (worker_uring* r = worker_rings_head(); r; r = r->reg_next) {
                 if (r->in_flight_count.load(std::memory_order_acquire) != 0)
                     return true;
             }

@@ -96,12 +96,12 @@ namespace fast_task {
         timer_node* next = nullptr;
         timer_node* prev = nullptr;
         uint64_t deadline_tick = 0;
+        std::atomic<local_timing_wheel*> owner_wheel{nullptr};
         timer_payload payload{};
         std::atomic<uint32_t> state_flags{0};
-        uint16_t arena_offset_pages = 0;
         uint8_t slot_level = 0;
         uint8_t slot_index = 0;
-        std::atomic<local_timing_wheel*> owner_wheel{nullptr};
+        uint16_t arena_offset_pages = 0;
 
         timer_node() noexcept = default;
         timer_node(const timer_node&) = delete;
@@ -121,46 +121,8 @@ namespace fast_task {
 
     remove_result FT_API_LOCAL cancel_timer_node(timer_node& n) noexcept;
 
-    static_assert(sizeof(timer_node) <= 64 && alignof(timer_node) <= alignof(std::max_align_t), "timer_node must fit in 64 bytes and enter_state alignment");
-
-    struct FT_API_LOCAL timing_block_traits {
-        template <size_t BlockSize>
-        static uint16_t get_arena_offset(const void* node) noexcept {
-            return static_cast<const timer_node*>(node)->arena_offset_pages;
-        }
-
-        template <size_t BlockSize>
-        static void set_arena_offset(void* node, uint16_t offset) noexcept {
-            static_cast<timer_node*>(node)->arena_offset_pages = offset;
-        }
-
-        static void init_block(void*) noexcept {}
-    };
-
-    class FT_API_LOCAL timing_allocator
-        : public fixed_pool_allocator<64, 64, 128, 256, 1024, 131072, timing_block_traits> {
-    public:
-        using base_t = fixed_pool_allocator<64, 64, 128, 256, 1024, 131072, timing_block_traits>;
-        static_assert(block_size == 64 && block_alignment == 64, "timing_allocator blocks must match 64-byte timer_node");
-        using base_t::base_t;
-
-        free_node* pop_batch(size_t count, size_t& out_count, size_t shard_hint = 0) {
-            return base_t::pop_batch(count, out_count, shard_hint);
-        }
-
-        free_node* pop_batch(size_t count) {
-            size_t unused = 0;
-            return base_t::pop_batch(count, unused, 0);
-        }
-    };
-
-    struct FT_API_LOCAL tl_timing_alloc_cache {
-        tl_pool_alloc_cache<timing_allocator> cache;
-
-        void* allocate();
-        void deallocate(void* p);
-        void release();
-    };
+    static_assert(sizeof(timer_node) == 64 && alignof(timer_node) <= alignof(std::max_align_t), "timer_node must fit in 64 bytes and enter_state alignment");
+    static_assert(offsetof(timer_node, arena_offset_pages) == 62, "timer_node::arena_offset_pages must sit at bytes 62..63 to match default_pool_block_traits");
 
 } // namespace fast_task
 
@@ -222,9 +184,11 @@ namespace fast_task {
     private:
         struct hooks {
             static void on_node_armed(timer_node& n) noexcept {
+                n.owner_wheel.store(reinterpret_cast<local_timing_wheel*>(uintptr_t(2)), std::memory_order_release);
+            }
+            static void on_node_detached(timer_node& n) noexcept {
                 n.owner_wheel.store(nullptr, std::memory_order_release);
             }
-            static void on_node_detached(timer_node&) noexcept {}
             static void on_became_nonempty() noexcept {}
             static void on_became_empty() noexcept {}
         };

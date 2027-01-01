@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -21,6 +22,8 @@ namespace fast_task::file {
     class file_manager;
 
     namespace internal {
+        FT_API_LOCAL void sync_file_state_noop_dtor(void*) noexcept;
+
         [[noreturn]] void io_error_to_exception(io_errors error);
 
         // --- Pooled direct-completion future helpers ---

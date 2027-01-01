@@ -47,7 +47,6 @@ ft_file_t* ft_file_open(
             ff.no_buffering = flags->no_buffering;
             ff.write_through = flags->write_through;
             ff.at_end = flags->at_end;
-            ff.use_lock = flags->use_lock;
         }
         fast_task::file::share_mode sm{};
         if (share)
@@ -75,40 +74,40 @@ ft_file_t* ft_file_open(
     }
 }
 ft_file_t* ft_file_open_read(const char* path, ft_status_t* out_status) {
-    return ft_file_open(path, FT_FILE_READ, FT_FILE_ACTION_OPEN_EXISTS, nullptr, nullptr, FT_FILE_PTR_MODE_SEPARATED, out_status);
+    return ft_file_open(path, FT_FILE_READ, FT_FILE_ACTION_OPEN_EXISTS, nullptr, nullptr, FT_FILE_PTR_MODE_COMBINED, out_status);
 }
 ft_file_t* ft_file_open_write(const char* path, ft_file_open_action_t action, ft_status_t* out_status) {
-    return ft_file_open(path, FT_FILE_WRITE, action, nullptr, nullptr, FT_FILE_PTR_MODE_SEPARATED, out_status);
+    return ft_file_open(path, FT_FILE_WRITE, action, nullptr, nullptr, FT_FILE_PTR_MODE_COMBINED, out_status);
 }
 void ft_file_close(ft_file_t* file) { if (file) file->value.close(); }
 void ft_file_destroy(ft_file_t* file) { delete file; }
 bool ft_file_is_open(const ft_file_t* file) { return file && file->value.is_open(); }
 ft_status_t ft_file_read(ft_file_t* file, uint8_t* data, uint32_t size, uint32_t* out_read) {
-    if (!file) return FT_STATUS_INVALID_ARGUMENT;
+    if (!file || (!data && size > 0)) return FT_STATUS_INVALID_ARGUMENT;
     FT_TRY_STATUS(uint32_t r = file->value.read(data, size); if (out_read) *out_read = r);
 }
 ft_status_t ft_file_read_at(ft_file_t* file, uint64_t offset, uint8_t* data, uint32_t size, uint32_t* out_read) {
-    if (!file) return FT_STATUS_INVALID_ARGUMENT;
+    if (!file || (!data && size > 0)) return FT_STATUS_INVALID_ARGUMENT;
     FT_TRY_STATUS(uint32_t r = file->value.read_at(offset, data, size); if (out_read) *out_read = r);
 }
 ft_status_t ft_file_read_fixed(ft_file_t* file, uint8_t* data, uint32_t size, uint32_t* out_read) {
-    if (!file) return FT_STATUS_INVALID_ARGUMENT;
+    if (!file || (!data && size > 0)) return FT_STATUS_INVALID_ARGUMENT;
     FT_TRY_STATUS(uint32_t r = file->value.read_fixed(data, size); if (out_read) *out_read = r);
 }
 ft_status_t ft_file_read_fixed_at(ft_file_t* file, uint64_t offset, uint8_t* data, uint32_t size, uint32_t* out_read) {
-    if (!file) return FT_STATUS_INVALID_ARGUMENT;
+    if (!file || (!data && size > 0)) return FT_STATUS_INVALID_ARGUMENT;
     FT_TRY_STATUS(uint32_t r = file->value.read_fixed_at(offset, data, size); if (out_read) *out_read = r);
 }
 ft_status_t ft_file_write(ft_file_t* file, const uint8_t* data, uint32_t size) {
-    if (!file) return FT_STATUS_INVALID_ARGUMENT;
+    if (!file || (!data && size > 0)) return FT_STATUS_INVALID_ARGUMENT;
     FT_TRY_STATUS(file->value.write(data, size));
 }
 ft_status_t ft_file_write_at(ft_file_t* file, uint64_t offset, const uint8_t* data, uint32_t size) {
-    if (!file) return FT_STATUS_INVALID_ARGUMENT;
+    if (!file || (!data && size > 0)) return FT_STATUS_INVALID_ARGUMENT;
     FT_TRY_STATUS(file->value.write_at(offset, data, size));
 }
 ft_status_t ft_file_append(ft_file_t* file, const uint8_t* data, uint32_t size) {
-    if (!file) return FT_STATUS_INVALID_ARGUMENT;
+    if (!file || (!data && size > 0)) return FT_STATUS_INVALID_ARGUMENT;
     FT_TRY_STATUS(file->value.append(data, size));
 }
 bool ft_file_seek_pos(ft_file_t* file, int64_t offset, ft_file_pointer_offset_t whence, ft_file_pointer_t ptr) {
@@ -188,15 +187,24 @@ bool ft_file_io_op_get_error(ft_file_io_op_t* op, ft_file_io_error_t* out_err) {
     return true;
 }
 ft_status_t ft_file_io_op_get_read(ft_file_io_op_t* op, uint8_t* dst, size_t dst_cap, size_t* out_len) {
-    if (!op || !op->is_read) return FT_STATUS_INVALID_ARGUMENT;
-    return ft_try_status([&]() {
+    if (!op || !op->is_read || (!dst && dst_cap > 0)) return FT_STATUS_INVALID_ARGUMENT;
+    ft_status_t ret = FT_STATUS_OK;
+    ft_status_t st = ft_try_status([&]() {
         auto data = op->read_op->get();
         if (out_len) *out_len = data.size();
         if (dst && dst_cap > 0) {
             const size_t n = data.size() < dst_cap ? data.size() : dst_cap;
             std::memcpy(dst, data.data(), n);
+            if (dst_cap < data.size()) {
+                set_last_error("Destination buffer smaller than read result");
+                ret = FT_STATUS_BUFFER_TOO_SMALL;
+            }
+        } else if (data.size() > 0 && dst_cap == 0 && dst) {
+            set_last_error("Destination buffer smaller than read result");
+            ret = FT_STATUS_BUFFER_TOO_SMALL;
         }
     });
+    return st != FT_STATUS_OK ? st : ret;
 }
 ft_status_t ft_file_io_op_get_write(ft_file_io_op_t* op) {
     if (!op || op->is_read) return FT_STATUS_INVALID_ARGUMENT;
@@ -286,16 +294,17 @@ ft_net_address_t* ft_net_address_from_ip_port(const char* ip, uint16_t port, ft_
 }
 ft_net_address_t* ft_net_address_resolve(const char* host, const char* service, uint16_t port_override, bool has_port_override, ft_address_family_t preferred_family, ft_status_t* out_status) {
     const int raw_fam = static_cast<int>(preferred_family);
-    if (!host || !service || raw_fam < static_cast<int>(FT_AF_NONE) || raw_fam > static_cast<int>(FT_AF_OTHER)) {
+    if (!host || (!service && !has_port_override) || raw_fam < static_cast<int>(FT_AF_NONE) || raw_fam > static_cast<int>(FT_AF_OTHER)) {
         set_last_error("Invalid argument to ft_net_address_resolve");
         if (out_status) *out_status = FT_STATUS_INVALID_ARGUMENT;
         return nullptr;
     }
     try {
+        const char* svc = service ? service : "";
         auto fam = static_cast<fast_task::net::address::family>(raw_fam);
         auto addr = has_port_override
-            ? fast_task::net::address::resolve(host, service, port_override, fam)
-            : fast_task::net::address::resolve(host, service, fam);
+            ? fast_task::net::address::resolve(host, svc, port_override, fam)
+            : fast_task::net::address::resolve(host, svc, fam);
         if (out_status) *out_status = FT_STATUS_OK;
         return new ft_net_address{std::move(addr)};
     } catch (...) {
@@ -306,16 +315,17 @@ ft_net_address_t* ft_net_address_resolve(const char* host, const char* service, 
 }
 ft_status_t ft_net_address_enter_resolve(const ft_task_t* task, ft_net_state_t* state, ft_net_address_t** out_addr, const char* host, const char* service, uint16_t port_override, bool has_port_override, ft_address_family_t preferred_family, bool* out_ready) {
     const int raw_fam = static_cast<int>(preferred_family);
-    if (!task || !state || !out_addr || !host || !service ||
+    if (!task || !state || !out_addr || !host || (!service && !has_port_override) ||
         raw_fam < static_cast<int>(FT_AF_NONE) || raw_fam > static_cast<int>(FT_AF_OTHER))
         return FT_STATUS_INVALID_ARGUMENT;
     *out_addr = nullptr;
     return ft_try_status([&]() {
+        const char* svc = service ? service : "";
         auto created = std::make_unique<ft_net_address>();
         auto fam = static_cast<fast_task::net::address::family>(raw_fam);
         bool r = has_port_override
-            ? fast_task::net::address::enter_resolve(task->value, *as_cpp_net(state), created->value, host, service, port_override, fam)
-            : fast_task::net::address::enter_resolve(task->value, *as_cpp_net(state), created->value, host, service, fam);
+            ? fast_task::net::address::enter_resolve(task->value, *as_cpp_net(state), created->value, host, svc, port_override, fam)
+            : fast_task::net::address::enter_resolve(task->value, *as_cpp_net(state), created->value, host, svc, fam);
         *out_addr = created.release();
         if (out_ready) *out_ready = r;
     });
@@ -349,47 +359,37 @@ bool ft_tcp_socket_has_value(const ft_tcp_socket_t* sock) {
     return sock && sock->value.has_value();
 }
 ft_tcp_socket_t* ft_tcp_socket_connect(const ft_net_address_t* addr, const ft_tcp_configuration_t* config, ft_status_t* out_status) {
-    if (!addr) { if (out_status) *out_status = FT_STATUS_INVALID_ARGUMENT; return nullptr; }
-    try {
+    if (!addr) { set_last_error("Invalid argument to ft_tcp_socket_connect"); if (out_status) *out_status = FT_STATUS_INVALID_ARGUMENT; return nullptr; }
+    return ft_try_create(out_status, [&]() -> ft_tcp_socket_t* {
         auto sock = fast_task::net::tcp_socket::connect(fast_task::as_expected, addr->value, to_cpp_tcp_cfg(config));
         if (!sock.has_value()) {
-            if (out_status) *out_status = FT_STATUS_IO_ERROR;
+            set_last_error(sock.error().message().c_str());
             return nullptr;
         }
-        if (out_status) *out_status = FT_STATUS_OK;
         return new ft_tcp_socket{std::move(*sock)};
-    } catch (...) {
-        ft_status_t st = translate_exception();
-        if (out_status) *out_status = st;
-        return nullptr;
-    }
+    });
 }
 ft_tcp_socket_t* ft_tcp_socket_connect_fast(const ft_net_address_t* addr, uint8_t* data, int32_t* in_out_size, const ft_tcp_configuration_t* config, ft_status_t* out_status) {
-    if (!addr || !in_out_size) { if (out_status) *out_status = FT_STATUS_INVALID_ARGUMENT; return nullptr; }
-    try {
+    if (!addr || !in_out_size) { set_last_error("Invalid argument to ft_tcp_socket_connect_fast"); if (out_status) *out_status = FT_STATUS_INVALID_ARGUMENT; return nullptr; }
+    return ft_try_create(out_status, [&]() -> ft_tcp_socket_t* {
         auto sock = fast_task::net::tcp_socket::connect(fast_task::as_expected, addr->value, data, *in_out_size, to_cpp_tcp_cfg(config));
         if (!sock.has_value()) {
-            if (out_status) *out_status = FT_STATUS_IO_ERROR;
+            set_last_error(sock.error().message().c_str());
             return nullptr;
         }
-        if (out_status) *out_status = FT_STATUS_OK;
         return new ft_tcp_socket{std::move(*sock)};
-    } catch (...) {
-        ft_status_t st = translate_exception();
-        if (out_status) *out_status = st;
-        return nullptr;
-    }
+    });
 }
 void ft_tcp_socket_destroy(ft_tcp_socket_t* sock) { delete sock; }
 ft_status_t ft_tcp_socket_recv(ft_tcp_socket_t* sock, uint8_t* buf, size_t len, int32_t* out_bytes) {
-    if (!sock || !sock->value.has_value()) return FT_STATUS_INVALID_ARGUMENT;
+    if (!sock || !sock->value.has_value() || (!buf && len > 0)) return FT_STATUS_INVALID_ARGUMENT;
     return ft_try_status([&]() {
         int32_t n = sock->value->recv(std::span<uint8_t>(buf, len));
         if (out_bytes) *out_bytes = n;
     });
 }
 ft_status_t ft_tcp_socket_send(ft_tcp_socket_t* sock, const uint8_t* buf, size_t len, int32_t* out_bytes) {
-    if (!sock || !sock->value.has_value()) return FT_STATUS_INVALID_ARGUMENT;
+    if (!sock || !sock->value.has_value() || (!buf && len > 0)) return FT_STATUS_INVALID_ARGUMENT;
     return ft_try_status([&]() {
         int32_t n = sock->value->send(std::span<const uint8_t>(buf, len));
         if (out_bytes) *out_bytes = n;
@@ -397,7 +397,18 @@ ft_status_t ft_tcp_socket_send(ft_tcp_socket_t* sock, const uint8_t* buf, size_t
 }
 ft_status_t ft_tcp_socket_recvv(ft_tcp_socket_t* sock, const ft_iovec_t* vecs, size_t vec_count, int32_t* out_bytes) {
     if (!sock || !sock->value.has_value() || (!vecs && vec_count > 0)) return FT_STATUS_INVALID_ARGUMENT;
+    for (size_t i = 0; i < vec_count; ++i)
+        if (!vecs[i].data && vecs[i].size > 0) return FT_STATUS_INVALID_ARGUMENT;
     return ft_try_status([&]() {
+        constexpr size_t k_inline = 16;
+        if (vec_count <= k_inline) {
+            std::span<uint8_t> stack_spans[k_inline];
+            for (size_t i = 0; i < vec_count; ++i)
+                stack_spans[i] = std::span<uint8_t>(vecs[i].data, vecs[i].size);
+            int32_t n = sock->value->recvv(std::span<std::span<uint8_t>>(stack_spans, vec_count));
+            if (out_bytes) *out_bytes = n;
+            return;
+        }
         std::vector<std::span<uint8_t>> spans;
         spans.reserve(vec_count);
         for (size_t i = 0; i < vec_count; ++i) spans.emplace_back(vecs[i].data, vecs[i].size);
@@ -407,7 +418,18 @@ ft_status_t ft_tcp_socket_recvv(ft_tcp_socket_t* sock, const ft_iovec_t* vecs, s
 }
 ft_status_t ft_tcp_socket_sendv(ft_tcp_socket_t* sock, const ft_ciovec_t* vecs, size_t vec_count, int32_t* out_bytes) {
     if (!sock || !sock->value.has_value() || (!vecs && vec_count > 0)) return FT_STATUS_INVALID_ARGUMENT;
+    for (size_t i = 0; i < vec_count; ++i)
+        if (!vecs[i].data && vecs[i].size > 0) return FT_STATUS_INVALID_ARGUMENT;
     return ft_try_status([&]() {
+        constexpr size_t k_inline = 16;
+        if (vec_count <= k_inline) {
+            std::span<const uint8_t> stack_spans[k_inline];
+            for (size_t i = 0; i < vec_count; ++i)
+                stack_spans[i] = std::span<const uint8_t>(vecs[i].data, vecs[i].size);
+            int32_t n = sock->value->sendv(std::span<const std::span<const uint8_t>>(stack_spans, vec_count));
+            if (out_bytes) *out_bytes = n;
+            return;
+        }
         std::vector<std::span<const uint8_t>> spans;
         spans.reserve(vec_count);
         for (size_t i = 0; i < vec_count; ++i) spans.emplace_back(vecs[i].data, vecs[i].size);
@@ -460,14 +482,14 @@ ft_status_t ft_tcp_socket_enter_connect(const ft_task_t* task, ft_net_state_t* s
     });
 }
 ft_status_t ft_tcp_socket_enter_recv(ft_tcp_socket_t* sock, const ft_task_t* task, ft_net_state_t* state, int32_t* out_bytes, uint8_t* buf, size_t len, bool* out_ready) {
-    if (!sock || !sock->value.has_value() || !task || !state || !out_bytes) return FT_STATUS_INVALID_ARGUMENT;
+    if (!sock || !sock->value.has_value() || !task || !state || !out_bytes || (!buf && len > 0)) return FT_STATUS_INVALID_ARGUMENT;
     return ft_try_status([&]() {
         bool r = sock->value->enter_recv(task->value, *as_cpp_net(state), *out_bytes, std::span<uint8_t>(buf, len));
         if (out_ready) *out_ready = r;
     });
 }
 ft_status_t ft_tcp_socket_enter_send(ft_tcp_socket_t* sock, const ft_task_t* task, ft_net_state_t* state, int32_t* out_bytes, const uint8_t* buf, size_t len, bool* out_ready) {
-    if (!sock || !sock->value.has_value() || !task || !state || !out_bytes) return FT_STATUS_INVALID_ARGUMENT;
+    if (!sock || !sock->value.has_value() || !task || !state || !out_bytes || (!buf && len > 0)) return FT_STATUS_INVALID_ARGUMENT;
     return ft_try_status([&]() {
         bool r = sock->value->enter_send(task->value, *as_cpp_net(state), *out_bytes, std::span<const uint8_t>(buf, len));
         if (out_ready) *out_ready = r;
@@ -482,37 +504,27 @@ ft_status_t ft_tcp_socket_enter_close(ft_tcp_socket_t* sock, const ft_task_t* ta
 }
 
 ft_tcp_listener_t* ft_tcp_listener_bind(const ft_net_address_t* addr, const ft_tcp_configuration_t* config, ft_status_t* out_status) {
-    if (!addr) { if (out_status) *out_status = FT_STATUS_INVALID_ARGUMENT; return nullptr; }
-    try {
+    if (!addr) { set_last_error("Invalid argument to ft_tcp_listener_bind"); if (out_status) *out_status = FT_STATUS_INVALID_ARGUMENT; return nullptr; }
+    return ft_try_create(out_status, [&]() -> ft_tcp_listener_t* {
         auto l = fast_task::net::tcp_listener::bind(fast_task::as_expected, addr->value, to_cpp_tcp_cfg(config));
         if (!l.has_value()) {
-            if (out_status) *out_status = FT_STATUS_IO_ERROR;
+            set_last_error(l.error().message().c_str());
             return nullptr;
         }
-        if (out_status) *out_status = FT_STATUS_OK;
         return new ft_tcp_listener{std::move(*l)};
-    } catch (...) {
-        ft_status_t st = translate_exception();
-        if (out_status) *out_status = st;
-        return nullptr;
-    }
+    });
 }
 void ft_tcp_listener_destroy(ft_tcp_listener_t* listener) { delete listener; }
 ft_tcp_socket_t* ft_tcp_listener_accept(ft_tcp_listener_t* listener, ft_status_t* out_status) {
-    if (!listener) { if (out_status) *out_status = FT_STATUS_INVALID_ARGUMENT; return nullptr; }
-    try {
+    if (!listener) { set_last_error("Invalid argument to ft_tcp_listener_accept"); if (out_status) *out_status = FT_STATUS_INVALID_ARGUMENT; return nullptr; }
+    return ft_try_create(out_status, [&]() -> ft_tcp_socket_t* {
         auto s = listener->value.accept(fast_task::as_expected);
         if (!s.has_value()) {
-            if (out_status) *out_status = FT_STATUS_IO_ERROR;
+            set_last_error(s.error().message().c_str());
             return nullptr;
         }
-        if (out_status) *out_status = FT_STATUS_OK;
         return new ft_tcp_socket{std::move(*s)};
-    } catch (...) {
-        ft_status_t st = translate_exception();
-        if (out_status) *out_status = st;
-        return nullptr;
-    }
+    });
 }
 ft_status_t ft_tcp_listener_close(ft_tcp_listener_t* listener) {
     if (!listener) return FT_STATUS_INVALID_ARGUMENT;
@@ -540,20 +552,15 @@ ft_status_t ft_tcp_listener_enter_close(ft_tcp_listener_t* listener, const ft_ta
 }
 
 ft_udp_socket_t* ft_udp_socket_bind(const ft_net_address_t* addr, const ft_udp_configuration_t* config, ft_status_t* out_status) {
-    if (!addr) { if (out_status) *out_status = FT_STATUS_INVALID_ARGUMENT; return nullptr; }
-    try {
+    if (!addr) { set_last_error("Invalid argument to ft_udp_socket_bind"); if (out_status) *out_status = FT_STATUS_INVALID_ARGUMENT; return nullptr; }
+    return ft_try_create(out_status, [&]() -> ft_udp_socket_t* {
         auto u = fast_task::net::udp_socket::bind(fast_task::as_expected, addr->value, to_cpp_udp_cfg(config));
         if (!u.has_value()) {
-            if (out_status) *out_status = FT_STATUS_IO_ERROR;
+            set_last_error(u.error().message().c_str());
             return nullptr;
         }
-        if (out_status) *out_status = FT_STATUS_OK;
         return new ft_udp_socket{std::move(*u)};
-    } catch (...) {
-        ft_status_t st = translate_exception();
-        if (out_status) *out_status = st;
-        return nullptr;
-    }
+    });
 }
 void ft_udp_socket_destroy(ft_udp_socket_t* sock) { delete sock; }
 bool ft_udp_socket_join_multicast_group(ft_udp_socket_t* sock, const ft_net_address_t* group) {
@@ -602,20 +609,15 @@ ft_status_t ft_udp_socket_enter_send(ft_udp_socket_t* sock, const ft_task_t* tas
 }
 
 ft_udp_peer_t* ft_udp_peer_connect(const ft_net_address_t* addr, const ft_udp_configuration_t* config, ft_status_t* out_status) {
-    if (!addr) { if (out_status) *out_status = FT_STATUS_INVALID_ARGUMENT; return nullptr; }
-    try {
+    if (!addr) { set_last_error("Invalid argument to ft_udp_peer_connect"); if (out_status) *out_status = FT_STATUS_INVALID_ARGUMENT; return nullptr; }
+    return ft_try_create(out_status, [&]() -> ft_udp_peer_t* {
         auto u = fast_task::net::udp_peer::connect(fast_task::as_expected, addr->value, to_cpp_udp_cfg(config));
         if (!u.has_value()) {
-            if (out_status) *out_status = FT_STATUS_IO_ERROR;
+            set_last_error(u.error().message().c_str());
             return nullptr;
         }
-        if (out_status) *out_status = FT_STATUS_OK;
         return new ft_udp_peer{std::move(*u)};
-    } catch (...) {
-        ft_status_t st = translate_exception();
-        if (out_status) *out_status = st;
-        return nullptr;
-    }
+    });
 }
 void ft_udp_peer_destroy(ft_udp_peer_t* peer) { delete peer; }
 ft_status_t ft_udp_peer_recv(ft_udp_peer_t* peer, uint8_t* buf, size_t len, uint32_t* out_bytes) {

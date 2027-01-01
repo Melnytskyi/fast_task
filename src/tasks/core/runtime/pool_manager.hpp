@@ -9,6 +9,7 @@
 
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 
 #include <fast_task/native/mutex.hpp>
@@ -35,6 +36,7 @@ namespace fast_task {
 
         std::array<std::atomic<worker_pool_storage*>, pool_table_size> slots;
         std::array<slot_ref_entry, pool_table_size> slot_refs{};
+        alignas(64) std::atomic<uint64_t> active_pools_mask[4]{};
         alignas(64) std::byte global_storage_buffer[worker_pool_storage_size];
 
         std::atomic<scheduler::worker_pool*> global_handle{nullptr};
@@ -46,6 +48,28 @@ namespace fast_task {
         fast_task::native::rw_mutex safety;
 
         pool_manager() noexcept;
+
+        void mark_pool_active(uint8_t index) noexcept {
+            active_pools_mask[index >> 6].fetch_or(uint64_t(1) << (index & 63), std::memory_order_seq_cst);
+        }
+
+        void mark_pool_inactive(uint8_t index) noexcept {
+            active_pools_mask[index >> 6].fetch_and(~(uint64_t(1) << (index & 63)), std::memory_order_seq_cst);
+        }
+
+        template <class Fn>
+        bool for_each_active_pool(Fn&& fn) const {
+            for (size_t w = 0; w < 4; ++w) {
+                uint64_t word = active_pools_mask[w].load(std::memory_order_acquire);
+                while (word != 0) {
+                    const uint32_t bit = static_cast<uint32_t>(std::countr_zero(word));
+                    word &= (word - 1);
+                    if (fn(static_cast<uint8_t>(w * 64 + bit)))
+                        return true;
+                }
+            }
+            return false;
+        }
 
         worker_pool_storage* find(uint8_t index) const noexcept {
             return slots[index].load(std::memory_order_acquire);

@@ -6,6 +6,7 @@
 
 #include <fast_task/native/thread.hpp>
 #include <tasks/util/interrupt.hpp>
+#include <tasks/util/macro.hpp>
 #include <cerrno>
 #include <exception>
 
@@ -83,7 +84,7 @@ namespace fast_task::native {
     void* thread::create(void (*function)(void*), void* arg, unsigned long& id, size_t stack_size, bool stack_reservation, const cpu_affinity* affinity, bool& affinity_applied, int& error_code) {
         error_code = 0;
         affinity_applied = true;
-        interrupt_unsafe_region region;
+        fast_task::detail::internal_interrupt_unsafe_region region;
         auto ctx = std::make_unique<win32_thread_start_ctx>(win32_thread_start_ctx{function, arg});
         void* handle = (void*)_beginthreadex(
             nullptr,
@@ -105,7 +106,7 @@ namespace fast_task::native {
     }
 
     [[nodiscard]] unsigned int thread::hardware_concurrency() noexcept {
-        interrupt_unsafe_region region;
+        fast_task::detail::internal_interrupt_unsafe_region region;
         SYSTEM_INFO sysinfo;
         GetSystemInfo(&sysinfo);
         int numCPU = sysinfo.dwNumberOfProcessors;
@@ -116,7 +117,7 @@ namespace fast_task::native {
 
     void thread::join() {
         if (_thread) {
-            interrupt_unsafe_region region;
+            fast_task::detail::internal_interrupt_unsafe_region region;
             WaitForSingleObject(_thread, INFINITE);
             CloseHandle(_thread);
             _thread = nullptr;
@@ -125,7 +126,7 @@ namespace fast_task::native {
 
     void thread::detach() {
         if (_thread) {
-            interrupt_unsafe_region region;
+            fast_task::detail::internal_interrupt_unsafe_region region;
             CloseHandle(_thread);
             _thread = nullptr;
         }
@@ -151,7 +152,7 @@ namespace fast_task::native {
 
         ~HANDLE_CLOSER() {
             if (handle != nullptr) {
-                interrupt_unsafe_region region;
+                fast_task::detail::internal_interrupt_unsafe_region region;
                 CloseHandle(handle);
             }
             handle = nullptr;
@@ -199,7 +200,7 @@ namespace fast_task::native {
     }
 
     bool thread::suspend(id id) {
-        interrupt_unsafe_region region;
+        fast_task::detail::internal_interrupt_unsafe_region region;
         HANDLE_CLOSER thread_handle(OpenThread(THREAD_SUSPEND_RESUME | THREAD_QUERY_INFORMATION, false, id._id));
         if (!thread_handle.handle || SuspendThread(thread_handle.handle) == DWORD(-1))
             return false;
@@ -207,7 +208,7 @@ namespace fast_task::native {
     }
 
     bool thread::resume(id id) {
-        interrupt_unsafe_region region;
+        fast_task::detail::internal_interrupt_unsafe_region region;
         HANDLE_CLOSER thread_handle(OpenThread(THREAD_SUSPEND_RESUME | THREAD_QUERY_INFORMATION, false, id._id));
         if (!thread_handle.handle || ResumeThread(thread_handle.handle) == DWORD(-1))
             return false;
@@ -286,7 +287,7 @@ namespace fast_task::native {
 
     bool thread::insert_context(id id, void (*inserted_context)(void*), void* arg) {
     #if defined(FT_INCLUDE_THREAD_INTERRUPT_CODE) && (defined(_M_X64) || defined(__x86_64__))
-        interrupt_unsafe_region region;
+        fast_task::detail::internal_interrupt_unsafe_region region;
         HANDLE_CLOSER thread_handle(OpenThread(THREAD_SUSPEND_RESUME | THREAD_QUERY_INFORMATION | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, false, id._id));
         if (!thread_handle.handle || SuspendThread(thread_handle.handle) == DWORD(-1))
             return false;
@@ -318,7 +319,7 @@ namespace fast_task::native {
         ResumeThread(thread_handle.handle);
         return res;
     #elif defined(FT_INCLUDE_THREAD_INTERRUPT_CODE) && (defined(_M_ARM64) || defined(__aarch64__))
-        interrupt_unsafe_region region;
+        fast_task::detail::internal_interrupt_unsafe_region region;
         if (!resolve_nt_continue())
             return false;
         HANDLE_CLOSER thread_handle(OpenThread(THREAD_SUSPEND_RESUME | THREAD_QUERY_INFORMATION | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, false, id._id));
@@ -363,14 +364,14 @@ namespace fast_task::native {
     }
 
     bool thread::set_affinity(std::span<const uint32_t> cpus) {
-        interrupt_unsafe_region region;
+        fast_task::detail::internal_interrupt_unsafe_region region;
         if (!_thread || cpus.empty())
             return false;
         return apply_thread_affinity(static_cast<HANDLE>(_thread), cpus);
     }
 
     std::vector<uint32_t> thread::get_affinity() const {
-        interrupt_unsafe_region region;
+        fast_task::detail::internal_interrupt_unsafe_region region;
         if (!_thread)
             return {};
         return read_thread_affinity(static_cast<HANDLE>(_thread));
@@ -378,31 +379,31 @@ namespace fast_task::native {
 
     namespace this_thread {
         thread::id get_id() noexcept {
-            interrupt_unsafe_region region;
+            fast_task::detail::internal_interrupt_unsafe_region region;
             return thread::id(GetCurrentThreadId());
         }
 
         bool set_affinity(std::span<const uint32_t> cpus) {
-            interrupt_unsafe_region region;
+            fast_task::detail::internal_interrupt_unsafe_region region;
             if (cpus.empty())
                 return false;
             return apply_thread_affinity(GetCurrentThread(), cpus);
         }
 
         std::vector<uint32_t> get_affinity() {
-            interrupt_unsafe_region region;
+            fast_task::detail::internal_interrupt_unsafe_region region;
             return read_thread_affinity(GetCurrentThread());
         }
 
         void yield() noexcept {
-            interrupt_unsafe_region region;
+            fast_task::detail::internal_interrupt_unsafe_region region;
             SwitchToThread();
         }
 
         void sleep_for(std::chrono::milliseconds ms) {
             if (ms.count() <= 0)
                 return;
-            interrupt_unsafe_region region;
+            fast_task::detail::internal_interrupt_unsafe_region region;
             auto remaining = ms.count();
             while (remaining > 0) {
                 const DWORD chunk = remaining > 0x7FFFFFFF ? 0x7FFFFFFF : static_cast<DWORD>(remaining);
@@ -414,7 +415,7 @@ namespace fast_task::native {
         void sleep_until(fast_task::time_point time) {
             if (fast_task::is_no_deadline(time))
                 return;
-            interrupt_unsafe_region region;
+            fast_task::detail::internal_interrupt_unsafe_region region;
             while (true) {
                 const auto now = fast_task::clock::now();
                 if (now >= time)
@@ -430,13 +431,19 @@ namespace fast_task::native {
 #else
     #include <pthread.h>
     #include <signal.h>
-    #include <ucontext.h>
+    #if PLATFORM_FREEBSD
+        #include <pthread_np.h>
+        #include <sys/cpuset.h>
+    #elif PLATFORM_NETBSD
+        #include <sched.h>
+    #endif
 
 namespace fast_task::native {
     void thread::init_dat() {
     }
 
     namespace {
+    #if PLATFORM_LINUX
         bool fill_cpu_set(std::span<const uint32_t> cpus, cpu_set_t& mask) {
             CPU_ZERO(&mask);
             bool any = false;
@@ -456,6 +463,27 @@ namespace fast_task::native {
                     cpus.push_back(static_cast<uint32_t>(cpu));
             return cpus;
         }
+    #elif PLATFORM_FREEBSD
+        bool fill_cpu_set(std::span<const uint32_t> cpus, cpuset_t& mask) {
+            CPU_ZERO(&mask);
+            bool any = false;
+            for (uint32_t cpu : cpus) {
+                if (cpu < static_cast<uint32_t>(CPU_SETSIZE)) {
+                    CPU_SET(static_cast<int>(cpu), &mask);
+                    any = true;
+                }
+            }
+            return any;
+        }
+
+        std::vector<uint32_t> cpu_set_to_vector(const cpuset_t& mask) {
+            std::vector<uint32_t> cpus;
+            for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu)
+                if (CPU_ISSET(cpu, &mask))
+                    cpus.push_back(static_cast<uint32_t>(cpu));
+            return cpus;
+        }
+    #endif
 
         struct FT_API_LOCAL posix_thread_start_ctx {
             void (*function)(void*);
@@ -478,7 +506,7 @@ namespace fast_task::native {
     }
 
     void* thread::create(void (*function)(void*), void* arg, unsigned long& id, size_t stack_size, bool /*stack_reservation*/, const cpu_affinity* affinity, bool& affinity_applied, int& error_code) {
-        interrupt_unsafe_region region;
+        fast_task::detail::internal_interrupt_unsafe_region region;
         error_code = 0;
         affinity_applied = true;
         pthread_attr_t attr;
@@ -498,10 +526,19 @@ namespace fast_task::native {
             }
         }
         if (affinity && !affinity->cpus.empty()) {
+    #if PLATFORM_LINUX
             cpu_set_t mask;
             if (!fill_cpu_set(affinity->cpus, mask) ||
                 pthread_attr_setaffinity_np(&attr, sizeof(mask), &mask) != 0)
                 affinity_applied = false;
+    #elif PLATFORM_FREEBSD
+            cpuset_t mask;
+            if (!fill_cpu_set(affinity->cpus, mask) ||
+                pthread_attr_setaffinity_np(&attr, sizeof(mask), &mask) != 0)
+                affinity_applied = false;
+    #else
+            affinity_applied = false;
+    #endif
         }
         auto ctx = std::make_unique<posix_thread_start_ctx>(posix_thread_start_ctx{function, arg});
         pthread_t thread;
@@ -510,17 +547,17 @@ namespace fast_task::native {
             return nullptr;
         }
         ctx.release();
-        id = (unsigned long)thread;
+        id = static_cast<unsigned long>(reinterpret_cast<uintptr_t>(thread));
         return (void*)thread;
     }
 
     [[nodiscard]] unsigned int thread::hardware_concurrency() noexcept {
-        interrupt_unsafe_region region;
+        fast_task::detail::internal_interrupt_unsafe_region region;
         return sysconf(_SC_NPROCESSORS_ONLN);
     }
 
     void thread::join() {
-        interrupt_unsafe_region region;
+        fast_task::detail::internal_interrupt_unsafe_region region;
         if (_thread) {
             if (int err = pthread_join((pthread_t)_thread, nullptr); err) {
                 switch (err) {
@@ -539,7 +576,7 @@ namespace fast_task::native {
     }
 
     void thread::detach() {
-        interrupt_unsafe_region region;
+        fast_task::detail::internal_interrupt_unsafe_region region;
         if (_thread) {
             if (int err = pthread_detach((pthread_t)_thread); err) {
                 switch (err) {
@@ -556,12 +593,12 @@ namespace fast_task::native {
     }
 
     bool thread::suspend() {
-        interrupt_unsafe_region region;
+        fast_task::detail::internal_interrupt_unsafe_region region;
         return suspend(_id);
     }
 
     bool thread::resume() {
-        interrupt_unsafe_region region;
+        fast_task::detail::internal_interrupt_unsafe_region region;
         return resume(_id);
     }
 
@@ -581,67 +618,131 @@ namespace fast_task::native {
     }
 
     bool thread::set_affinity(std::span<const uint32_t> cpus) {
-        interrupt_unsafe_region region;
+        fast_task::detail::internal_interrupt_unsafe_region region;
         if (!_thread || cpus.empty())
             return false;
+    #if PLATFORM_LINUX
         cpu_set_t mask;
         if (!fill_cpu_set(cpus, mask))
             return false;
-        return pthread_setaffinity_np(reinterpret_cast<pthread_t>(_id), sizeof(mask), &mask) == 0;
+        return pthread_setaffinity_np(reinterpret_cast<pthread_t>(static_cast<uintptr_t>(_id)), sizeof(mask), &mask) == 0;
+    #elif PLATFORM_FREEBSD
+        cpuset_t mask;
+        if (!fill_cpu_set(cpus, mask))
+            return false;
+        return pthread_setaffinity_np(reinterpret_cast<pthread_t>(static_cast<uintptr_t>(_id)), sizeof(mask), &mask) == 0;
+    #elif PLATFORM_NETBSD
+        cpuset_t* mask = cpuset_create();
+        if (!mask)
+            return false;
+        bool any = false;
+        for (uint32_t cpu : cpus) {
+            if (cpuset_set(static_cast<cpuid_t>(cpu), mask) == 0)
+                any = true;
+        }
+        const int rc = any ? pthread_setaffinity_np(reinterpret_cast<pthread_t>(static_cast<uintptr_t>(_id)), cpuset_size(mask), mask) : -1;
+        cpuset_destroy(mask);
+        return rc == 0;
+    #else
+        (void)cpus;
+        return false;
+    #endif
     }
 
     std::vector<uint32_t> thread::get_affinity() const {
-        interrupt_unsafe_region region;
+        fast_task::detail::internal_interrupt_unsafe_region region;
         if (!_thread)
             return {};
+    #if PLATFORM_LINUX
         cpu_set_t mask;
         CPU_ZERO(&mask);
-        if (pthread_getaffinity_np(reinterpret_cast<pthread_t>(_id), sizeof(mask), &mask) != 0)
+        if (pthread_getaffinity_np(reinterpret_cast<pthread_t>(static_cast<uintptr_t>(_id)), sizeof(mask), &mask) != 0)
             return {};
         return cpu_set_to_vector(mask);
+    #elif PLATFORM_FREEBSD
+        cpuset_t mask;
+        CPU_ZERO(&mask);
+        if (pthread_getaffinity_np(reinterpret_cast<pthread_t>(static_cast<uintptr_t>(_id)), sizeof(mask), &mask) != 0)
+            return {};
+        return cpu_set_to_vector(mask);
+    #else
+        return {};
+    #endif
     }
 
     namespace this_thread {
         thread::id get_id() noexcept {
-            interrupt_unsafe_region region;
-            return thread::id(pthread_self());
+            fast_task::detail::internal_interrupt_unsafe_region region;
+            return thread::id(reinterpret_cast<uintptr_t>(pthread_self()));
         }
 
         bool set_affinity(std::span<const uint32_t> cpus) {
-            interrupt_unsafe_region region;
+            fast_task::detail::internal_interrupt_unsafe_region region;
             if (cpus.empty())
                 return false;
+    #if PLATFORM_LINUX
             cpu_set_t mask;
             if (!fill_cpu_set(cpus, mask))
                 return false;
             return pthread_setaffinity_np(pthread_self(), sizeof(mask), &mask) == 0;
+    #elif PLATFORM_FREEBSD
+            cpuset_t mask;
+            if (!fill_cpu_set(cpus, mask))
+                return false;
+            return pthread_setaffinity_np(pthread_self(), sizeof(mask), &mask) == 0;
+    #elif PLATFORM_NETBSD
+            cpuset_t* mask = cpuset_create();
+            if (!mask)
+                return false;
+            bool any = false;
+            for (uint32_t cpu : cpus) {
+                if (cpuset_set(static_cast<cpuid_t>(cpu), mask) == 0)
+                    any = true;
+            }
+            const int rc = any ? pthread_setaffinity_np(pthread_self(), cpuset_size(mask), mask) : -1;
+            cpuset_destroy(mask);
+            return rc == 0;
+    #else
+            (void)cpus;
+            return false;
+    #endif
         }
 
         std::vector<uint32_t> get_affinity() {
-            interrupt_unsafe_region region;
+            fast_task::detail::internal_interrupt_unsafe_region region;
+    #if PLATFORM_LINUX
             cpu_set_t mask;
             CPU_ZERO(&mask);
             if (pthread_getaffinity_np(pthread_self(), sizeof(mask), &mask) != 0)
                 return {};
             return cpu_set_to_vector(mask);
+    #elif PLATFORM_FREEBSD
+            cpuset_t mask;
+            CPU_ZERO(&mask);
+            if (pthread_getaffinity_np(pthread_self(), sizeof(mask), &mask) != 0)
+                return {};
+            return cpu_set_to_vector(mask);
+    #else
+            return {};
+    #endif
         }
 
         void yield() noexcept {
-            interrupt_unsafe_region region;
+            fast_task::detail::internal_interrupt_unsafe_region region;
             sched_yield();
         }
 
         void sleep_for(std::chrono::milliseconds ms) {
             if (ms.count() <= 0)
                 return;
-            interrupt_unsafe_region region;
+            fast_task::detail::internal_interrupt_unsafe_region region;
             sleep_until(fast_task::deadline_after(ms));
         }
 
         void sleep_until(fast_task::time_point time) {
             if (fast_task::is_no_deadline(time))
                 return;
-            interrupt_unsafe_region region;
+            fast_task::detail::internal_interrupt_unsafe_region region;
             while (true) {
                 const auto now = fast_task::clock::now();
                 if (now >= time)

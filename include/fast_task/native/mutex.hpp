@@ -94,6 +94,10 @@ namespace fast_task::native {
         void* _cond;
         mutex _mutex;
         unsigned int locked = 0;
+#elif defined(__APPLE__)
+        pthread_mutex_t* _mutex;
+        pthread_cond_t* _cond;
+        bool _locked = false;
 #else
         pthread_mutex_t* _mutex;
 #endif

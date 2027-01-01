@@ -14,13 +14,14 @@
 namespace fast_task {
     void refresh_dormant_sharing() noexcept {
         bool enabled = false;
-        for (uint16_t i = 0; i < pool_table_size; ++i) {
-            auto pool = acquire_pool_ref(static_cast<uint8_t>(i));
+        glob.pools.for_each_active_pool([&enabled](uint8_t i) noexcept {
+            auto pool = acquire_pool_ref(i);
             if (pool && pool->config.allow_dormant_sharing && !pool->closing) {
                 enabled = true;
-                break;
+                return true;
             }
-        }
+            return false;
+        });
         glob.pools.dormant_sharing_enabled.store(enabled, std::memory_order_release);
         fast_task::lock_guard guard(glob.pools.dormant_broker.lock);
         if (!scheduler_stopping())
@@ -83,31 +84,36 @@ namespace fast_task {
             if (cur_active == 0 ||
                 static_cast<uint32_t>(cur_active) + borrower.threads.dormant() + borrower.threads.pending() + borrower.threads.borrowed_in() >= borrower.threads.max_limit())
                 return false;
-            for (uint16_t i = 0; i < pool_table_size; ++i) {
-                auto candidate = acquire_pool_ref(static_cast<uint8_t>(i));
+            bool aborted = false;
+            glob.pools.for_each_active_pool([&](uint8_t i) noexcept {
+                auto candidate = acquire_pool_ref(i);
                 if (!candidate || candidate.get() == &borrower)
-                    continue;
+                    return false;
                 if (!candidate->config.allow_dormant_sharing || candidate->config.hooks.worker_body != nullptr)
-                    continue;
+                    return false;
                 if (!candidate->config.affinity.cpus.empty())
-                    continue;
+                    return false;
                 auto& lrt = candidate->runtime;
                 if (candidate->closing || lrt.stop_requested.load(std::memory_order_relaxed) ||
                     lrt.paused.load(std::memory_order_relaxed))
-                    continue;
+                    return false;
                 const uint16_t dormant = candidate->threads.dormant();
                 if (dormant <= candidate->threads.borrowed_out())
-                    continue;
-                if (static_cast<uint32_t>(candidate->threads.active()) + dormant <= 1)
-                    continue;
-                if (!glob.pools.dormant_broker.try_push(candidate.get(), &borrower))
                     return false;
+                if (static_cast<uint32_t>(candidate->threads.active()) + dormant <= 1)
+                    return false;
+                if (!glob.pools.dormant_broker.try_push(candidate.get(), &borrower)) {
+                    aborted = true;
+                    return true;
+                }
                 candidate->threads.lend();
                 borrower.threads.accept_lease();
                 glob.pools.dormant_broker.outstanding += 1;
                 lender = std::move(candidate);
-                break;
-            }
+                return true;
+            });
+            if (aborted)
+                return false;
         }
         if (!lender)
             return false;
@@ -162,9 +168,10 @@ namespace fast_task {
                 broker.outstanding = broker.outstanding > broker.grant_count ? broker.outstanding - broker.grant_count : 0;
             broker.grant_count = 0;
         }
-        for (uint16_t i = 0; i < pool_table_size; ++i) {
-            if (auto pool = acquire_pool_ref(static_cast<uint8_t>(i)))
+        glob.pools.for_each_active_pool([](uint8_t i) noexcept {
+            if (auto pool = acquire_pool_ref(i))
                 pool->dormant_event.notify_all();
-        }
+            return false;
+        });
     }
 }

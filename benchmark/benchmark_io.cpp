@@ -712,3 +712,90 @@ BENCHMARK_IO(io_file_multiworker_enter_read_batch, io_multi_scales, prepare_for_
     (void)sink;
     fh.close();
 }
+
+#if !defined(_WIN32) && defined(FT_BENCH_HAS_LIBURING)
+    #include <liburing.h>
+    #undef BLOCK_SIZE
+
+namespace {
+    struct bench_uring_fixed_env {
+        int fd = -1;
+        io_uring ring{};
+        int sfd = -1;
+        unsigned sqe_flags = 0;
+        bool registered = false;
+        bool ok = false;
+        std::vector<uint8_t> buf;
+
+        bench_uring_fixed_env(const fs::path& path, uint32_t fixed_file_slots) : buf(bench_block_size) {
+            fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+            if (fd < 0)
+                return;
+            if (io_uring_queue_init(64, &ring, 0) < 0) {
+                ::close(fd);
+                fd = -1;
+                return;
+            }
+            sfd = fd;
+            if (fixed_file_slots > 0 && static_cast<uint32_t>(fd) < fixed_file_slots) {
+                if (io_uring_register_files_sparse(&ring, fixed_file_slots) == 0 &&
+                    io_uring_register_files_update(&ring, static_cast<unsigned>(fd), &fd, 1) == 1) {
+                    sfd = fd;
+                    sqe_flags = IOSQE_FIXED_FILE;
+                    registered = true;
+                }
+            }
+            ok = true;
+        }
+
+        ~bench_uring_fixed_env() {
+            if (!ok)
+                return;
+            if (registered)
+                io_uring_unregister_files(&ring);
+            io_uring_queue_exit(&ring);
+            ::close(fd);
+        }
+    };
+
+    struct bench_uring_fixed_0_env : bench_uring_fixed_env {
+        explicit bench_uring_fixed_0_env(size_t) : bench_uring_fixed_env(prepare_for_read(), 0) {}
+    };
+
+    struct bench_uring_fixed_1024_env : bench_uring_fixed_env {
+        explicit bench_uring_fixed_1024_env(size_t) : bench_uring_fixed_env(prepare_for_read(), 1024) {}
+    };
+
+    void bench_uring_fixed_files_run(bench_uring_fixed_env& e, uint64_t scale) {
+        if (!e.ok)
+            return;
+        volatile uint64_t sum = 0;
+        for (uint64_t i = 0; i < scale; ++i) {
+            const uint64_t off = (i % bench_blocks) * bench_block_size;
+            io_uring_sqe* sqe = io_uring_get_sqe(&e.ring);
+            if (!sqe)
+                break;
+            io_uring_prep_read(sqe, e.sfd, e.buf.data(), bench_block_size, off);
+            if (e.sqe_flags)
+                sqe->flags |= e.sqe_flags;
+            io_uring_cqe* cqe = nullptr;
+            if (io_uring_submit_and_wait(&e.ring, 1) < 0)
+                break;
+            if (io_uring_peek_cqe(&e.ring, &cqe) == 0 && cqe) {
+                if (cqe->res > 0)
+                    sum += static_cast<uint64_t>(cqe->res);
+                io_uring_cqe_seen(&e.ring, cqe);
+            }
+        }
+        (void)sum;
+    }
+}
+
+BENCHMARK_CUSTOM(io_uring_fixed_files_0, io_rw_scales, bench_uring_fixed_0_env) {
+    bench_uring_fixed_files_run(item, scale);
+}
+
+BENCHMARK_CUSTOM(io_uring_fixed_files_1024, io_rw_scales, bench_uring_fixed_1024_env) {
+    bench_uring_fixed_files_run(item, scale);
+}
+#endif

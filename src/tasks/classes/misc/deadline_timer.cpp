@@ -1,17 +1,22 @@
+// Copyright Danyil Melnytskyi 2024-Present
+//
+// Distributed under the Boost Software License, Version 1.0.
+// (See accompanying file LICENSE or copy at
+// http://www.boost.org/LICENSE_1_0.txt)
 
-#include <list>
-#include <unordered_set>
+#include <algorithm>
+#include <vector>
 
 #include <fast_task/futex.hpp>
-#include <tasks/core/task_object.hpp>
 #include <fast_task/interrupt.hpp>
 #include <fast_task/task.hpp>
-#include <tasks/core/execution/executors_local.hpp>
 #include <tasks/core/execution/task_access.hpp>
-#include <tasks/core/pool/router.hpp>
 #include <tasks/core/notify/driver.hpp>
+#include <tasks/core/pool/router.hpp>
 #include <tasks/core/runtime/debug_objects.hpp>
 #include <tasks/core/runtime/runtime.hpp>
+#include <tasks/core/task_object.hpp>
+#include <tasks/util/hashed_timing_wheel.hpp>
 
 namespace fast_task {
     namespace {
@@ -37,9 +42,81 @@ namespace fast_task {
                     return futex::check_result::park;
             }
         }
+
+        bool try_mark_task_awaked(task_object& td, uint16_t expected_ac, bool has_expected_ac) noexcept {
+            uint64_t cur = td.control.load(std::memory_order_acquire);
+            for (;;) {
+                if (td.is_ended() ||
+                    (cur & static_cast<uint64_t>(task_object::state_f::time_end | task_object::state_f::awaked)) != 0)
+                    return false;
+                if (has_expected_ac && task_object::extract_awake_check(cur) != expected_ac)
+                    return false;
+                const uint64_t next = cur | static_cast<uint64_t>(task_object::state_f::awaked);
+                if (td.control.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire))
+                    return true;
+            }
+        }
     }
 
     struct deadline_timer::handle {
+        enum class entry_kind : uint8_t {
+            task_start,
+            callback,
+            sleep_waiter,
+        };
+
+        struct waiter_entry {
+            waiter_entry* prev = nullptr;
+            waiter_entry* next = nullptr;
+            entry_kind kind = entry_kind::task_start;
+            bool linked = false;
+        };
+
+        struct task_entry final : waiter_entry {
+            task target;
+            explicit task_entry(task t) noexcept : target(std::move(t)) {
+                kind = entry_kind::task_start;
+            }
+        };
+
+        struct cb_entry final : waiter_entry {
+            std::function<void(status)> cb;
+            explicit cb_entry(std::function<void(status)>&& f) noexcept : cb(std::move(f)) {
+                kind = entry_kind::callback;
+            }
+        };
+
+        struct sleep_entry final : waiter_entry {
+            handle* owner = nullptr;
+            task waiter;
+            uint16_t awake_check = 0;
+
+            sleep_entry() noexcept {
+                kind = entry_kind::sleep_waiter;
+            }
+
+            ~sleep_entry() noexcept {
+                if (!owner)
+                    return;
+                {
+                    fast_task::lock_guard<native::spin_lock> lock(owner->no_race);
+                    if (linked)
+                        owner->unlink_locked(this);
+                }
+                owner->release();
+                owner = nullptr;
+            }
+        };
+
+        static_assert(sizeof(sleep_entry) <= sizeof(enter_state::data),
+                      "deadline_timer sleep_entry must fit in enter_state::data");
+
+        struct wheel_ticket {
+            timer_node node{};
+            handle* owner = nullptr;
+            uint64_t epoch = 0;
+        };
+
         std::atomic_size_t usage_count{1};
         native::spin_lock no_race;
         std::atomic<uint64_t> wait_seq{0};
@@ -47,71 +124,167 @@ namespace fast_task {
         uint64_t wait_epoch = 0;
         uint64_t pending_single_cancels = 0;
         fast_task::time_point time_point{};
-        std::unordered_set<size_t> canceled_tasks;
-        struct scheduled_entry {
-            size_t id = 0;
-            task timer_task;
-            bool cancel_via_notify = false;
-        };
-        std::list<scheduled_entry> scheduled_tasks;
-        std::list<task> sleeping_tasks;
+        wheel_ticket* active_ticket = nullptr;
+        waiter_entry* head = nullptr;
+        waiter_entry* tail = nullptr;
+        size_t entry_count = 0;
+        std::vector<size_t> canceled_sleep_ids;
         bool shutdown = false;
 
         static handle* create() {
             return new handle{};
         }
 
-        handle* acquire() {
+        handle* acquire() noexcept {
             usage_count.fetch_add(1, std::memory_order_relaxed);
             return this;
         }
 
-        void release() {
-            if (usage_count.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        void release() noexcept {
+            if (usage_count.fetch_sub(1, std::memory_order_acq_rel) == 1)
                 delete this;
+        }
+
+        void push_back_locked(waiter_entry* e) noexcept {
+            e->prev = tail;
+            e->next = nullptr;
+            e->linked = true;
+            if (tail)
+                tail->next = e;
+            else
+                head = e;
+            tail = e;
+            ++entry_count;
+        }
+
+        void unlink_locked(waiter_entry* e) noexcept {
+            if (!e->linked)
+                return;
+            if (e->prev)
+                e->prev->next = e->next;
+            else
+                head = e->next;
+            if (e->next)
+                e->next->prev = e->prev;
+            else
+                tail = e->prev;
+            e->prev = nullptr;
+            e->next = nullptr;
+            e->linked = false;
+            --entry_count;
+        }
+
+        waiter_entry* pop_front_locked() noexcept {
+            waiter_entry* e = head;
+            if (e)
+                unlink_locked(e);
+            return e;
+        }
+
+        waiter_entry* drain_all_locked() noexcept {
+            waiter_entry* list = head;
+            for (waiter_entry* e = list; e; e = e->next)
+                e->linked = false;
+            head = nullptr;
+            tail = nullptr;
+            entry_count = 0;
+            return list;
+        }
+
+        void ensure_wheel_armed_locked(wheel_ticket*& out_new_ticket) {
+            out_new_ticket = nullptr;
+            if (active_ticket)
+                return;
+            auto* ticket = new wheel_ticket{};
+            ticket->owner = acquire();
+            ticket->epoch = wait_epoch;
+            active_ticket = ticket;
+            out_new_ticket = ticket;
+        }
+
+        static void cancel_ticket(wheel_ticket* ticket) noexcept {
+            if (!ticket)
+                return;
+            if (cancel_timer_node(ticket->node) == remove_result::removed) {
+                ticket->owner->release();
+                delete ticket;
             }
         }
-    };
 
-    template <class T>
-    struct FT_API_LOCAL holder {
-        T* res;
-
-        holder(T* res) : res(res ? res->acquire() : nullptr) {}
-
-        holder(const holder& copy) : res(copy.res ? copy.res->acquire() : nullptr) {}
-
-        holder(holder&& mov) : res(mov.res) {
-            mov.res = nullptr;
+        void arm_ticket(wheel_ticket* ticket, fast_task::time_point tp) noexcept {
+            if (!ticket)
+                return;
+            startTimeController();
+            const uint64_t tick = glob.timing.wheel.to_ticks(tp);
+            const timer_payload payload = timer_payload::make_callback(&on_wheel_fire, ticket);
+            if (!arm_timer_node(ticket->node, tick, payload, false)) {
+                {
+                    fast_task::lock_guard<native::spin_lock> lock(no_race);
+                    if (active_ticket == ticket)
+                        active_ticket = nullptr;
+                }
+                ticket->owner->release();
+                delete ticket;
+            }
         }
 
-        holder& operator=(holder&& mov) {
-            if (this == &mov)
-                return *this;
-            if (res)
-                res->release();
-            res = mov.res;
-            mov.res = nullptr;
-            return *this;
+        static void dispatch_entry(waiter_entry* e, status outcome) {
+            switch (e->kind) {
+            case entry_kind::task_start: {
+                auto* te = static_cast<task_entry*>(e);
+                if (outcome == status::timed_out && te->target)
+                    scheduler::start(te->target);
+                delete te;
+                break;
+            }
+            case entry_kind::callback: {
+                auto* ce = static_cast<cb_entry*>(e);
+                auto cb = std::move(ce->cb);
+                delete ce;
+                if (cb)
+                    cb(outcome);
+                break;
+            }
+            case entry_kind::sleep_waiter: {
+                auto* se = static_cast<sleep_entry*>(e);
+                if (se->waiter && try_mark_task_awaked(get_data(se->waiter), se->awake_check, true))
+                    transfer_task(task(se->waiter));
+                break;
+            }
+            }
         }
 
-        holder& operator=(const holder& copy) {
-            if (this == &copy)
-                return *this;
-            T* old = res;
-            res = copy.res ? copy.res->acquire() : nullptr;
-            if (old)
-                old->release();
-            return *this;
+        static void dispatch_list(waiter_entry* list, status outcome) {
+            while (list) {
+                waiter_entry* next = list->next;
+                list->prev = nullptr;
+                list->next = nullptr;
+                dispatch_entry(list, outcome);
+                list = next;
+            }
         }
 
-        ~holder() {
-            if (res)
-                res->release();
-        }
-
-        T* operator->() {
-            return res;
+        static void on_wheel_fire(void* raw) noexcept {
+            auto* ticket = static_cast<wheel_ticket*>(raw);
+            handle* h = ticket->owner;
+            waiter_entry* drained = nullptr;
+            bool is_shutdown = false;
+            {
+                fast_task::lock_guard<native::spin_lock> lock(h->no_race);
+                if (h->active_ticket == ticket && h->wait_epoch == ticket->epoch) {
+                    h->active_ticket = nullptr;
+                    is_shutdown = h->shutdown;
+                    drained = h->drain_all_locked();
+                }
+            }
+            if (drained) {
+                try {
+                    dispatch_list(drained, is_shutdown ? status::shutdown : status::timed_out);
+                } catch (...) {
+                }
+            }
+            h->release();
+            delete ticket;
         }
     };
 
@@ -127,7 +300,7 @@ namespace fast_task {
         expires_at(point);
     }
 
-    deadline_timer::deadline_timer(deadline_timer&& mov) : hh(std::move(mov.hh)) {
+    deadline_timer::deadline_timer(deadline_timer&& mov) : hh(mov.hh) {
         FT_DEBUG_ONLY(register_object(this));
         mov.hh = nullptr;
     }
@@ -136,7 +309,7 @@ namespace fast_task {
         FT_DEBUG_ONLY(unregister_object(this));
         if (hh) {
             {
-                fast_task::unique_lock<native::spin_lock> lock(hh->no_race);
+                fast_task::lock_guard<native::spin_lock> lock(hh->no_race);
                 hh->shutdown = true;
             }
             cancel();
@@ -148,236 +321,113 @@ namespace fast_task {
     size_t deadline_timer::cancel() {
         if (!hh)
             return 0;
-        std::list<task> to_wake;
-        std::list<task> to_cancel_notify;
+        handle::waiter_entry* drained = nullptr;
+        handle::wheel_ticket* old_ticket = nullptr;
         size_t res = 0;
         bool has_waiters = false;
+        status outcome = status::canceled;
         {
-            fast_task::unique_lock<native::spin_lock> lock(hh->no_race);
+            fast_task::lock_guard<native::spin_lock> lock(hh->no_race);
             if (!(hh->shutdown || hh->time_point > fast_task::clock::now()))
                 return 0;
-            res = hh->scheduled_tasks.size() + hh->sleeping_tasks.size() + hh->waiting_count.load(std::memory_order_acquire);
-            // cancel async_wait registrations
-            for (auto& e : hh->scheduled_tasks) {
-                hh->canceled_tasks.insert(e.id);
-                if (e.cancel_via_notify)
-                    to_cancel_notify.push_back(std::move(e.timer_task));
-                else
-                    to_wake.push_back(std::move(e.timer_task));
+            outcome = hh->shutdown ? status::shutdown : status::canceled;
+            res = hh->entry_count + hh->waiting_count.load(std::memory_order_acquire);
+            drained = hh->drain_all_locked();
+            for (handle::waiter_entry* e = drained; e; e = e->next) {
+                if (e->kind == handle::entry_kind::sleep_waiter)
+                    hh->canceled_sleep_ids.push_back(static_cast<handle::sleep_entry*>(e)->waiter.get_id());
             }
-            hh->scheduled_tasks.clear();
-            // collect sleeping tasks to wake outside spinlock
-            for (auto& t : hh->sleeping_tasks) {
-                hh->canceled_tasks.insert(t.get_id());
-                to_wake.push_back(std::move(t));
-            }
-            hh->sleeping_tasks.clear();
-            // wake up tasks and native threads sleeping in wait()
+            old_ticket = hh->active_ticket;
+            hh->active_ticket = nullptr;
             ++hh->wait_epoch;
             hh->pending_single_cancels = 0;
             const uint64_t prev = hh->wait_seq.fetch_add(DT_SEQ_INC, std::memory_order_seq_cst);
             has_waiters = (prev & DT_WAITER_BIT) != 0;
         }
+        handle::cancel_ticket(old_ticket);
         if (has_waiters)
             futex::wake_on_address_with(&hh->wait_seq, &dt_release_waiter_bit, SIZE_MAX);
-        for (auto& t : to_cancel_notify)
-            t.notify_cancel();
-        for (auto& t : to_wake) {
-            cancel_and_free_task_timer(get_data(t));
-            bool should_transfer = false;
-            {
-                auto& td = get_data(t);
-                uint64_t cur = td.control.load(std::memory_order_acquire);
-                for (;;) {
-                    if (td.is_ended() ||
-                        (cur & static_cast<uint64_t>(task_object::state_f::time_end | task_object::state_f::awaked)) != 0) {
-                        should_transfer = false;
-                        break;
-                    }
-                    const uint64_t next = cur | static_cast<uint64_t>(task_object::state_f::awaked);
-                    if (td.control.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                        should_transfer = true;
-                        break;
-                    }
-                }
-            }
-            if (should_transfer)
-                transfer_task(std::move(t));
-        }
+        handle::dispatch_list(drained, outcome);
         return res;
     }
 
     bool deadline_timer::cancel_one() {
         if (!hh)
             return false;
-        task wake_task;
-        task cancel_notify_task;
+        handle::waiter_entry* one = nullptr;
         bool wake_futex = false;
         bool return_true = false;
+        status outcome = status::canceled;
         {
-            fast_task::unique_lock<native::spin_lock> lock(hh->no_race);
+            fast_task::lock_guard<native::spin_lock> lock(hh->no_race);
             if (hh->shutdown || hh->time_point > fast_task::clock::now()) {
+                outcome = hh->shutdown ? status::shutdown : status::canceled;
                 const size_t waiters = hh->waiting_count.load(std::memory_order_acquire);
                 if (waiters > hh->pending_single_cancels) {
                     ++hh->pending_single_cancels;
                     const uint64_t prev = hh->wait_seq.fetch_add(DT_SEQ_INC, std::memory_order_seq_cst);
                     wake_futex = (prev & DT_WAITER_BIT) != 0;
                     return_true = true;
-                } else {
-                    while (!hh->sleeping_tasks.empty()) {
-                        auto t = std::move(hh->sleeping_tasks.front());
-                        hh->sleeping_tasks.pop_front();
-                        hh->canceled_tasks.insert(t.get_id());
-                        bool should_transfer = false;
-                        {
-                            auto& td = get_data(t);
-                            uint64_t cur = td.control.load(std::memory_order_acquire);
-                            for (;;) {
-                                if ((cur & static_cast<uint64_t>(task_object::state_f::time_end | task_object::state_f::awaked)) != 0) {
-                                    should_transfer = false;
-                                    break;
-                                }
-                                const uint64_t next = cur | static_cast<uint64_t>(task_object::state_f::awaked);
-                                if (td.control.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                                    should_transfer = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if (should_transfer) {
-                            wake_task = std::move(t);
-                            return_true = true;
-                            break;
-                        }
-                    }
-                    if (!return_true && !hh->scheduled_tasks.empty()) {
-                        auto e = std::move(hh->scheduled_tasks.front());
-                        hh->scheduled_tasks.pop_front();
-                        hh->canceled_tasks.insert(e.id);
-                        if (e.cancel_via_notify) {
-                            cancel_notify_task = std::move(e.timer_task);
-                            return_true = true;
-                        } else {
-                            auto& td = get_data(e.timer_task);
-                            uint64_t cur = td.control.load(std::memory_order_acquire);
-                            for (;;) {
-                                if (td.is_ended() ||
-                                    (cur & static_cast<uint64_t>(task_object::state_f::time_end | task_object::state_f::awaked)) != 0)
-                                    break;
-                                const uint64_t next = cur | static_cast<uint64_t>(task_object::state_f::awaked);
-                                if (td.control.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                                    wake_task = std::move(e.timer_task);
-                                    break;
-                                }
-                            }
-                            return_true = true;
-                        }
-                    }
+                } else if (handle::waiter_entry* e = hh->pop_front_locked()) {
+                    if (e->kind == handle::entry_kind::sleep_waiter)
+                        hh->canceled_sleep_ids.push_back(static_cast<handle::sleep_entry*>(e)->waiter.get_id());
+                    one = e;
+                    return_true = true;
                 }
             }
         }
         if (wake_futex)
             futex::wake_on_address_with(&hh->wait_seq, &dt_release_waiter_bit, 1);
-        if (cancel_notify_task)
-            cancel_notify_task.notify_cancel();
-        if (wake_task) {
-            cancel_and_free_task_timer(get_data(wake_task));
-            transfer_task(std::move(wake_task));
-        }
+        if (one)
+            handle::dispatch_entry(one, outcome);
         return return_true;
     }
 
     void deadline_timer::async_wait(const task& t) {
         if (!hh)
             return;
-        fast_task::unique_lock<native::spin_lock> lock(hh->no_race);
-        if (hh->shutdown)
-            return;
-        if (hh->time_point <= fast_task::clock::now()) {
-            lock.unlock();
-            scheduler::start(t);
-        } else {
-            auto timeout_time = hh->time_point;
-            auto timer_task = task::create([hh = holder(hh), t, timeout_time]() mutable {
-                bool should_start = false;
-                {
-                    fast_task::unique_lock<native::spin_lock> lock(hh->no_race);
-                    auto& st = hh->scheduled_tasks;
-                    auto sit = std::find_if(st.begin(), st.end(), [&](const handle::scheduled_entry& e) {
-                        return e.id == t.get_id();
-                    });
-                    if (sit != st.end())
-                        st.erase(sit);
-                    auto& ct = hh->canceled_tasks;
-                    auto cit = ct.find(t.get_id());
-                    if (cit == ct.end()) {
-                        if (!hh->shutdown && hh->time_point == timeout_time)
-                            should_start = true;
-                    } else
-                        ct.erase(cit);
-                }
-                if (should_start)
-                    scheduler::start(t);
-            });
-            hh->scheduled_tasks.push_back(handle::scheduled_entry{t.get_id(), timer_task, true});
-            lock.unlock();
-            scheduler::schedule_until(std::move(timer_task), timeout_time);
+        handle::wheel_ticket* new_ticket = nullptr;
+        fast_task::time_point tp{};
+        {
+            fast_task::unique_lock<native::spin_lock> lock(hh->no_race);
+            if (hh->shutdown)
+                return;
+            tp = hh->time_point;
+            if (tp <= fast_task::clock::now()) {
+                lock.unlock();
+                scheduler::start(t);
+                return;
+            }
+            hh->push_back_locked(new handle::task_entry(t));
+            hh->ensure_wheel_armed_locked(new_ticket);
         }
+        hh->arm_ticket(new_ticket, tp);
     }
 
-    //true if got timeout
     void deadline_timer::async_wait(std::function<void(status)>&& callback) {
         if (!hh)
             return;
-        fast_task::unique_lock<native::spin_lock> lock(hh->no_race);
-        if (hh->shutdown) {
-            lock.unlock();
-            callback(status::shutdown);
-            return;
-        }
-        if (hh->time_point <= fast_task::clock::now()) {
-            lock.unlock();
-            callback(status::timed_out);
-            return;
-        }
-        auto timeout_time = hh->time_point;
-        auto scheduled = task::create([hh = holder(hh), callback = std::move(callback), timeout_time]() mutable {
-            status result = status::canceled;
-            {
-                fast_task::unique_lock<native::spin_lock> lock(hh->no_race);
-                auto curr_task = get_loc() ? get_loc()->curr_task : task{};
-                if (curr_task) {
-                    auto& st = hh->scheduled_tasks;
-                    auto sit = std::find_if(st.begin(), st.end(), [&](const handle::scheduled_entry& e) {
-                        return e.id == curr_task.get_id();
-                    });
-                    if (sit != st.end())
-                        st.erase(sit);
-                }
-                auto& ct = hh->canceled_tasks;
-                bool was_canceled = false;
-                if (curr_task) {
-                    auto cit = ct.find(curr_task.get_id());
-                    if (cit != ct.end()) {
-                        was_canceled = true;
-                        ct.erase(cit);
-                    }
-                }
-                if (hh->shutdown)
-                    result = status::shutdown;
-                else if (!was_canceled && hh->time_point == timeout_time)
-                    result = status::timed_out;
-                else
-                    result = status::canceled;
+        handle::wheel_ticket* new_ticket = nullptr;
+        fast_task::time_point tp{};
+        {
+            fast_task::unique_lock<native::spin_lock> lock(hh->no_race);
+            if (hh->shutdown) {
+                lock.unlock();
+                callback(status::shutdown);
+                return;
             }
-            callback(result);
-        });
-        hh->scheduled_tasks.push_back(handle::scheduled_entry{scheduled.get_id(), scheduled, false});
-        lock.unlock();
-        scheduler::schedule_until(std::move(scheduled), timeout_time);
+            tp = hh->time_point;
+            if (tp <= fast_task::clock::now()) {
+                lock.unlock();
+                callback(status::timed_out);
+                return;
+            }
+            hh->push_back_locked(new handle::cb_entry(std::move(callback)));
+            hh->ensure_wheel_armed_locked(new_ticket);
+        }
+        hh->arm_ticket(new_ticket, tp);
     }
 
-    //true if got timeout
     void deadline_timer::async_wait(const std::function<void(status)>& cc) {
         async_wait(std::function(cc));
     }
@@ -385,66 +435,45 @@ namespace fast_task {
     size_t deadline_timer::expires_at(fast_task::time_point point) {
         if (!hh)
             return 0;
-        std::list<task> to_wake;
-        std::list<task> to_cancel_notify;
+        handle::waiter_entry* drained = nullptr;
+        handle::wheel_ticket* old_ticket = nullptr;
         size_t count = 0;
         bool has_waiters = false;
+        status outcome = status::canceled;
         {
-            fast_task::unique_lock<native::spin_lock> lock(hh->no_race);
+            fast_task::lock_guard<native::spin_lock> lock(hh->no_race);
             hh->time_point = point;
-            hh->canceled_tasks.clear();
-            count = hh->scheduled_tasks.size() + hh->sleeping_tasks.size() + hh->waiting_count.load(std::memory_order_acquire);
-            for (auto& e : hh->scheduled_tasks) {
-                hh->canceled_tasks.insert(e.id);
-                if (e.cancel_via_notify)
-                    to_cancel_notify.push_back(std::move(e.timer_task));
-                else
-                    to_wake.push_back(std::move(e.timer_task));
+            hh->canceled_sleep_ids.clear();
+            outcome = hh->shutdown ? status::shutdown : status::canceled;
+            count = hh->entry_count + hh->waiting_count.load(std::memory_order_acquire);
+            drained = hh->drain_all_locked();
+            for (handle::waiter_entry* e = drained; e; e = e->next) {
+                if (e->kind == handle::entry_kind::sleep_waiter)
+                    hh->canceled_sleep_ids.push_back(static_cast<handle::sleep_entry*>(e)->waiter.get_id());
             }
-            hh->scheduled_tasks.clear();
-            for (auto& t : hh->sleeping_tasks) {
-                hh->canceled_tasks.insert(t.get_id());
-                to_wake.push_back(std::move(t));
-            }
-            hh->sleeping_tasks.clear();
+            old_ticket = hh->active_ticket;
+            hh->active_ticket = nullptr;
             ++hh->wait_epoch;
             hh->pending_single_cancels = 0;
             const uint64_t prev = hh->wait_seq.fetch_add(DT_SEQ_INC, std::memory_order_seq_cst);
             has_waiters = (prev & DT_WAITER_BIT) != 0;
         }
+        handle::cancel_ticket(old_ticket);
         if (has_waiters)
             futex::wake_on_address_with(&hh->wait_seq, &dt_release_waiter_bit, SIZE_MAX);
-        for (auto& t : to_cancel_notify)
-            t.notify_cancel();
-        for (auto& t : to_wake) {
-            cancel_and_free_task_timer(get_data(t));
-            bool should_transfer = false;
-            {
-                auto& td = get_data(t);
-                uint64_t cur = td.control.load(std::memory_order_acquire);
-                for (;;) {
-                    if (td.is_ended() ||
-                        (cur & static_cast<uint64_t>(task_object::state_f::time_end | task_object::state_f::awaked)) != 0) {
-                        should_transfer = false;
-                        break;
-                    }
-                    const uint64_t next = cur | static_cast<uint64_t>(task_object::state_f::awaked);
-                    if (td.control.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                        should_transfer = true;
-                        break;
-                    }
-                }
-            }
-            if (should_transfer)
-                transfer_task(std::move(t));
-        }
+        handle::dispatch_list(drained, outcome);
         return count;
     }
 
     deadline_timer::status deadline_timer::wait() {
         if (!hh)
             return status::shutdown;
-        holder h(hh);
+        handle* h = hh->acquire();
+        struct release_guard {
+            handle* ptr;
+            ~release_guard() noexcept { ptr->release(); }
+        } rguard{h};
+
         fast_task::unique_lock<native::spin_lock> lock(h->no_race);
         if (h->shutdown)
             return status::shutdown;
@@ -487,38 +516,46 @@ namespace fast_task {
     bool deadline_timer::timed_out() {
         if (!hh)
             return false;
-        fast_task::unique_lock<native::spin_lock> lock(hh->no_race);
+        fast_task::lock_guard<native::spin_lock> lock(hh->no_race);
         return hh->time_point <= fast_task::clock::now();
     }
 
-    bool deadline_timer::enter_wait(const task& task, enter_state&, fast_task::time_point& out_time) {
+    bool deadline_timer::enter_wait(const task& t, enter_state& st, fast_task::time_point& out_time) {
         if (!hh)
             return true;
-        fast_task::lock_guard<native::spin_lock> lock(hh->no_race);
-        out_time = hh->time_point;
-        if (hh->shutdown || hh->time_point <= fast_task::clock::now()) {
-            return true;
-        } else {
-            hh->sleeping_tasks.push_back(task);
-            fast_task::makeTimeWait_extern(task, hh->time_point);
-            return false;
+        handle::wheel_ticket* new_ticket = nullptr;
+        fast_task::time_point tp{};
+        {
+            fast_task::lock_guard<native::spin_lock> lock(hh->no_race);
+            tp = hh->time_point;
+            out_time = tp;
+            if (hh->shutdown || tp <= fast_task::clock::now())
+                return true;
+            auto& td = get_data(t);
+            td.reset_wait_flags();
+            auto* entry = st.template use<handle::sleep_entry>();
+            entry->owner = hh->acquire();
+            entry->waiter = t;
+            entry->awake_check = td.get_awake_check();
+            hh->push_back_locked(entry);
+            hh->ensure_wheel_armed_locked(new_ticket);
         }
+        hh->arm_ticket(new_ticket, tp);
+        return false;
     }
 
-    deadline_timer::status deadline_timer::get_status(const task& task, fast_task::time_point timeout_time) {
+    deadline_timer::status deadline_timer::get_status(const task& t, fast_task::time_point timeout_time) {
         if (!hh)
             return status::shutdown;
         fast_task::lock_guard<native::spin_lock> lock(hh->no_race);
-        auto& st = hh->sleeping_tasks;
-        auto sit = std::find(st.begin(), st.end(), task);
-        if (sit != st.end())
-            st.erase(sit);
-        auto& ct = hh->canceled_tasks;
-        auto cit = ct.find(task.get_id());
         bool was_canceled = false;
-        if (cit != ct.end()) {
+        const size_t tid = t.get_id();
+        auto& ids = hh->canceled_sleep_ids;
+        auto it = std::find(ids.begin(), ids.end(), tid);
+        if (it != ids.end()) {
             was_canceled = true;
-            ct.erase(cit);
+            *it = ids.back();
+            ids.pop_back();
         }
         if (hh->shutdown)
             return status::shutdown;

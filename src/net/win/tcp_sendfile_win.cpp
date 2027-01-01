@@ -12,6 +12,11 @@
 
 #include <fast_task/file.hpp>
 
+namespace fast_task::file::internal {
+    bool file_pin_for_sendfile_win(const file_handle& fh, void*& out_state, void*& out_handle) noexcept;
+    void file_unpin_for_sendfile_win(void* state) noexcept;
+}
+
 namespace fast_task::net {
     namespace {
         HANDLE open_sendfile_utf8(const char* file_path, size_t file_path_len, int& out_err) noexcept {
@@ -50,6 +55,7 @@ namespace fast_task::net {
 
     struct FT_API_LOCAL transmit_file_state : public native_state {
         HANDLE file_handle = INVALID_HANDLE_VALUE;
+        void* pinned_file_state = nullptr;
         bool close_file_on_complete = false;
 
         void close_owned_file() noexcept {
@@ -57,6 +63,12 @@ namespace fast_task::net {
                 ::CloseHandle(file_handle);
                 file_handle = INVALID_HANDLE_VALUE;
                 close_file_on_complete = false;
+            }
+            if (pinned_file_state) {
+                void* ps = pinned_file_state;
+                pinned_file_state = nullptr;
+                file_handle = INVALID_HANDLE_VALUE;
+                fast_task::file::internal::file_unpin_for_sendfile_win(ps);
             }
         }
 
@@ -89,6 +101,7 @@ namespace fast_task::net {
         uint32_t data_len,
         uint64_t offset,
         uint32_t chunks_size,
+        fast_task::time_point dl,
         InitSourceFn&& init_source
     ) {
         if constexpr (std::is_same_v<StateT, transmit_filev_state>) {
@@ -139,7 +152,7 @@ namespace fast_task::net {
             tfb_ptr = (ns.tfb.HeadLength || ns.tfb.TailLength) ? &ns.tfb : nullptr;
         }
 
-        if (!arm_win_net_deadline(ns, 0)) {
+        if (!arm_win_net_deadline(ns, dl, 0)) {
             ns.close_owned_file();
             bytes_sent = -1;
             return true;
@@ -193,32 +206,33 @@ namespace fast_task::net {
     }
 
     static bool init_handle_source(transmit_file_state& ns, fast_task::file::file_handle& fh, int& err) noexcept {
-        ns.file_handle = static_cast<HANDLE>(fh.internal_get_handle());
         ns.close_file_on_complete = false;
-        if (ns.file_handle == INVALID_HANDLE_VALUE || ns.file_handle == nullptr) {
+        void* raw_h = nullptr;
+        if (!fast_task::file::internal::file_pin_for_sendfile_win(fh, ns.pinned_file_state, raw_h)) {
             err = WSAEBADF;
             return false;
         }
+        ns.file_handle = static_cast<HANDLE>(raw_h);
         return true;
     }
 
-    bool tcp_socket::enter_send_file(const task& t, opaque_network_state& state, int32_t& bytes_sent, const char* file_path, size_t file_path_len, uint32_t data_len, uint64_t offset, uint32_t chunks_size) {
-        return enter_transmit_file_impl<transmit_file_state>(handle.get(), t, state, bytes_sent, {}, {}, data_len, offset, chunks_size,
+    bool tcp_socket::enter_send_file(const task& t, opaque_network_state& state, int32_t& bytes_sent, const char* file_path, size_t file_path_len, uint32_t data_len, uint64_t offset, uint32_t chunks_size, fast_task::time_point deadline) {
+        return enter_transmit_file_impl<transmit_file_state>(handle.get(), t, state, bytes_sent, {}, {}, data_len, offset, chunks_size, deadline,
             [&](transmit_file_state& ns, int& err) { return init_path_source(ns, file_path, file_path_len, err); });
     }
 
-    bool tcp_socket::enter_send_file(const task& t, opaque_network_state& state, int32_t& bytes_sent, class fast_task::file::file_handle& file_path, uint32_t data_len, uint64_t offset, uint32_t chunks_size) {
-        return enter_transmit_file_impl<transmit_file_state>(handle.get(), t, state, bytes_sent, {}, {}, data_len, offset, chunks_size,
+    bool tcp_socket::enter_send_file(const task& t, opaque_network_state& state, int32_t& bytes_sent, class fast_task::file::file_handle& file_path, uint32_t data_len, uint64_t offset, uint32_t chunks_size, fast_task::time_point deadline) {
+        return enter_transmit_file_impl<transmit_file_state>(handle.get(), t, state, bytes_sent, {}, {}, data_len, offset, chunks_size, deadline,
             [&](transmit_file_state& ns, int& err) { return init_handle_source(ns, file_path, err); });
     }
 
-    bool tcp_socket::enter_sendv_file(const task& t, opaque_network_state& state, int32_t& bytes_sent, const std::span<const uint8_t> prefix, const std::span<const uint8_t> postfix, const char* file_path, size_t file_path_len, uint32_t data_len, uint64_t offset, uint32_t chunks_size) {
-        return enter_transmit_file_impl<transmit_filev_state>(handle.get(), t, state, bytes_sent, prefix, postfix, data_len, offset, chunks_size,
+    bool tcp_socket::enter_sendv_file(const task& t, opaque_network_state& state, int32_t& bytes_sent, const std::span<const uint8_t> prefix, const std::span<const uint8_t> postfix, const char* file_path, size_t file_path_len, uint32_t data_len, uint64_t offset, uint32_t chunks_size, fast_task::time_point deadline) {
+        return enter_transmit_file_impl<transmit_filev_state>(handle.get(), t, state, bytes_sent, prefix, postfix, data_len, offset, chunks_size, deadline,
             [&](transmit_filev_state& ns, int& err) { return init_path_source(ns, file_path, file_path_len, err); });
     }
 
-    bool tcp_socket::enter_sendv_file(const task& t, opaque_network_state& state, int32_t& bytes_sent, const std::span<const uint8_t> prefix, const std::span<const uint8_t> postfix, class fast_task::file::file_handle& file_path, uint32_t data_len, uint64_t offset, uint32_t chunks_size) {
-        return enter_transmit_file_impl<transmit_filev_state>(handle.get(), t, state, bytes_sent, prefix, postfix, data_len, offset, chunks_size,
+    bool tcp_socket::enter_sendv_file(const task& t, opaque_network_state& state, int32_t& bytes_sent, const std::span<const uint8_t> prefix, const std::span<const uint8_t> postfix, class fast_task::file::file_handle& file_path, uint32_t data_len, uint64_t offset, uint32_t chunks_size, fast_task::time_point deadline) {
+        return enter_transmit_file_impl<transmit_filev_state>(handle.get(), t, state, bytes_sent, prefix, postfix, data_len, offset, chunks_size, deadline,
             [&](transmit_filev_state& ns, int& err) { return init_handle_source(ns, file_path, err); });
     }
 }

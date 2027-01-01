@@ -33,7 +33,8 @@ namespace fast_task {
     // Fast path uses zero atomic RMWs (load/store with cached remote indices).
     // Slow path (empty/full) parks via fast_task::futex and supports enter_* & foreign coroutines.
     template <class T>
-    class spsc_channel {
+    class spsc_channel : public detail::bounded_channel_sync_ops<spsc_channel<T>, T> {
+        friend class detail::bounded_channel_sync_ops<spsc_channel<T>, T>;
         struct alignas(alignof(T) > 64 ? alignof(T) : 64) slot_t {
             alignas(T) std::byte storage[sizeof(T)];
 
@@ -65,7 +66,9 @@ namespace fast_task {
         }
 
         bool has_space() const noexcept {
-            return (head_.load(std::memory_order_seq_cst) - tail_.load(std::memory_order_seq_cst)) < capacity_;
+            const size_t h = head_.load(std::memory_order_seq_cst);
+            const size_t t = tail_.load(std::memory_order_seq_cst);
+            return h >= t && (h - t) < capacity_;
         }
 
         static futex::check_result check_recv_ready(void* addr, void* user_data) noexcept {
@@ -174,45 +177,6 @@ namespace fast_task {
             return try_emplace(std::move(value));
         }
 
-        bool send(const T& value) {
-            if (try_send(value))
-                return true;
-            while (!is_closed()) {
-                futex::wait_on_address(&send_futex_.bits, &check_send_ready, this);
-                if (try_send(value))
-                    return true;
-            }
-            return false;
-        }
-
-        bool send(T&& value) {
-            if (try_send(std::move(value)))
-                return true;
-            while (!is_closed()) {
-                futex::wait_on_address(&send_futex_.bits, &check_send_ready, this);
-                if (try_send(std::move(value)))
-                    return true;
-            }
-            return false;
-        }
-
-        bool send_until(T value, fast_task::time_point time_point) {
-            if (try_send(std::move(value)))
-                return true;
-            while (!is_closed()) {
-                if (!futex::wait_on_address_until(&send_futex_.bits, &check_send_ready, time_point, this))
-                    return try_send(std::move(value));
-                if (try_send(std::move(value)))
-                    return true;
-            }
-            return false;
-        }
-
-        template <class Rep, class Period>
-        bool send_for(T value, const std::chrono::duration<Rep, Period>& duration) {
-            return send_until(std::move(value), fast_task::deadline_after(duration));
-        }
-
         std::optional<T> try_recv() {
             const size_t t = tail_.load(std::memory_order_relaxed);
             if (t == cached_head_) {
@@ -227,40 +191,6 @@ namespace fast_task {
             std::atomic_thread_fence(std::memory_order_seq_cst);
             wake_sender();
             return res;
-        }
-
-        std::optional<T> recv() {
-            if (auto v = try_recv())
-                return v;
-            for (;;) {
-                if (is_closed())
-                    return try_recv();
-                futex::wait_on_address(&recv_futex_.bits, &check_recv_ready, this);
-                if (auto v = try_recv())
-                    return v;
-                if (is_closed())
-                    return try_recv();
-            }
-        }
-
-        std::optional<T> recv_until(fast_task::time_point time_point) {
-            if (auto v = try_recv())
-                return v;
-            for (;;) {
-                if (is_closed())
-                    return try_recv();
-                if (!futex::wait_on_address_until(&recv_futex_.bits, &check_recv_ready, time_point, this))
-                    return try_recv();
-                if (auto v = try_recv())
-                    return v;
-                if (is_closed())
-                    return try_recv();
-            }
-        }
-
-        template <class Rep, class Period>
-        std::optional<T> recv_for(const std::chrono::duration<Rep, Period>& duration) {
-            return recv_until(fast_task::deadline_after(duration));
         }
 
         bool enter_send(const task& t, enter_state& state) {

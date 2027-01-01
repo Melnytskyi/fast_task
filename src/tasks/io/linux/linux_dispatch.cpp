@@ -6,10 +6,13 @@
 
 #ifndef _WIN32
 
+#include <tasks/io/io_platform.hpp>
 #include <cerrno>
 #include <fcntl.h>
 #include <mutex>
-#include <sys/eventfd.h>
+#if FT_OS_LINUX
+    #include <sys/eventfd.h>
+#endif
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <system_error>
@@ -162,17 +165,7 @@ namespace fast_task::io {
 
 #if FT_HAS_IO_URING
             void complete_cancelled_handle(io_request* handle) noexcept {
-                completing_request_guard guard(handle);
-                auto cb = linux_io_access::callback(handle);
-                if (cb) {
-                    try {
-                        cb(handle, -ECANCELED, 0);
-                    } catch (...) {
-                        handle->mark_completed();
-                    }
-                } else {
-                    handle->mark_completed();
-                }
+                complete_io_handle</*FinishGlobalOp=*/false>(handle, -ECANCELED, 0);
             }
 #endif
 
@@ -273,19 +266,47 @@ namespace fast_task::io {
             (void)r;
         }
 
+        int create_wakeup_fd(int& out_write_fd) noexcept {
+#if FT_OS_LINUX
+            const int fd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+            out_write_fd = fd;
+            return fd;
+#else
+            int fds[2]{-1, -1};
+            if (::pipe(fds) != 0) {
+                out_write_fd = -1;
+                return -1;
+            }
+            for (int i = 0; i < 2; ++i) {
+                const int fl = ::fcntl(fds[i], F_GETFL, 0);
+                if (fl >= 0)
+                    (void)::fcntl(fds[i], F_SETFL, fl | O_NONBLOCK);
+                const int fdfl = ::fcntl(fds[i], F_GETFD, 0);
+                if (fdfl >= 0)
+                    (void)::fcntl(fds[i], F_SETFD, fdfl | FD_CLOEXEC);
+            }
+            out_write_fd = fds[1];
+            return fds[0];
+#endif
+        }
+
         ssize_t raw_pwrite_append(int fd, const void* buf, uint32_t len) noexcept {
+#if FT_OS_LINUX
             struct iovec iov{const_cast<void*>(buf), len};
             ssize_t n;
             do {
                 n = ::pwritev2(fd, &iov, 1, -1, RWF_APPEND);
             } while (n < 0 && errno == EINTR);
             return (n >= 0) ? n : -errno;
+#else
+            (void)fd;
+            (void)buf;
+            (void)len;
+            return -ENOTSUP;
+#endif
         }
 
         int32_t fallback_append_write(int fd, const void* buf, uint32_t len) noexcept {
-            // Immortal heap mutex so append fallback remains synchronized across all backends
-            // and direct paths even during late static destruction (U-04).
-            static auto* append_mtx = new std::mutex();
             const int fl = ::fcntl(fd, F_GETFL);
             if (fl >= 0 && (fl & O_APPEND) != 0) {
                 ssize_t n;
@@ -294,7 +315,7 @@ namespace fast_task::io {
                 } while (n < 0 && errno == EINTR);
                 return (n >= 0) ? static_cast<int32_t>(n) : -errno;
             }
-            std::lock_guard<std::mutex> alk(*append_mtx);
+            std::lock_guard<std::mutex> alk(reactor_context().append_mtx);
             struct stat sbuf{};
             ssize_t n;
             if (::fstat(fd, &sbuf) == 0 && S_ISREG(sbuf.st_mode)) {
@@ -314,6 +335,7 @@ namespace fast_task::io {
             if (cfg.kind == active_backend_kind::disabled)
                 return nullptr;
 
+#if FT_OS_LINUX
             unique_fd wakeup_fd(::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC));
             if (!wakeup_fd)
                 return new failed_reactor_state(errno ? errno : EMFILE);
@@ -329,7 +351,7 @@ namespace fast_task::io {
                 return new failed_reactor_state(epoll_err);
             }
 
-#if FT_HAS_IO_URING
+    #if FT_HAS_IO_URING
             const uring_options uopts = to_uring_options(cfg);
             if (linux_io_backend* uring_st = try_create_uring_reactor(wakeup_fd.get(), uring_err, uopts)) {
                 (void)wakeup_fd.release();
@@ -337,12 +359,32 @@ namespace fast_task::io {
             }
             if (cfg.kind == active_backend_kind::io_uring)
                 return new failed_reactor_state(uring_err);
-#endif
+    #endif
             if (linux_io_backend* epoll_st = create_epoll_reactor(wakeup_fd.get(), epoll_err)) {
                 (void)wakeup_fd.release();
                 return epoll_st;
             }
             return new failed_reactor_state(epoll_err ? epoll_err : uring_err);
+#elif FT_HAS_KQUEUE
+            int kq_err = 0;
+            if (linux_io_backend* kq_st = create_kqueue_reactor(-1, kq_err, to_kqueue_options(cfg)))
+                return kq_st;
+            return new failed_reactor_state(kq_err);
+#else
+            int wfd_write = -1;
+            const int wfd_read = create_wakeup_fd(wfd_write);
+            if (wfd_read < 0)
+                return new failed_reactor_state(errno ? errno : EMFILE);
+            int poll_err = 0;
+            if (linux_io_backend* poll_st = create_posix_poll_reactor(wfd_read, poll_err, to_posix_poll_options(cfg))) {
+                poll_st->wakeup_write_fd = (wfd_write != wfd_read) ? wfd_write : -1;
+                return poll_st;
+            }
+            ::close(wfd_read);
+            if (wfd_write >= 0 && wfd_write != wfd_read)
+                ::close(wfd_write);
+            return new failed_reactor_state(poll_err);
+#endif
         }
     }
 
@@ -409,9 +451,12 @@ namespace fast_task::io {
             req.opcode = detail::operations::sendfile;
             req.offset = desc.offset;
             req.splice_fds = detail::splice_args{desc.file_fd, desc.pipe_rfd, desc.pipe_wfd, desc.len};
-            req.send_file_v = detail::send_file_v_args{
-                nullptr, 0, 0, nullptr, 0, static_cast<uint8_t>(detail::splice_stage_t::file_to_pipe)
-            };
+            if (desc.splice_state) {
+                *desc.splice_state = send_file_v_args{
+                    nullptr, 0, 0, nullptr, 0, static_cast<uint8_t>(detail::splice_stage_t::file_to_pipe)
+                };
+            }
+            req.send_file_v = desc.splice_state;
             req.splice_total = 0;
             req.linked_error = 0;
             break;
@@ -419,16 +464,19 @@ namespace fast_task::io {
             req.opcode = detail::operations::sendv_file;
             req.offset = desc.offset;
             req.splice_fds = detail::splice_args{desc.file_fd, desc.pipe_rfd, desc.pipe_wfd, desc.len};
-            const uint8_t stage = (desc.flags > 0)
-                                      ? static_cast<uint8_t>(detail::splice_stage_t::prefix)
-                                      : ((desc.len > 0)
-                                             ? static_cast<uint8_t>(detail::splice_stage_t::file_to_pipe)
-                                             : ((desc.postfix_len > 0)
-                                                    ? static_cast<uint8_t>(detail::splice_stage_t::postfix)
-                                                    : static_cast<uint8_t>(detail::splice_stage_t::file_to_pipe)));
-            req.send_file_v = detail::send_file_v_args{
-                desc.cbuf, static_cast<uint32_t>(desc.flags), 0, desc.postfix, desc.postfix_len, stage
-            };
+            if (desc.splice_state) {
+                const uint32_t pref_len = desc.splice_state->prefix_len;
+                const uint32_t post_len = desc.splice_state->postfix_len;
+                desc.splice_state->pipe_buffered = 0;
+                desc.splice_state->splice_stage = (pref_len > 0)
+                                                      ? static_cast<uint8_t>(detail::splice_stage_t::prefix)
+                                                      : ((desc.len > 0)
+                                                             ? static_cast<uint8_t>(detail::splice_stage_t::file_to_pipe)
+                                                             : ((post_len > 0)
+                                                                    ? static_cast<uint8_t>(detail::splice_stage_t::postfix)
+                                                                    : static_cast<uint8_t>(detail::splice_stage_t::file_to_pipe)));
+            }
+            req.send_file_v = desc.splice_state;
             req.splice_total = 0;
             req.linked_error = 0;
             break;

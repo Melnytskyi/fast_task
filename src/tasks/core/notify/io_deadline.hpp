@@ -37,10 +37,6 @@ namespace fast_task {
         static io_deadline_node* arm(uint32_t timeout_ms, void* target_ptr, void (*cancel_cb)(void*) noexcept) noexcept;
         static bool disarm(io_deadline_node*& slot) noexcept;
     };
-
-    void FT_API_LOCAL set_next_io_deadline(fast_task::time_point tp) noexcept;
-    void FT_API_LOCAL clear_next_io_deadline() noexcept;
-    fast_task::time_point FT_API_LOCAL consume_next_io_deadline() noexcept;
 } // namespace fast_task
 
 #endif /* FAST_TASK_CORE_NOTIFY_IO_DEADLINE */

@@ -187,8 +187,7 @@ namespace fast_task {
     void __TaskQueue_add_task_leave(queue_handle* tqh) {
         auto* loc = get_loc();
         const bool cannot_park = loc && loc->is_task_thread && loc->curr_task &&
-            get_data(loc->curr_task).get_execution_mode() != task_object::execution_mode::stackfull &&
-            get_data(loc->curr_task).get_execution_mode() != task_object::execution_mode::_stackfull_reserved;
+            get_data(loc->curr_task).get_execution_mode() != task_object::execution_mode::stackfull;
         if (cannot_park) {
             unsigned spins = 0;
             while (!tqh->no_race.try_lock())

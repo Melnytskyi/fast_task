@@ -121,6 +121,186 @@ namespace fast_task {
             WakeByAddressAll(address);
     }
 }
+#elif defined(PLATFORM_APPLE)
+    #include <cerrno>
+    #include <cstdint>
+    #include <limits>
+    #include <AvailabilityMacros.h>
+
+extern "C" {
+    int __ulock_wait(uint32_t operation, void* addr, uint64_t value, uint32_t timeout);
+    int __ulock_wait2(uint32_t operation, void* addr, uint64_t value, uint64_t timeout, uint64_t value2);
+    int __ulock_wake(uint32_t operation, void* addr, uint64_t wake_value);
+}
+
+namespace fast_task {
+    namespace {
+        constexpr uint32_t FT_UL_COMPARE_AND_WAIT = 1u;
+        constexpr uint32_t FT_ULF_WAKE_ALL = 0x00000100u;
+    }
+
+    void native_futex_wait(std::atomic_uint32_t* address, uint32_t expected_value) {
+        (void)__ulock_wait(FT_UL_COMPARE_AND_WAIT, address, expected_value, 0);
+    }
+
+    bool native_futex_wait_until(std::atomic<uint32_t>* address, uint32_t expected_value, fast_task::time_point time_point) {
+        for (;;) {
+            if (time_point == fast_task::time_point::max()) {
+                native_futex_wait(address, expected_value);
+                return true;
+            }
+            const auto now = fast_task::clock::now();
+            if (now >= time_point)
+                return false;
+            const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(time_point - now).count();
+            const uint64_t timeout_ns = (ns > 0) ? static_cast<uint64_t>(ns) : 1u;
+    #if defined(__MAC_11_0) || (defined(__IPHONE_14_0) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
+            const int ret = __ulock_wait2(FT_UL_COMPARE_AND_WAIT, address, expected_value, timeout_ns, 0);
+    #else
+            const uint64_t us = (timeout_ns + 999u) / 1000u;
+            const uint32_t wait_us = (us > UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(us);
+            const int ret = __ulock_wait(FT_UL_COMPARE_AND_WAIT, address, expected_value, wait_us);
+    #endif
+            if (ret < 0 && errno == ETIMEDOUT) {
+                if (fast_task::clock::now() < time_point)
+                    continue;
+                return false;
+            }
+            return true;
+        }
+    }
+
+    void native_futex_wake(std::atomic_uint32_t* address, uint32_t count) {
+        const uint32_t op = (count == 1) ? FT_UL_COMPARE_AND_WAIT : (FT_UL_COMPARE_AND_WAIT | FT_ULF_WAKE_ALL);
+        (void)__ulock_wake(op, address, 0);
+    }
+}
+#elif defined(PLATFORM_FREEBSD)
+    #include <cerrno>
+    #include <sys/types.h>
+    #include <sys/umtx.h>
+
+namespace fast_task {
+    void native_futex_wait(std::atomic_uint32_t* address, uint32_t expected_value) {
+        (void)_umtx_op(address, UMTX_OP_WAIT_UINT_PRIVATE, expected_value, nullptr, nullptr);
+    }
+
+    bool native_futex_wait_until(std::atomic<uint32_t>* address, uint32_t expected_value, fast_task::time_point time_point) {
+        if (time_point == fast_task::time_point::max()) {
+            native_futex_wait(address, expected_value);
+            return true;
+        }
+        const auto now = fast_task::clock::now();
+        if (now >= time_point)
+            return false;
+        const auto dur = time_point - now;
+        const auto sec = std::chrono::duration_cast<std::chrono::seconds>(dur);
+        const auto nsec = std::chrono::duration_cast<std::chrono::nanoseconds>(dur - sec);
+        struct _umtx_time ut{};
+        ut._timeout.tv_sec = static_cast<time_t>(sec.count());
+        ut._timeout.tv_nsec = static_cast<long>(nsec.count());
+        ut._flags = 0; // relative timeout
+        ut._clockid = CLOCK_MONOTONIC;
+        const int ret = _umtx_op(
+            address,
+            UMTX_OP_WAIT_UINT_PRIVATE,
+            expected_value,
+            reinterpret_cast<void*>(static_cast<uintptr_t>(sizeof(ut))),
+            &ut
+        );
+        if (ret == -1 && errno == ETIMEDOUT)
+            return false;
+        return true;
+    }
+
+    void native_futex_wake(std::atomic_uint32_t* address, uint32_t count) {
+        const u_long wake_count = count > static_cast<uint32_t>(INT32_MAX)
+                                      ? static_cast<u_long>(INT32_MAX)
+                                      : static_cast<u_long>(count);
+        (void)_umtx_op(address, UMTX_OP_WAKE_PRIVATE, wake_count, nullptr, nullptr);
+    }
+}
+#elif defined(PLATFORM_OPENBSD)
+    #include <cerrno>
+    #include <sys/futex.h>
+
+namespace fast_task {
+    void native_futex_wait(std::atomic_uint32_t* address, uint32_t expected_value) {
+        (void)futex(reinterpret_cast<volatile uint32_t*>(address), FUTEX_WAIT_PRIVATE, static_cast<int>(expected_value), nullptr, nullptr);
+    }
+
+    bool native_futex_wait_until(std::atomic<uint32_t>* address, uint32_t expected_value, fast_task::time_point time_point) {
+        if (time_point == fast_task::time_point::max()) {
+            native_futex_wait(address, expected_value);
+            return true;
+        }
+        const auto now = fast_task::clock::now();
+        if (now >= time_point)
+            return false;
+        const auto dur = time_point - now;
+        const auto sec = std::chrono::duration_cast<std::chrono::seconds>(dur);
+        const auto nsec = std::chrono::duration_cast<std::chrono::nanoseconds>(dur - sec);
+        struct timespec ts{static_cast<time_t>(sec.count()), static_cast<long>(nsec.count())};
+        const int ret = futex(reinterpret_cast<volatile uint32_t*>(address), FUTEX_WAIT_PRIVATE, static_cast<int>(expected_value), &ts, nullptr);
+        if (ret == -1 && errno == ETIMEDOUT)
+            return false;
+        return true;
+    }
+
+    void native_futex_wake(std::atomic_uint32_t* address, uint32_t count) {
+        const int wake_count = count > static_cast<uint32_t>(INT32_MAX)
+                                   ? INT32_MAX
+                                   : static_cast<int>(count);
+        (void)futex(reinterpret_cast<volatile uint32_t*>(address), FUTEX_WAKE_PRIVATE, wake_count, nullptr, nullptr);
+    }
+}
+#else
+    #include <condition_variable>
+    #include <mutex>
+
+namespace fast_task {
+    namespace {
+        struct posix_futex_bucket {
+            std::mutex mtx;
+            std::condition_variable cv;
+        };
+
+        posix_futex_bucket& futex_bucket_for(const void* addr) noexcept {
+            static constexpr size_t kBuckets = 64;
+            static posix_futex_bucket buckets[kBuckets];
+            const size_t h = (reinterpret_cast<uintptr_t>(addr) >> 2) ^ (reinterpret_cast<uintptr_t>(addr) >> 13);
+            return buckets[h & (kBuckets - 1)];
+        }
+    }
+
+    void native_futex_wait(std::atomic_uint32_t* address, uint32_t expected_value) {
+        auto& b = futex_bucket_for(address);
+        std::unique_lock<std::mutex> lk(b.mtx);
+        if (address->load(std::memory_order_acquire) == expected_value)
+            b.cv.wait(lk);
+    }
+
+    bool native_futex_wait_until(std::atomic<uint32_t>* address, uint32_t expected_value, fast_task::time_point time_point) {
+        auto& b = futex_bucket_for(address);
+        std::unique_lock<std::mutex> lk(b.mtx);
+        if (address->load(std::memory_order_acquire) != expected_value)
+            return true;
+        if (time_point == fast_task::time_point::max()) {
+            b.cv.wait(lk);
+            return true;
+        }
+        return b.cv.wait_until(lk, time_point) != std::cv_status::timeout;
+    }
+
+    void native_futex_wake(std::atomic_uint32_t* address, uint32_t count) {
+        auto& b = futex_bucket_for(address);
+        std::lock_guard<std::mutex> lk(b.mtx);
+        if (count == 1)
+            b.cv.notify_one();
+        else
+            b.cv.notify_all();
+    }
+}
 #endif
 
 namespace fast_task::futex {
@@ -208,11 +388,17 @@ namespace fast_task::futex {
         return curr;
     }
 
-    // Unlink `w` from its address bucket list (and waiter chain) without modifying `in_bucket` or `native_wake`.
+    // Unlink `w` from its address bucket list (and circular waiter chain) without modifying `in_bucket` or `native_wake`.
     void unlink_wait_node(bucket_t& bucket, wait_node_t* w) noexcept {
         wait_node_t* next_w = w->next_waiter;
-        if (!w->prev_waiter) {
-            if (next_w) {
+        wait_node_t* prev_w = w->prev_waiter;
+        wait_node_t*& sub_head = bucket.head_for(w->wait_address);
+        const bool is_addr_head = (sub_head == w) || (w->prev_addr != nullptr) || (w->next_addr != nullptr);
+        const bool is_only = (next_w == w);
+        if (is_addr_head) {
+            if (!is_only) {
+                prev_w->next_waiter = next_w;
+                next_w->prev_waiter = prev_w;
                 next_w->next_addr = w->next_addr;
                 next_w->prev_addr = w->prev_addr;
                 if (w->next_addr)
@@ -220,33 +406,35 @@ namespace fast_task::futex {
                 if (w->prev_addr)
                     w->prev_addr->next_addr = next_w;
                 else
-                    bucket.head_for(w->wait_address) = next_w;
-                next_w->tail_waiter = (w->tail_waiter == w) ? next_w : w->tail_waiter;
-                next_w->prev_waiter = nullptr;
+                    sub_head = next_w;
             } else {
                 if (w->next_addr)
                     w->next_addr->prev_addr = w->prev_addr;
                 if (w->prev_addr)
                     w->prev_addr->next_addr = w->next_addr;
                 else
-                    bucket.head_for(w->wait_address) = w->next_addr;
+                    sub_head = w->next_addr;
             }
         } else {
-            wait_node_t* p = w->prev_waiter;
-            p->next_waiter = next_w;
-            if (next_w) {
-                next_w->prev_waiter = p;
-            } else {
-                wait_node_t* head = p;
-                while (head->prev_waiter)
-                    head = head->prev_waiter;
-                head->tail_waiter = p;
-            }
+            prev_w->next_waiter = next_w;
+            next_w->prev_waiter = prev_w;
         }
         w->next_addr = nullptr;
         w->prev_addr = nullptr;
         w->next_waiter = nullptr;
         w->prev_waiter = nullptr;
+    }
+
+    template <class Fn>
+    void for_each_waiter(wait_node_t* head, Fn&& fn) noexcept {
+        if (!head)
+            return;
+        wait_node_t* curr = head;
+        do {
+            if (!fn(curr))
+                return;
+            curr = curr->next_waiter;
+        } while (curr != head);
     }
 
     void append_extracted_waiter(wait_node_t* w, wait_node_t*& out_head, wait_node_t*& out_tail) noexcept {
@@ -263,59 +451,62 @@ namespace fast_task::futex {
         size_t extracted = 0;
         out_head = nullptr;
         out_tail = nullptr;
-        while (curr && extracted < count) {
-            wait_node_t* w = curr;
-            curr = w->next_waiter;
+        wait_node_t* head = curr;
+        while (head && extracted < count) {
+            wait_node_t* w = head;
+            head = (w->next_waiter != w) ? w->next_waiter : nullptr;
             w->in_bucket = false;
             w->native_wake.store(0, std::memory_order_release);
             unlink_wait_node(bucket, w);
             append_extracted_waiter(w, out_head, out_tail);
             extracted++;
         }
+        curr = head;
         return extracted;
     }
 
     size_t extract_waiters_selected(bucket_t& bucket, wait_node_t*& curr, size_t max_count, select_callback select_cb, void* user_data, wait_node_t*& out_head, wait_node_t*& out_tail) {
-        size_t extracted = 0;
         out_head = nullptr;
         out_tail = nullptr;
+        if (!curr || max_count == 0)
+            return 0;
+        size_t extracted = 0;
         bool first = true;
-        while (curr && extracted < max_count) {
-            wait_node_t* w = curr;
-            curr = w->next_waiter;
-            if (!select_cb(w->wait_address, {w->node_data}, first, user_data))
-                continue;
-            first = false;
-            w->in_bucket = false;
-            w->native_wake.store(0, std::memory_order_release);
-            unlink_wait_node(bucket, w);
-            append_extracted_waiter(w, out_head, out_tail);
-            extracted++;
-        }
-        return extracted;
-    }
-
-    bool more_than_selector(wait_node_t* curr, size_t check_count, node_data key) {
-        size_t found = 0;
-
-        while (curr) {
-            if (curr->node_data == key.data) {
-                found++;
-                if (found > check_count)
-                    return true;
+        wait_node_t* head = curr;
+        wait_node_t* w = head;
+        while (head && extracted < max_count) {
+            wait_node_t* next_w = w->next_waiter;
+            const bool was_head = (w == head);
+            const bool is_last = (next_w == w);
+            const bool at_end = (next_w == head);
+            if (select_cb(w->wait_address, {w->node_data}, first, user_data)) {
+                first = false;
+                w->in_bucket = false;
+                w->native_wake.store(0, std::memory_order_release);
+                unlink_wait_node(bucket, w);
+                append_extracted_waiter(w, out_head, out_tail);
+                extracted++;
+                if (is_last) {
+                    head = nullptr;
+                    break;
+                }
+                if (was_head)
+                    head = next_w;
+                else if (at_end)
+                    break;
+            } else if (at_end) {
+                break;
             }
-            curr = curr->next_waiter;
+            w = next_w;
         }
-        return false;
+        curr = head;
+        return extracted;
     }
 
     void make_wait(bucket_t& bucket, wait_node_t* item) {
         item->in_bucket.store(true, std::memory_order_release);
         item->next_addr = nullptr;
         item->prev_addr = nullptr;
-        item->next_waiter = nullptr;
-        item->prev_waiter = nullptr;
-        item->tail_waiter = item;
 
         wait_node_t*& head = bucket.head_for(item->wait_address);
         wait_node_t* curr = head;
@@ -323,10 +514,14 @@ namespace fast_task::futex {
             curr = curr->next_addr;
 
         if (curr) {
-            item->prev_waiter = curr->tail_waiter;
-            curr->tail_waiter->next_waiter = item;
-            curr->tail_waiter = item;
+            wait_node_t* tail = curr->prev_waiter;
+            item->prev_waiter = tail;
+            item->next_waiter = curr;
+            tail->next_waiter = item;
+            curr->prev_waiter = item;
         } else {
+            item->next_waiter = item;
+            item->prev_waiter = item;
             item->next_addr = head;
             if (head)
                 head->prev_addr = item;
@@ -369,15 +564,13 @@ namespace fast_task::futex {
                 bool should_transfer = false;
                 bool skipped = false;
                 if (item->needs_awake_check) {
-                    bool pre_claimed = false;
                     uint64_t cur = wd.control.load(std::memory_order_acquire);
-                    for (;;) {
-                        if (is_stale_awake_node(*item, cur)) {
-                            skipped = true;
-                            break;
-                        }
-                        if (is_wait_node_cancelled(wd, cur)) {
-                            if (task_object::extract_status(cur) == task_object::status_e::ended) {
+                    if (is_stale_awake_node(*item, cur)) {
+                        skipped = true;
+                    } else if (is_wait_node_cancelled(wd, cur)) {
+                        for (;;) {
+                            if (is_stale_awake_node(*item, cur) ||
+                                task_object::extract_status(cur) == task_object::status_e::ended) {
                                 skipped = true;
                                 should_transfer = false;
                                 break;
@@ -388,53 +581,47 @@ namespace fast_task::futex {
                                 should_transfer = true;
                                 break;
                             }
-                        } else {
-                            const uint64_t next = cur |
-                                                  static_cast<uint64_t>(task_object::state_f::awaked) |
-                                                  task_object::ctrl_lock_probing_bit;
+                        }
+                    } else if (item->lock_callback(item->wait_address, waiter, {item->node_data}, item->check_data)) {
+                        bool need_rollback = false;
+                        cur = wd.control.load(std::memory_order_acquire);
+                        for (;;) {
+                            if (is_stale_awake_node(*item, cur)) {
+                                if (item->rollback_callback) {
+                                    need_rollback = true;
+                                    skipped = true;
+                                    should_transfer = false;
+                                } else {
+                                    item->lock_acquired = true;
+                                    should_transfer = true;
+                                }
+                                break;
+                            }
+                            if (is_wait_node_cancelled(wd, cur)) {
+                                if (task_object::extract_status(cur) == task_object::status_e::ended) {
+                                    need_rollback = (item->rollback_callback != nullptr);
+                                    skipped = true;
+                                    should_transfer = false;
+                                    break;
+                                }
+                                const uint64_t next = cur | static_cast<uint64_t>(task_object::state_f::awaked);
+                                if (wd.control.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                                    need_rollback = (item->rollback_callback != nullptr);
+                                    skipped = true;
+                                    should_transfer = true;
+                                    break;
+                                }
+                                continue;
+                            }
+                            const uint64_t next = cur | static_cast<uint64_t>(task_object::state_f::awaked);
                             if (wd.control.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                                pre_claimed = true;
+                                item->lock_acquired = true;
+                                should_transfer = true;
                                 break;
                             }
                         }
-                    }
-                    if (pre_claimed) {
-                        if (item->lock_callback(item->wait_address, waiter, {item->node_data}, item->check_data)) {
-                            item->lock_acquired = true;
-                            should_transfer = true;
-                            uint64_t cur2 = wd.control.load(std::memory_order_acquire);
-                            for (;;) {
-                                uint64_t next2 = cur2 & ~task_object::ctrl_lock_probing_bit;
-                                if (item->is_timed_wait)
-                                    next2 &= ~static_cast<uint64_t>(task_object::state_f::time_end);
-                                if (next2 == cur2 || wd.control.compare_exchange_weak(cur2, next2, std::memory_order_acq_rel, std::memory_order_acquire))
-                                    break;
-                            }
-                        } else {
-                            uint64_t cur2 = wd.control.load(std::memory_order_acquire);
-                            for (;;) {
-                                if (task_object::extract_status(cur2) == task_object::status_e::ended) {
-                                    const uint64_t next2 = cur2 & ~task_object::ctrl_lock_probing_bit;
-                                    if (next2 == cur2 || wd.control.compare_exchange_weak(cur2, next2, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                                        skipped = true;
-                                        should_transfer = false;
-                                        break;
-                                    }
-                                } else if ((item->is_timed_wait && (cur2 & static_cast<uint64_t>(task_object::state_f::time_end)) != 0) ||
-                                           (cur2 & static_cast<uint64_t>(task_object::state_f::cancellation_requested)) != 0) {
-                                    const uint64_t next2 = cur2 & ~task_object::ctrl_lock_probing_bit;
-                                    if (next2 == cur2 || wd.control.compare_exchange_weak(cur2, next2, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                                        skipped = true;
-                                        should_transfer = true;
-                                        break;
-                                    }
-                                } else {
-                                    const uint64_t next2 = cur2 & ~(static_cast<uint64_t>(task_object::state_f::awaked) | task_object::ctrl_lock_probing_bit);
-                                    if (wd.control.compare_exchange_weak(cur2, next2, std::memory_order_acq_rel, std::memory_order_acquire))
-                                        break;
-                                }
-                            }
-                        }
+                        if (need_rollback)
+                            item->rollback_callback(item->wait_address, waiter.get_id(), {item->node_data}, item->check_data);
                     }
                 } else {
                     const uint64_t cur = wd.control.load(std::memory_order_acquire);
@@ -603,22 +790,19 @@ namespace fast_task::futex {
     }
 
     bool ___more_wait_items_on(bucket_t& bucket, void* address, size_t check_count) {
-        wait_node_t* curr = bucket.head_for(address);
-        while (curr && curr->wait_address != address)
-            curr = curr->next_addr;
-
+        wait_node_t* curr = find_addr_head(bucket, address);
         if (!curr)
             return false;
-
         size_t count = 0;
-
-        while (curr) {
-            curr = curr->next_waiter;
-            count++;
-            if (count > check_count)
-                return true;
-        }
-        return false;
+        bool more = false;
+        for_each_waiter(curr, [&](wait_node_t*) noexcept {
+            if (++count > check_count) {
+                more = true;
+                return false;
+            }
+            return true;
+        });
+        return more;
     }
 
     //returns one node and true if there's more
@@ -703,103 +887,369 @@ namespace fast_task::futex {
             cancel_or_wait_node(*this);
             if (lock_acquired && rollback_callback && waiter_obj && waiter_obj->get_is_aborted()) {
                 lock_acquired = false;
-                rollback_callback(wait_address, owner_task_id, {node_data}, check_data);
+                rollback_callback(wait_address, waiter_obj->get_id(), {node_data}, check_data);
             }
         }
     };
 
     static_assert(sizeof(self_remove) <= sizeof(enter_state::data), "self_remove must fit inside enter_state::data");
 
-    void FT_API wait_on_address(void* address, check_callback check_cb, void* user_data, node_data data) {
-        bucket_t& bucket = glob.futex_global.get_bucket(address);
-        std::unique_lock guard(bucket.lock);
+    namespace {
+        template <bool Timed>
+        bool wait_on_address_impl(void* address, check_callback check_cb, fast_task::time_point time_point, void* user_data, node_data data) {
+            bucket_t& bucket = glob.futex_global.get_bucket(address);
+            std::unique_lock guard(bucket.lock);
 
-        if (check_cb(address, user_data) == check_result::ready)
-            return;
+            if (check_cb(address, user_data) == check_result::ready)
+                return true;
 
-        wait_node_t me;
-        me.wait_address = address;
-        me.type = node_type::wait;
-        me.native_wake.store(0, std::memory_order_relaxed);
-        me.node_data = data.data;
-        auto loc = get_loc();
-        if (loc && loc->is_task_thread && loc->curr_task) {
-            get_data(loc->curr_task).reset_wait_flags();
-            me.waiter = loc->curr_task;
-            me.needs_awake_check = true;
-            me.is_timed_wait = false;
-            me.awake_check = get_data(loc->curr_task).get_awake_check();
-            make_wait(bucket, &me);
-            wait_node_cleanup_guard cleanup{me};
-            swapCtxUnlock(*guard.release());
-            cleanup.dismiss();
-            if (me.native_wake.load(std::memory_order_acquire) != 1)
-                cancel_or_wait_node(me);
-            if (auto* resumed_loc = get_loc(); resumed_loc && resumed_loc->curr_task)
-                get_data(resumed_loc->curr_task).reset_wait_flags();
-        } else {
-            make_wait(bucket, &me);
-            guard.unlock();
+            if constexpr (Timed) {
+                if (fast_task::is_no_deadline(time_point) || fast_task::clock::now() >= time_point)
+                    return false;
+            }
 
-            for (uint32_t cur = me.native_wake.load(std::memory_order_acquire); cur != 1; cur = me.native_wake.load(std::memory_order_acquire))
-                native_futex_wait(&me.native_wake, cur);
+            wait_node_t me;
+            me.wait_address = address;
+            me.type = node_type::wait;
+            me.native_wake.store(0, std::memory_order_relaxed);
+            me.node_data = data.data;
+
+            auto loc = get_loc();
+            if (loc && loc->is_task_thread && loc->curr_task) {
+                const bool unbounded = !Timed || (time_point == fast_task::time_point::max());
+                get_data(loc->curr_task).reset_wait_flags();
+                me.waiter = loc->curr_task;
+                me.needs_awake_check = true;
+                me.is_timed_wait = !unbounded;
+                me.awake_check = get_data(loc->curr_task).get_awake_check();
+                make_wait(bucket, &me);
+
+                timer_node timer{};
+                if constexpr (Timed) {
+                    if (!unbounded) {
+                        loc->pending_timer = time_point;
+                        loc->pending_timer_node = &timer;
+                    }
+                }
+                wait_node_cleanup_guard cleanup{me};
+                swapCtxUnlock(*guard.release());
+                cleanup.dismiss();
+
+                if constexpr (Timed) {
+                    const bool timed_out = get_loc()->curr_task.has_wait_timed_out();
+                    if (timed_out || me.native_wake.load(std::memory_order_acquire) != 1)
+                        return cancel_or_wait_node(me);
+                    return true;
+                } else {
+                    if (me.native_wake.load(std::memory_order_acquire) != 1)
+                        cancel_or_wait_node(me);
+                    if (auto* resumed_loc = get_loc(); resumed_loc && resumed_loc->curr_task)
+                        get_data(resumed_loc->curr_task).reset_wait_flags();
+                    return true;
+                }
+            } else {
+                make_wait(bucket, &me);
+                guard.unlock();
+
+                for (uint32_t cur = me.native_wake.load(std::memory_order_acquire); cur != 1; cur = me.native_wake.load(std::memory_order_acquire)) {
+                    if constexpr (Timed) {
+                        if (!native_futex_wait_until(&me.native_wake, cur, time_point))
+                            return cancel_or_wait_node(me);
+                    } else {
+                        native_futex_wait(&me.native_wake, cur);
+                    }
+                }
+                return true;
+            }
         }
     }
 
+    void FT_API wait_on_address(void* address, check_callback check_cb, void* user_data, node_data data) {
+        (void)wait_on_address_impl<false>(address, check_cb, fast_task::time_point::max(), user_data, data);
+    }
+
     bool FT_API wait_on_address_until(void* address, check_callback check_cb, fast_task::time_point time_point, void* user_data, node_data data) {
-        bucket_t& bucket = glob.futex_global.get_bucket(address);
-        std::unique_lock guard(bucket.lock);
-
-        if (check_cb(address, user_data) == check_result::ready)
-            return true;
-
-        if (fast_task::is_no_deadline(time_point) || fast_task::clock::now() >= time_point)
-            return false;
-
-        wait_node_t me;
-        me.wait_address = address;
-        me.type = node_type::wait;
-        me.native_wake.store(0, std::memory_order_relaxed);
-        me.node_data = data.data;
-
-        auto loc = get_loc();
-        if (loc && loc->is_task_thread && loc->curr_task) {
-            const bool unbounded = (time_point == fast_task::time_point::max());
-            get_data(loc->curr_task).reset_wait_flags();
-            me.waiter = loc->curr_task;
-            me.needs_awake_check = true;
-            me.is_timed_wait = !unbounded;
-            me.awake_check = get_data(loc->curr_task).get_awake_check();
-            make_wait(bucket, &me);
-
-            timer_node timer{};
-            if (!unbounded) {
-                loc->pending_timer = time_point;
-                loc->pending_timer_node = &timer;
-            }
-            wait_node_cleanup_guard cleanup{me};
-            swapCtxUnlock(*guard.release());
-            cleanup.dismiss();
-
-            const bool timed_out = get_loc()->curr_task.has_wait_timed_out();
-            if (timed_out || me.native_wake.load(std::memory_order_acquire) != 1)
-                return cancel_or_wait_node(me);
-            return true;
-        } else {
-            make_wait(bucket, &me);
-            guard.unlock();
-
-            for (uint32_t cur = me.native_wake.load(std::memory_order_acquire); cur != 1; cur = me.native_wake.load(std::memory_order_acquire)) {
-                if (!native_futex_wait_until(&me.native_wake, cur, time_point))
-                    return cancel_or_wait_node(me);
-            }
-            return true;
-        }
+        return wait_on_address_impl<true>(address, check_cb, time_point, user_data, data);
     }
 
     static void process_pending_wakeup(void* raw_node) {
         if (raw_node)
             process_wakeups(static_cast<wait_node_t*>(raw_node), 1);
+    }
+
+    namespace {
+        template <bool Timed>
+        bool unlock_and_wait_impl(
+            void* address,
+            mark_up_callback mark_up_cb,
+            check_callback check_cb,
+            void* lock_address,
+            make_unlock_callback make_unlock_cb,
+            is_unlocked_callback is_unlocked_cb,
+            fast_task::time_point time_point,
+            void* user_data,
+            node_data data
+        ) {
+            bucket_t& bucket = glob.futex_global.get_bucket(address);
+            bucket_t& lock_bucket = glob.futex_global.get_bucket(lock_address);
+            two_bucket_guard guard(bucket, lock_bucket);
+            mark_up_cb(address, user_data);
+            wait_node_t* waiting_node = nullptr;
+            if (make_unlock_cb(lock_address, ___more_wait_items_on(lock_bucket, lock_address, 1), user_data))
+                waiting_node = extract_one(lock_bucket, lock_address);
+            guard.unlock_b1();
+
+            if (check_cb(address, user_data) == check_result::ready) {
+                guard.unlock_b0();
+                if (waiting_node)
+                    process_wakeups(waiting_node, 1);
+                return true;
+            }
+
+            if constexpr (Timed) {
+                if (fast_task::is_no_deadline(time_point) || fast_task::clock::now() >= time_point) {
+                    guard.unlock_b0();
+                    if (waiting_node)
+                        process_wakeups(waiting_node, 1);
+                    return false;
+                }
+            }
+
+            wait_node_t me;
+            me.wait_address = address;
+            me.next_wait_addr = lock_address;
+            me.next_wait_addr_check_callback = is_unlocked_cb;
+            me.check_data = user_data;
+            me.type = node_type::unlock_and_wait;
+            me.native_wake.store(0, std::memory_order_relaxed);
+            me.node_data = data.data;
+
+            auto loc = get_loc();
+            if (loc && loc->is_task_thread && loc->curr_task) {
+                const bool unbounded = !Timed || (time_point == fast_task::time_point::max());
+                get_data(loc->curr_task).reset_wait_flags();
+                me.waiter = loc->curr_task;
+                me.needs_awake_check = true;
+                me.is_timed_wait = !unbounded;
+                me.awake_check = get_data(loc->curr_task).get_awake_check();
+                make_wait(bucket, &me);
+
+                timer_node timer{};
+                if constexpr (Timed) {
+                    if (!unbounded) {
+                        loc->pending_timer = time_point;
+                        loc->pending_timer_node = &timer;
+                    }
+                }
+                wait_node_cleanup_guard cleanup{me};
+                if (waiting_node) {
+                    loc->pending_post_unlock_fn = &process_pending_wakeup;
+                    loc->pending_post_unlock_arg = waiting_node;
+                }
+                swapCtxUnlock(*guard.release_b0());
+                cleanup.dismiss();
+
+                if constexpr (Timed) {
+                    const bool timed_out = get_loc()->curr_task.has_wait_timed_out();
+                    if (timed_out || me.native_wake.load(std::memory_order_acquire) != 1)
+                        return cancel_or_wait_node(me);
+                    return true;
+                } else {
+                    if (me.native_wake.load(std::memory_order_acquire) != 1)
+                        cancel_or_wait_node(me);
+                    if (auto* resumed_loc = get_loc(); resumed_loc && resumed_loc->curr_task)
+                        get_data(resumed_loc->curr_task).reset_wait_flags();
+                    return true;
+                }
+            } else {
+                make_wait(bucket, &me);
+                guard.unlock_b0();
+                if (waiting_node)
+                    process_wakeups(waiting_node, 1);
+
+                for (uint32_t cur = me.native_wake.load(std::memory_order_acquire); cur != 1; cur = me.native_wake.load(std::memory_order_acquire)) {
+                    if constexpr (Timed) {
+                        if (!native_futex_wait_until(&me.native_wake, cur, time_point))
+                            return cancel_or_wait_node(me);
+                    } else {
+                        native_futex_wait(&me.native_wake, cur);
+                    }
+                }
+                return true;
+            }
+        }
+
+        template <bool Timed>
+        inline void init_enter_node_and_timer(
+            wait_node_t* me,
+            const task& task_obj,
+            void* address,
+            void* user_data,
+            node_data data,
+            node_type type,
+            enter_state* timer_state,
+            fast_task::time_point time_point,
+            bucket_t& bucket,
+            bool& should_notify,
+            uint64_t& notify_tick
+        ) {
+            const bool unbounded = !Timed || (time_point == fast_task::time_point::max());
+            if constexpr (Timed)
+                get_data(task_obj).reset_wait_flags();
+            else
+                get_data(task_obj).set_awaked(false);
+            me->wait_address = address;
+            me->check_data = user_data;
+            me->waiter = task_obj;
+            me->needs_awake_check = true;
+            me->is_timed_wait = !unbounded;
+            me->awake_check = get_data(task_obj).get_awake_check();
+            me->type = type;
+            me->native_wake.store(0, std::memory_order_relaxed);
+            me->node_data = data.data;
+            make_wait(bucket, me);
+            if constexpr (Timed) {
+                if (!unbounded)
+                    should_notify = fast_task::arm_inline_task_timer(task_obj, *timer_state, time_point, notify_tick);
+            }
+        }
+
+        template <bool Timed>
+        enter_result enter_wait_on_address_impl(
+            const task& task_obj,
+            void* address,
+            check_callback check_cb,
+            enter_state& state,
+            enter_state* timer_state,
+            fast_task::time_point time_point,
+            void* user_data,
+            node_data data
+        ) {
+            if constexpr (Timed) {
+                if (&state == timer_state)
+                    throw std::invalid_argument("enter_state and timer_state must be distinct objects");
+            }
+            bucket_t& bucket = glob.futex_global.get_bucket(address);
+            bool should_notify = false;
+            uint64_t notify_tick = 0;
+            {
+                std::lock_guard guard(bucket.lock);
+
+                if (check_cb(address, user_data) == check_result::ready)
+                    return enter_result::ready;
+
+                if constexpr (Timed) {
+                    if (fast_task::is_no_deadline(time_point) || fast_task::clock::now() >= time_point) {
+                        get_data(task_obj).set_time_end(true);
+                        return enter_result::timed_out;
+                    }
+                }
+
+                wait_node_t* me = state.template use<self_remove>();
+                init_enter_node_and_timer<Timed>(me, task_obj, address, user_data, data, node_type::wait, timer_state, time_point, bucket, should_notify, notify_tick);
+            }
+            if (should_notify)
+                notify_driver_of_timer(notify_tick);
+            return enter_result::parked;
+        }
+
+        template <bool Timed>
+        enter_result enter_unlock_and_wait_impl(
+            const task& task_obj,
+            void* address,
+            mark_up_callback mark_up_cb,
+            check_callback check_cb,
+            void* lock_address,
+            make_unlock_callback make_unlock_cb,
+            is_unlocked_callback is_unlocked_cb,
+            enter_state& state,
+            enter_state* timer_state,
+            fast_task::time_point time_point,
+            void* user_data,
+            node_data data
+        ) {
+            if constexpr (Timed) {
+                if (&state == timer_state)
+                    throw std::invalid_argument("enter_state and timer_state must be distinct objects");
+            }
+            bucket_t& bucket = glob.futex_global.get_bucket(address);
+            bucket_t& lock_bucket = glob.futex_global.get_bucket(lock_address);
+            wait_node_t* waiting_node = nullptr;
+            enter_result result = enter_result::parked;
+            bool should_notify = false;
+            uint64_t notify_tick = 0;
+            {
+                two_bucket_guard guard(bucket, lock_bucket);
+                mark_up_cb(address, user_data);
+                if (make_unlock_cb(lock_address, ___more_wait_items_on(lock_bucket, lock_address, 1), user_data))
+                    waiting_node = extract_one(lock_bucket, lock_address);
+                guard.unlock_b1();
+                if (check_cb(address, user_data) == check_result::ready) {
+                    result = enter_result::ready;
+                } else if (Timed && (fast_task::is_no_deadline(time_point) || fast_task::clock::now() >= time_point)) {
+                    get_data(task_obj).set_time_end(true);
+                    result = enter_result::timed_out;
+                } else {
+                    wait_node_t* me = state.template use<self_remove>();
+                    me->next_wait_addr = lock_address;
+                    me->next_wait_addr_check_callback = is_unlocked_cb;
+                    init_enter_node_and_timer<Timed>(me, task_obj, address, user_data, data, node_type::unlock_and_wait, timer_state, time_point, bucket, should_notify, notify_tick);
+                }
+            }
+            if (should_notify)
+                notify_driver_of_timer(notify_tick);
+            if (waiting_node)
+                process_wakeups(waiting_node, 1);
+            return result;
+        }
+
+        template <bool Timed>
+        enter_result enter_wait_on_address_lock_impl(
+            const task& task_obj,
+            void* address,
+            check_callback check_cb,
+            lock_callback lock_cb,
+            enter_state& state,
+            enter_state* timer_state,
+            fast_task::time_point time_point,
+            void* user_data,
+            node_data data,
+            rollback_callback rollback_cb
+        ) {
+            if constexpr (Timed) {
+                if (&state == timer_state)
+                    throw std::invalid_argument("enter_state and timer_state must be distinct objects");
+            }
+            bucket_t& bucket = glob.futex_global.get_bucket(address);
+            bool should_notify = false;
+            uint64_t notify_tick = 0;
+            {
+                std::unique_lock guard(bucket.lock);
+
+                while (check_cb(address, user_data) == check_result::ready) {
+                    if (lock_cb(address, task_obj, data, user_data))
+                        return enter_result::ready;
+                }
+
+                if constexpr (Timed) {
+                    if (fast_task::is_no_deadline(time_point) || fast_task::clock::now() >= time_point) {
+                        get_data(task_obj).set_time_end(true);
+                        return enter_result::timed_out;
+                    }
+                }
+
+                wait_node_t* me = state.template use<self_remove>();
+                me->check_callback = check_cb;
+                me->lock_callback = lock_cb;
+                me->rollback_callback = rollback_cb;
+                me->waiter_obj = &get_data(task_obj);
+                me->lock_acquired = false;
+                init_enter_node_and_timer<Timed>(me, task_obj, address, user_data, data, node_type::enter_wait_and_lock, timer_state, time_point, bucket, should_notify, notify_tick);
+            }
+            if (should_notify)
+                notify_driver_of_timer(notify_tick);
+            return enter_result::parked;
+        }
     }
 
     void FT_API unlock_and_wait(
@@ -812,59 +1262,7 @@ namespace fast_task::futex {
         void* user_data,
         node_data data
     ) {
-        bucket_t& bucket = glob.futex_global.get_bucket(address);
-        bucket_t& lock_bucket = glob.futex_global.get_bucket(lock_address);
-        two_bucket_guard guard(bucket, lock_bucket);
-        mark_up_cb(address, user_data);
-        wait_node_t* waiting_node = nullptr;
-        if (make_unlock_cb(lock_address, ___more_wait_items_on(lock_bucket, lock_address, 1), user_data))
-            waiting_node = extract_one(lock_bucket, lock_address);
-        guard.unlock_b1();
-
-        if (check_cb(address, user_data) == check_result::ready) {
-            guard.unlock_b0();
-            if (waiting_node)
-                process_wakeups(waiting_node, 1);
-            return;
-        }
-
-        wait_node_t me;
-        me.wait_address = address;
-        me.next_wait_addr = lock_address;
-        me.next_wait_addr_check_callback = is_unlocked_cb;
-        me.check_data = user_data;
-        me.type = node_type::unlock_and_wait;
-        me.native_wake.store(0, std::memory_order_relaxed);
-        me.node_data = data.data;
-
-        auto loc = get_loc();
-        if (loc && loc->is_task_thread && loc->curr_task) {
-            get_data(loc->curr_task).reset_wait_flags();
-            me.waiter = loc->curr_task;
-            me.needs_awake_check = true;
-            me.is_timed_wait = false;
-            me.awake_check = get_data(loc->curr_task).get_awake_check();
-            make_wait(bucket, &me);
-            wait_node_cleanup_guard cleanup{me};
-            if (waiting_node) {
-                loc->pending_post_unlock_fn = &process_pending_wakeup;
-                loc->pending_post_unlock_arg = waiting_node;
-            }
-            swapCtxUnlock(*guard.release_b0());
-            cleanup.dismiss();
-            if (me.native_wake.load(std::memory_order_acquire) != 1)
-                cancel_or_wait_node(me);
-            if (auto* resumed_loc = get_loc(); resumed_loc && resumed_loc->curr_task)
-                get_data(resumed_loc->curr_task).reset_wait_flags();
-        } else {
-            make_wait(bucket, &me);
-            guard.unlock_b0();
-            if (waiting_node)
-                process_wakeups(waiting_node, 1);
-
-            for (uint32_t cur = me.native_wake.load(std::memory_order_acquire); cur != 1; cur = me.native_wake.load(std::memory_order_acquire))
-                native_futex_wait(&me.native_wake, cur);
-        }
+        (void)unlock_and_wait_impl<false>(address, mark_up_cb, check_cb, lock_address, make_unlock_cb, is_unlocked_cb, fast_task::time_point::max(), user_data, data);
     }
 
     bool FT_API unlock_and_wait_until(
@@ -878,77 +1276,7 @@ namespace fast_task::futex {
         void* user_data,
         node_data data
     ) {
-        bucket_t& bucket = glob.futex_global.get_bucket(address);
-        bucket_t& lock_bucket = glob.futex_global.get_bucket(lock_address);
-        two_bucket_guard guard(bucket, lock_bucket);
-        mark_up_cb(address, user_data);
-        wait_node_t* waiting_node = nullptr;
-        if (make_unlock_cb(lock_address, ___more_wait_items_on(lock_bucket, lock_address, 1), user_data))
-            waiting_node = extract_one(lock_bucket, lock_address);
-        guard.unlock_b1();
-
-        if (check_cb(address, user_data) == check_result::ready) {
-            guard.unlock_b0();
-            if (waiting_node)
-                process_wakeups(waiting_node, 1);
-            return true;
-        }
-
-        if (fast_task::is_no_deadline(time_point) || fast_task::clock::now() >= time_point) {
-            guard.unlock_b0();
-            if (waiting_node)
-                process_wakeups(waiting_node, 1);
-            return false;
-        }
-
-        wait_node_t me;
-        me.wait_address = address;
-        me.next_wait_addr = lock_address;
-        me.next_wait_addr_check_callback = is_unlocked_cb;
-        me.check_data = user_data;
-        me.type = node_type::unlock_and_wait;
-        me.native_wake.store(0, std::memory_order_relaxed);
-        me.node_data = data.data;
-
-        auto loc = get_loc();
-        if (loc && loc->is_task_thread && loc->curr_task) {
-            const bool unbounded = (time_point == fast_task::time_point::max());
-            get_data(loc->curr_task).reset_wait_flags();
-            me.waiter = loc->curr_task;
-            me.needs_awake_check = true;
-            me.is_timed_wait = !unbounded;
-            me.awake_check = get_data(loc->curr_task).get_awake_check();
-            make_wait(bucket, &me);
-
-            timer_node timer{};
-            if (!unbounded) {
-                loc->pending_timer = time_point;
-                loc->pending_timer_node = &timer;
-            }
-            wait_node_cleanup_guard cleanup{me};
-            if (waiting_node) {
-                loc->pending_post_unlock_fn = &process_pending_wakeup;
-                loc->pending_post_unlock_arg = waiting_node;
-            }
-            swapCtxUnlock(*guard.release_b0());
-            cleanup.dismiss();
-
-            const bool timed_out = get_loc()->curr_task.has_wait_timed_out();
-            if (timed_out || me.native_wake.load(std::memory_order_acquire) != 1)
-                return cancel_or_wait_node(me);
-            return true;
-        } else {
-            make_wait(bucket, &me);
-            guard.unlock_b0();
-            if (waiting_node)
-                process_wakeups(waiting_node, 1);
-
-            for (uint32_t cur = me.native_wake.load(std::memory_order_acquire); cur != 1; cur = me.native_wake.load(std::memory_order_acquire)) {
-                if (!native_futex_wait_until(&me.native_wake, cur, time_point))
-                    return cancel_or_wait_node(me);
-            }
-            return true;
-        }
+        return unlock_and_wait_impl<true>(address, mark_up_cb, check_cb, lock_address, make_unlock_cb, is_unlocked_cb, time_point, user_data, data);
     }
 
     enter_result FT_API enter_wait_on_address(
@@ -959,24 +1287,7 @@ namespace fast_task::futex {
         void* user_data,
         node_data data
     ) {
-        bucket_t& bucket = glob.futex_global.get_bucket(address);
-        std::lock_guard guard(bucket.lock);
-
-        if (check_cb(address, user_data) == check_result::ready)
-            return enter_result::ready;
-
-        wait_node_t* me = state.template use<self_remove>();
-        get_data(task_obj).set_awaked(false);
-        me->wait_address = address;
-        me->waiter = task_obj;
-        me->needs_awake_check = true;
-        me->is_timed_wait = false;
-        me->awake_check = get_data(task_obj).get_awake_check();
-        me->type = node_type::wait;
-        me->native_wake.store(0, std::memory_order_relaxed);
-        me->node_data = data.data;
-        make_wait(bucket, me);
-        return enter_result::parked;
+        return enter_wait_on_address_impl<false>(task_obj, address, check_cb, state, nullptr, fast_task::time_point::max(), user_data, data);
     }
 
     enter_result FT_API enter_wait_on_address_until(
@@ -989,39 +1300,7 @@ namespace fast_task::futex {
         void* user_data,
         node_data data
     ) {
-        bucket_t& bucket = glob.futex_global.get_bucket(address);
-        bool should_notify = false;
-        uint64_t notify_tick = 0;
-        {
-            std::lock_guard guard(bucket.lock);
-
-            if (check_cb(address, user_data) == check_result::ready)
-                return enter_result::ready;
-
-            if (fast_task::is_no_deadline(time_point) || fast_task::clock::now() >= time_point) {
-                get_data(task_obj).set_time_end(true);
-                return enter_result::timed_out;
-            }
-
-            const bool unbounded = (time_point == fast_task::time_point::max());
-            wait_node_t* me = state.template use<self_remove>();
-            get_data(task_obj).reset_wait_flags();
-            me->wait_address = address;
-            me->waiter = task_obj;
-            me->needs_awake_check = true;
-            me->is_timed_wait = !unbounded;
-            me->awake_check = get_data(task_obj).get_awake_check();
-            me->type = node_type::wait;
-            me->native_wake.store(0, std::memory_order_relaxed);
-            me->node_data = data.data;
-            make_wait(bucket, me);
-
-            if (!unbounded)
-                should_notify = fast_task::arm_inline_task_timer(task_obj, timer_state, time_point, notify_tick);
-        }
-        if (should_notify)
-            notify_driver_of_timer(notify_tick);
-        return enter_result::parked;
+        return enter_wait_on_address_impl<true>(task_obj, address, check_cb, state, &timer_state, time_point, user_data, data);
     }
 
     enter_result FT_API enter_unlock_and_wait(
@@ -1036,38 +1315,7 @@ namespace fast_task::futex {
         void* user_data,
         node_data data
     ) {
-        bucket_t& bucket = glob.futex_global.get_bucket(address);
-        bucket_t& lock_bucket = glob.futex_global.get_bucket(lock_address);
-        wait_node_t* waiting_node = nullptr;
-        enter_result result = enter_result::parked;
-        {
-            two_bucket_guard guard(bucket, lock_bucket);
-            mark_up_cb(address, user_data);
-            if (make_unlock_cb(lock_address, ___more_wait_items_on(lock_bucket, lock_address, 1), user_data))
-                waiting_node = extract_one(lock_bucket, lock_address);
-            guard.unlock_b1();
-            if (check_cb(address, user_data) == check_result::ready) {
-                result = enter_result::ready;
-            } else {
-                wait_node_t* me = state.template use<self_remove>();
-                get_data(task_obj).set_awaked(false);
-                me->wait_address = address;
-                me->next_wait_addr = lock_address;
-                me->next_wait_addr_check_callback = is_unlocked_cb;
-                me->check_data = user_data;
-                me->waiter = task_obj;
-                me->needs_awake_check = true;
-                me->is_timed_wait = false;
-                me->awake_check = get_data(task_obj).get_awake_check();
-                me->type = node_type::unlock_and_wait;
-                me->native_wake.store(0, std::memory_order_relaxed);
-                me->node_data = data.data;
-                make_wait(bucket, me);
-            }
-        }
-        if (waiting_node)
-            process_wakeups(waiting_node, 1);
-        return result;
+        return enter_unlock_and_wait_impl<false>(task_obj, address, mark_up_cb, check_cb, lock_address, make_unlock_cb, is_unlocked_cb, state, nullptr, fast_task::time_point::max(), user_data, data);
     }
 
     enter_result FT_API enter_unlock_and_wait_until(
@@ -1084,49 +1332,7 @@ namespace fast_task::futex {
         void* user_data,
         node_data data
     ) {
-        bucket_t& bucket = glob.futex_global.get_bucket(address);
-        bucket_t& lock_bucket = glob.futex_global.get_bucket(lock_address);
-        wait_node_t* waiting_node = nullptr;
-        enter_result result = enter_result::parked;
-        bool should_notify = false;
-        uint64_t notify_tick = 0;
-        {
-            two_bucket_guard guard(bucket, lock_bucket);
-            mark_up_cb(address, user_data);
-            if (make_unlock_cb(lock_address, ___more_wait_items_on(lock_bucket, lock_address, 1), user_data))
-                waiting_node = extract_one(lock_bucket, lock_address);
-            guard.unlock_b1();
-            if (check_cb(address, user_data) == check_result::ready) {
-                result = enter_result::ready;
-            } else if (fast_task::is_no_deadline(time_point) || fast_task::clock::now() >= time_point) {
-                get_data(task_obj).set_time_end(true);
-                result = enter_result::timed_out;
-            } else {
-                const bool unbounded = (time_point == fast_task::time_point::max());
-                wait_node_t* me = state.template use<self_remove>();
-                get_data(task_obj).reset_wait_flags();
-                me->wait_address = address;
-                me->next_wait_addr = lock_address;
-                me->next_wait_addr_check_callback = is_unlocked_cb;
-                me->check_data = user_data;
-                me->waiter = task_obj;
-                me->needs_awake_check = true;
-                me->is_timed_wait = !unbounded;
-                me->awake_check = get_data(task_obj).get_awake_check();
-                me->type = node_type::unlock_and_wait;
-                me->native_wake.store(0, std::memory_order_relaxed);
-                me->node_data = data.data;
-                make_wait(bucket, me);
-
-                if (!unbounded)
-                    should_notify = fast_task::arm_inline_task_timer(task_obj, timer_state, time_point, notify_tick);
-            }
-        }
-        if (should_notify)
-            notify_driver_of_timer(notify_tick);
-        if (waiting_node)
-            process_wakeups(waiting_node, 1);
-        return result;
+        return enter_unlock_and_wait_impl<true>(task_obj, address, mark_up_cb, check_cb, lock_address, make_unlock_cb, is_unlocked_cb, state, &timer_state, time_point, user_data, data);
     }
 
     enter_result FT_API enter_wait_on_address_lock(
@@ -1139,33 +1345,7 @@ namespace fast_task::futex {
         node_data data,
         rollback_callback rollback_cb
     ) {
-        bucket_t& bucket = glob.futex_global.get_bucket(address);
-        std::unique_lock guard(bucket.lock);
-
-        while (check_cb(address, user_data) == check_result::ready) {
-            if (lock_cb(address, task_obj, data, user_data))
-                return enter_result::ready;
-        }
-
-        wait_node_t* me = state.template use<self_remove>();
-        get_data(task_obj).set_awaked(false);
-        me->wait_address = address;
-        me->check_callback = check_cb;
-        me->check_data = user_data;
-        me->lock_callback = lock_cb;
-        me->rollback_callback = rollback_cb;
-        me->waiter = task_obj;
-        me->waiter_obj = &get_data(task_obj);
-        me->owner_task_id = task_obj.get_id();
-        me->needs_awake_check = true;
-        me->is_timed_wait = false;
-        me->lock_acquired = false;
-        me->awake_check = get_data(task_obj).get_awake_check();
-        me->type = node_type::enter_wait_and_lock;
-        me->native_wake.store(0, std::memory_order_relaxed);
-        me->node_data = data.data;
-        make_wait(bucket, me);
-        return enter_result::parked;
+        return enter_wait_on_address_lock_impl<false>(task_obj, address, check_cb, lock_cb, state, nullptr, fast_task::time_point::max(), user_data, data, rollback_cb);
     }
 
     enter_result FT_API enter_wait_on_address_lock_until(
@@ -1180,48 +1360,7 @@ namespace fast_task::futex {
         node_data data,
         rollback_callback rollback_cb
     ) {
-        bucket_t& bucket = glob.futex_global.get_bucket(address);
-        bool should_notify = false;
-        uint64_t notify_tick = 0;
-        {
-            std::unique_lock guard(bucket.lock);
-
-            while (check_cb(address, user_data) == check_result::ready) {
-                if (lock_cb(address, task_obj, data, user_data))
-                    return enter_result::ready;
-            }
-
-            if (fast_task::is_no_deadline(time_point) || fast_task::clock::now() >= time_point) {
-                get_data(task_obj).set_time_end(true);
-                return enter_result::timed_out;
-            }
-
-            const bool unbounded = (time_point == fast_task::time_point::max());
-            wait_node_t* me = state.template use<self_remove>();
-            get_data(task_obj).reset_wait_flags();
-            me->wait_address = address;
-            me->check_callback = check_cb;
-            me->check_data = user_data;
-            me->lock_callback = lock_cb;
-            me->rollback_callback = rollback_cb;
-            me->waiter = task_obj;
-            me->waiter_obj = &get_data(task_obj);
-            me->owner_task_id = task_obj.get_id();
-            me->needs_awake_check = true;
-            me->is_timed_wait = !unbounded;
-            me->lock_acquired = false;
-            me->awake_check = get_data(task_obj).get_awake_check();
-            me->type = node_type::enter_wait_and_lock;
-            me->native_wake.store(0, std::memory_order_relaxed);
-            me->node_data = data.data;
-            make_wait(bucket, me);
-
-            if (!unbounded)
-                should_notify = fast_task::arm_inline_task_timer(task_obj, timer_state, time_point, notify_tick);
-        }
-        if (should_notify)
-            notify_driver_of_timer(notify_tick);
-        return enter_result::parked;
+        return enter_wait_on_address_lock_impl<true>(task_obj, address, check_cb, lock_cb, state, &timer_state, time_point, user_data, data, rollback_cb);
     }
 
     size_t FT_API wake_and_requeue_on_address(void* address, size_t process_count, size_t wake_count) {
@@ -1343,12 +1482,13 @@ namespace fast_task::futex {
                 bucket_t& bucket = glob.futex_global.get_bucket(address);
                 fast_task::unique_lock guard(bucket.lock);
                 bool has_match = false;
-                for (wait_node_t* w = find_addr_head(bucket, address); w; w = w->next_waiter) {
+                for_each_waiter(find_addr_head(bucket, address), [&](wait_node_t* w) noexcept {
                     if (select_cb(w->wait_address, {w->node_data}, true, user_data)) {
                         has_match = true;
-                        break;
+                        return false;
                     }
-                }
+                    return true;
+                });
                 pre_release(address, 0, has_match, user_data);
             }
             return 0;
@@ -1371,12 +1511,13 @@ namespace fast_task::futex {
             }
 
             wait_node_t* first_match = nullptr;
-            for (wait_node_t* w = curr; w; w = w->next_waiter) {
+            for_each_waiter(curr, [&](wait_node_t* w) noexcept {
                 if (select_cb(w->wait_address, {w->node_data}, true, user_data)) {
                     first_match = w;
-                    break;
+                    return false;
                 }
-            }
+                return true;
+            });
             if (pre_released && first_match && first_match->type == node_type::enter_wait_and_lock && first_match->check_callback && first_match->check_callback(address, first_match->check_data) == check_result::park)
                 return total_woken;
 
@@ -1384,12 +1525,13 @@ namespace fast_task::futex {
             size_t extracted = extract_waiters_selected(bucket, curr, remaining_to_wake, select_cb, user_data, to_wake_head, to_wake_tail);
 
             bool has_remaining = false;
-            for (wait_node_t* it = find_addr_head(bucket, address); it; it = it->next_waiter) {
+            for_each_waiter(find_addr_head(bucket, address), [&](wait_node_t* it) noexcept {
                 if (select_cb(it->wait_address, {it->node_data}, false, user_data)) {
                     has_remaining = true;
-                    break;
+                    return false;
                 }
-            }
+                return true;
+            });
 
             if (!pre_released || !has_remaining) {
                 if (pre_release)
@@ -1413,12 +1555,13 @@ namespace fast_task::futex {
             bucket_t& bucket = glob.futex_global.get_bucket(address);
             fast_task::lock_guard guard(bucket.lock);
             size_t count = 0;
-            for (wait_node_t* curr = find_addr_head(bucket, address); curr; curr = curr->next_waiter) {
+            for_each_waiter(find_addr_head(bucket, address), [&](wait_node_t* curr) noexcept {
                 if constexpr (!FilterKey)
                     ++count;
                 else if (curr->node_data == key.data)
                     ++count;
-            }
+                return true;
+            });
             if (callback)
                 callback(address, data, count);
             return count;
@@ -1430,16 +1573,17 @@ namespace fast_task::futex {
             fast_task::lock_guard guard(bucket.lock);
             size_t count = 0;
             bool result = false;
-            for (wait_node_t* curr = find_addr_head(bucket, address); curr; curr = curr->next_waiter) {
+            for_each_waiter(find_addr_head(bucket, address), [&](wait_node_t* curr) noexcept {
                 if constexpr (FilterKey) {
                     if (curr->node_data != key.data)
-                        continue;
+                        return true;
                 }
                 if (++count > check_count) {
                     result = true;
-                    break;
+                    return false;
                 }
-            }
+                return true;
+            });
             if (callback)
                 callback(address, data, result);
             return result;
@@ -1450,10 +1594,10 @@ namespace fast_task::futex {
             bucket_t& bucket = glob.futex_global.get_bucket(address);
             fast_task::lock_guard guard(bucket.lock);
             size_t count = 0;
-            for (wait_node_t* curr = find_addr_head(bucket, address); curr; curr = curr->next_waiter) {
+            for_each_waiter(find_addr_head(bucket, address), [&](wait_node_t* curr) noexcept {
                 if constexpr (FilterKey) {
                     if (curr->node_data != key.data)
-                        continue;
+                        return true;
                 }
                 waiter_info info{
                     .task_id = curr->waiter ? curr->waiter.get_id() : 0,
@@ -1462,7 +1606,8 @@ namespace fast_task::futex {
                 };
                 callback(address, data, info);
                 ++count;
-            }
+                return true;
+            });
             return count;
         }
     }

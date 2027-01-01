@@ -30,7 +30,7 @@ namespace fast_task::net {
         socklen_t peer_len = 0;
         if (!copy_sockaddr_for_socket(ip_port, use_ipv6, peer_addr, peer_len))
             return polyfill::unexpected(std::error_code(EAFNOSUPPORT, std::system_category()));
-        int sock = ::socket(use_ipv6 ? AF_INET6 : AF_INET, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, IPPROTO_UDP);
+        int sock = create_posix_socket(use_ipv6 ? AF_INET6 : AF_INET, SOCK_DGRAM, IPPROTO_UDP);
         if (sock == -1)
             return polyfill::unexpected(std::error_code(errno, std::system_category()));
         udp_peer p;
@@ -59,7 +59,7 @@ namespace fast_task::net {
         close_fd_sync(handle, common_net_completion_mgr(), [](int) {});
     }
 
-    bool udp_peer::enter_recv(const task& t, opaque_network_state& state, uint32_t& bytes_read, std::span<uint8_t> data) {
+    bool udp_peer::enter_recv(const task& t, opaque_network_state& state, uint32_t& bytes_read, std::span<uint8_t> data, fast_task::time_point dl) {
         const int fd = handle ? handle->get_socket() : INVALID_SOCKET;
         if (fd == INVALID_SOCKET) {
             bytes_read = 0;
@@ -78,14 +78,15 @@ namespace fast_task::net {
                 })) {
             return true;
         }
-        auto& ns = *state.use<udp_recv_state>(common_net_completion_mgr(), nullptr, &bytes_read, data.data(), data.size());
-        if (!arm_linux_net_deadline(ns, 0)) {
+        auto& ns = *state.use<udp_msg_state>(common_net_completion_mgr(), nullptr, &bytes_read);
+        ns.payload->set_single_iov(data.data(), data.size());
+        if (!arm_linux_net_deadline(ns, dl, 0)) {
             bytes_read = 0;
             return true;
         }
         ns.awaiting_task = t;
         try {
-            io::post_op(&ns, {.op = io::io_op::recvmsg, .fd = fd, .msg = &ns.msg});
+            io::post_op(&ns, {.op = io::io_op::recvmsg, .fd = fd, .msg = &ns.payload->msg});
         } catch (...) {
             fast_task::io_deadline_node::disarm(ns.deadline);
             throw;
@@ -93,7 +94,7 @@ namespace fast_task::net {
         return false;
     }
 
-    bool udp_peer::enter_send(const task& t, opaque_network_state& state, uint32_t& bytes_sent, std::span<const uint8_t> data) {
+    bool udp_peer::enter_send(const task& t, opaque_network_state& state, uint32_t& bytes_sent, std::span<const uint8_t> data, fast_task::time_point dl) {
         const int fd = handle ? handle->get_socket() : INVALID_SOCKET;
         if (fd == INVALID_SOCKET) {
             bytes_sent = 0;
@@ -112,14 +113,15 @@ namespace fast_task::net {
                 })) {
             return true;
         }
-        auto& ns = *state.use<udp_send_state>(common_net_completion_mgr(), &bytes_sent, data.data(), data.size());
-        if (!arm_linux_net_deadline(ns, 0)) {
+        auto& ns = *state.use<udp_msg_state>(common_net_completion_mgr(), nullptr, &bytes_sent);
+        ns.payload->set_single_iov(data.data(), data.size());
+        if (!arm_linux_net_deadline(ns, dl, 0)) {
             bytes_sent = 0;
             return true;
         }
         ns.awaiting_task = t;
         try {
-            io::post_op(&ns, {.op = io::io_op::sendmsg, .fd = fd, .flags = MSG_NOSIGNAL, .msg = &ns.msg});
+            io::post_op(&ns, {.op = io::io_op::sendmsg, .fd = fd, .flags = MSG_NOSIGNAL, .msg = &ns.payload->msg});
         } catch (...) {
             fast_task::io_deadline_node::disarm(ns.deadline);
             throw;
@@ -127,32 +129,22 @@ namespace fast_task::net {
         return false;
     }
 
-    bool udp_peer::enter_recvv(const task& t, opaque_network_state& state, uint32_t& bytes_read, std::span<std::span<uint8_t>> buffers) {
+    bool udp_peer::enter_recvv(const task& t, opaque_network_state& state, uint32_t& bytes_read, std::span<std::span<uint8_t>> buffers, fast_task::time_point dl) {
         const int fd = handle ? handle->get_socket() : INVALID_SOCKET;
         if (fd == INVALID_SOCKET) {
             bytes_read = 0;
             store_sync_net_error(state, EBADF);
             return true;
         }
-        auto& ns = *state.use<udp_peer_iov_state>(common_net_completion_mgr(), &bytes_read);
-        ns.bufs = alloc_iovecs(buffers.size(), udp_peer_iov_state::inline_cap, ns.inline_bufs, ns.alloc_tier);
-        size_t count = 0;
-        for (const auto& span : buffers) {
-            if (!span.empty()) {
-                ns.bufs[count].iov_base = span.data();
-                ns.bufs[count].iov_len = span.size();
-                count++;
-            }
-        }
-        ns.msg.msg_iov = ns.bufs;
-        ns.msg.msg_iovlen = count;
-        if (!arm_linux_net_deadline(ns, 0)) {
+        auto& ns = *state.use<udp_msg_state>(common_net_completion_mgr(), nullptr, &bytes_read);
+        ns.payload->set_iovs(buffers);
+        if (!arm_linux_net_deadline(ns, dl, 0)) {
             bytes_read = 0;
             return true;
         }
         ns.awaiting_task = t;
         try {
-            io::post_op(&ns, {.op = io::io_op::recvmsg, .fd = fd, .msg = &ns.msg});
+            io::post_op(&ns, {.op = io::io_op::recvmsg, .fd = fd, .msg = &ns.payload->msg});
         } catch (...) {
             fast_task::io_deadline_node::disarm(ns.deadline);
             throw;
@@ -160,32 +152,22 @@ namespace fast_task::net {
         return false;
     }
 
-    bool udp_peer::enter_sendv(const task& t, opaque_network_state& state, uint32_t& bytes_sent, std::span<const std::span<const uint8_t>> data) {
+    bool udp_peer::enter_sendv(const task& t, opaque_network_state& state, uint32_t& bytes_sent, std::span<const std::span<const uint8_t>> data, fast_task::time_point dl) {
         const int fd = handle ? handle->get_socket() : INVALID_SOCKET;
         if (fd == INVALID_SOCKET) {
             bytes_sent = 0;
             store_sync_net_error(state, EBADF);
             return true;
         }
-        auto& ns = *state.use<udp_peer_iov_state>(common_net_completion_mgr(), &bytes_sent);
-        ns.bufs = alloc_iovecs(data.size(), udp_peer_iov_state::inline_cap, ns.inline_bufs, ns.alloc_tier);
-        size_t count = 0;
-        for (const auto& span : data) {
-            if (!span.empty()) {
-                ns.bufs[count].iov_base = const_cast<uint8_t*>(span.data());
-                ns.bufs[count].iov_len = span.size();
-                count++;
-            }
-        }
-        ns.msg.msg_iov = ns.bufs;
-        ns.msg.msg_iovlen = count;
-        if (!arm_linux_net_deadline(ns, 0)) {
+        auto& ns = *state.use<udp_msg_state>(common_net_completion_mgr(), nullptr, &bytes_sent);
+        ns.payload->set_iovs(data);
+        if (!arm_linux_net_deadline(ns, dl, 0)) {
             bytes_sent = 0;
             return true;
         }
         ns.awaiting_task = t;
         try {
-            io::post_op(&ns, {.op = io::io_op::sendmsg, .fd = fd, .flags = MSG_NOSIGNAL, .msg = &ns.msg});
+            io::post_op(&ns, {.op = io::io_op::sendmsg, .fd = fd, .flags = MSG_NOSIGNAL, .msg = &ns.payload->msg});
         } catch (...) {
             fast_task::io_deadline_node::disarm(ns.deadline);
             throw;
@@ -193,30 +175,8 @@ namespace fast_task::net {
         return false;
     }
 
-    bool udp_peer::enter_close(const task& t, opaque_network_state& state) {
-        if (!handle)
-            return true;
-        int fd = handle->detach_socket();
-        if (fd == INVALID_SOCKET)
-            return true;
-        auto& ns = *state.use<native_state>(common_net_completion_mgr());
-        if (!arm_linux_net_deadline(ns, 0)) {
-            io::cleanup_fd(fd);
-            ::close(fd);
-            return true;
-        }
-        ns.awaiting_task = t;
-        try {
-            io::post_op(&ns, {.op = io::io_op::close, .fd = fd});
-        } catch (...) {
-            fast_task::io_deadline_node::disarm(ns.deadline);
-            if (!ns.is_in_flight()) {
-                io::cleanup_fd(fd);
-                ::close(fd);
-            }
-            throw;
-        }
-        return false;
+    bool udp_peer::enter_close(const task& t, opaque_network_state& state, fast_task::time_point deadline) {
+        return enter_close_fd(handle, t, state, common_net_completion_mgr(), [](int) {}, deadline);
     }
 }
 

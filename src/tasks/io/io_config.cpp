@@ -11,9 +11,11 @@
 #include <vector>
 
 #include <tasks/io/io_platform.hpp>
-#if FT_OS_LINUX
+#if FT_OS_POSIX
     #include <cerrno>
-    #include <sys/eventfd.h>
+    #if FT_OS_LINUX
+        #include <sys/eventfd.h>
+    #endif
     #include <tasks/io/linux/linux_state.hpp>
     #if FT_HAS_IO_URING
         #include <liburing.h>
@@ -35,14 +37,6 @@
 
 namespace fast_task::io {
     namespace detail {
-        std::atomic<bool> g_io_disabled{false};
-        std::atomic<bool> g_worker_uring_enabled{FT_HAS_IO_URING != 0};
-        std::atomic<bool> g_dedicated_polling{false};
-        std::atomic<uint8_t> g_submit_batch_size{32};
-        std::atomic<uint32_t> g_park_spin_iters{64};
-        std::atomic<uint8_t> g_active_backend{static_cast<uint8_t>(scheduler::io::active_backend::automatic)};
-        std::atomic<bool> g_io_initialized{false};
-
         namespace {
             // Immortal singleton avoids cross-TU static destruction ordering hazards vs
             // ~scheduler_runtime() -> io_reactor::shutdown() -> stop_dedicated_pollers() (A-05 / F-02).
@@ -74,6 +68,14 @@ namespace fast_task::io {
                     return scheduler::io::active_backend::iocp;
                 case active_backend_kind::disabled:
                     return scheduler::io::active_backend::disabled;
+                case active_backend_kind::posix_poll:
+                    return scheduler::io::active_backend::posix_poll;
+                case active_backend_kind::kqueue:
+                    return scheduler::io::active_backend::kqueue;
+                case active_backend_kind::thread_pool:
+                    return scheduler::io::active_backend::thread_pool;
+                case active_backend_kind::custom:
+                    return scheduler::io::active_backend::custom;
                 default:
                     return scheduler::io::active_backend::automatic;
                 }
@@ -175,15 +177,41 @@ namespace fast_task::io {
                     fast_task::lock_guard snap_lk(st.cfg_snap_lock);
                     st.cfg = next;
                 }
-                g_active_backend.store(static_cast<uint8_t>(to_public_backend(next.kind)), std::memory_order_release);
-                g_io_disabled.store(next.kind == active_backend_kind::disabled, std::memory_order_release);
-                g_worker_uring_enabled.store(worker_uring_on, std::memory_order_release);
-                g_dedicated_polling.store(dedicated, std::memory_order_release);
-                g_submit_batch_size.store(submit_batch, std::memory_order_release);
-                g_park_spin_iters.store(
+                auto& cfg_g = reactor_context().config;
+                cfg_g.active_backend.store(static_cast<uint8_t>(to_public_backend(next.kind)), std::memory_order_release);
+                cfg_g.disabled.store(next.kind == active_backend_kind::disabled, std::memory_order_release);
+                cfg_g.worker_uring_enabled.store(worker_uring_on, std::memory_order_release);
+                cfg_g.dedicated_polling.store(dedicated, std::memory_order_release);
+                cfg_g.submit_batch_size.store(submit_batch, std::memory_order_release);
+                cfg_g.park_spin_iters.store(
                     (next.kind == active_backend_kind::io_uring) ? next.uring.park_spin_iters : 64u,
                     std::memory_order_release
                 );
+                using ops_t = io_reactor_context::io_dispatch_ops;
+                static const ops_t disabled_ops{ops_t::cap_disabled, nullptr, nullptr, nullptr, nullptr};
+                static const ops_t dedicated_ops{ops_t::cap_dedicated_poll, nullptr, nullptr, nullptr, nullptr};
+                static const ops_t dedicated_pipes_ops{ops_t::cap_dedicated_poll | ops_t::cap_sendfile_pipes, nullptr, nullptr, nullptr, nullptr};
+                static const ops_t worker_pipes_ops{ops_t::cap_sendfile_pipes, nullptr, nullptr, nullptr, nullptr};
+                static const ops_t worker_no_pipes_ops{0u, nullptr, nullptr, nullptr, nullptr};
+
+                bool need_pipes = false;
+#if FT_HAS_IO_URING
+                if (next.kind == active_backend_kind::auto_default || next.kind == active_backend_kind::io_uring)
+                    need_pipes = true;
+#endif
+                if (next.kind == active_backend_kind::custom && next.custom.vtable)
+                    need_pipes = (next.custom.vtable->capabilities & static_cast<uint32_t>(scheduler::io::capability::sendfile_pipes)) != 0;
+
+                const ops_t* chosen = &worker_no_pipes_ops;
+                if (next.kind == active_backend_kind::disabled)
+                    chosen = &disabled_ops;
+                else if (dedicated && need_pipes)
+                    chosen = &dedicated_pipes_ops;
+                else if (dedicated)
+                    chosen = &dedicated_ops;
+                else if (need_pipes)
+                    chosen = &worker_pipes_ops;
+                reactor_context().ops.store(chosen, std::memory_order_release);
                 if (mark_initialized)
                     mark_io_initialized();
             }
@@ -292,7 +320,7 @@ namespace fast_task::io {
                 old->shutdown_drain();
                 delete old;
             }
-            detail::g_io_initialized.store(false, std::memory_order_release);
+            ctx.config.initialized.store(false, std::memory_order_release);
             glob.driver.wake();
             detail::publish_config_atomics(
                 io_runtime_config{},
@@ -307,11 +335,11 @@ namespace fast_task::io {
 
 namespace fast_task::scheduler::io {
     active_backend current_backend() noexcept {
-        return static_cast<active_backend>(fast_task::io::detail::g_active_backend.load(std::memory_order_acquire));
+        return static_cast<active_backend>(fast_task::io::detail::reactor_context().config.active_backend.load(std::memory_order_acquire));
     }
 
     configure_result configure(const backend::io_uring& config) noexcept {
-#if FT_OS_WINDOWS
+#if !FT_OS_LINUX
         (void)config;
         return configure_result::invalid_os;
 #else
@@ -366,7 +394,7 @@ namespace fast_task::scheduler::io {
     }
 
     configure_result configure(const backend::epoll& config) noexcept {
-#if FT_OS_WINDOWS
+#if !FT_OS_LINUX
         (void)config;
         return configure_result::invalid_os;
 #else
@@ -444,6 +472,153 @@ namespace fast_task::scheduler::io {
             [](const fast_task::io::io_runtime_config& cfg) -> fast_task::io::io_backend* {
                 const auto opts = fast_task::io::detail::to_iocp_options(cfg);
                 return fast_task::io::detail::create_iocp_reactor(opts);
+            }
+        );
+#endif
+    }
+
+    configure_result configure(const backend::kqueue& config) noexcept {
+#if !FT_HAS_KQUEUE
+        (void)config;
+        return configure_result::unsupported_backend;
+#else
+        if (config.polling != polling_mode::workers &&
+            config.polling != polling_mode::dedicated_threads)
+            return configure_result::invalid_config;
+        if (config.polling == polling_mode::dedicated_threads && config.poller_threads != 1)
+            return configure_result::invalid_config;
+        if (config.fast_fd_table_limit < 64u || config.fast_fd_table_limit > 1048576u ||
+            config.submit_batch_size == 0 || config.submit_batch_size > 64u ||
+            config.max_events_per_wait < 8u || config.max_events_per_wait > 512u)
+            return configure_result::invalid_config;
+        fast_task::io::io_runtime_config next{};
+        next.kind = fast_task::io::active_backend_kind::kqueue;
+        next.kqueue = config;
+        const bool dedicated = (config.polling == polling_mode::dedicated_threads);
+        return fast_task::io::detail::apply_config(
+            next, dedicated, config.poller_threads, false, config.submit_batch_size,
+            [](const fast_task::io::io_runtime_config& cfg) -> fast_task::io::io_backend* {
+                int err = 0;
+                const auto opts = fast_task::io::detail::to_kqueue_options(cfg);
+                if (auto* b = fast_task::io::detail::create_kqueue_reactor(-1, err, opts))
+                    return b;
+                throw std::runtime_error("kqueue init failed");
+            }
+        );
+#endif
+    }
+
+    configure_result configure(const backend::posix_poll& config) noexcept {
+#if FT_OS_WINDOWS
+        (void)config;
+        return configure_result::invalid_os;
+#else
+        if (config.polling != polling_mode::workers &&
+            config.polling != polling_mode::dedicated_threads)
+            return configure_result::invalid_config;
+        if (config.polling == polling_mode::dedicated_threads && config.poller_threads != 1)
+            return configure_result::invalid_config;
+        if (config.submit_batch_size == 0 || config.submit_batch_size > 64u)
+            return configure_result::invalid_config;
+        fast_task::io::io_runtime_config next{};
+        next.kind = fast_task::io::active_backend_kind::posix_poll;
+        next.posix_poll = config;
+        const bool dedicated = (config.polling == polling_mode::dedicated_threads);
+        return fast_task::io::detail::apply_config(
+            next, dedicated, config.poller_threads, false, config.submit_batch_size,
+            [](const fast_task::io::io_runtime_config& cfg) -> fast_task::io::io_backend* {
+                int err = 0;
+                const auto opts = fast_task::io::detail::to_posix_poll_options(cfg);
+                int wfd_write = -1;
+                const int wfd_read = fast_task::io::detail::create_wakeup_fd(wfd_write);
+                if (wfd_read < 0)
+                    throw std::runtime_error("wakeup fd init failed");
+                if (auto* b = fast_task::io::detail::create_posix_poll_reactor(wfd_read, err, opts)) {
+                    b->wakeup_write_fd = (wfd_write != wfd_read) ? wfd_write : -1;
+                    return b;
+                }
+                ::close(wfd_read);
+                if (wfd_write >= 0 && wfd_write != wfd_read)
+                    ::close(wfd_write);
+                throw std::runtime_error("posix_poll init failed");
+            }
+        );
+#endif
+    }
+
+    configure_result configure(const backend::thread_pool& config) noexcept {
+#if FT_OS_WINDOWS
+        (void)config;
+        return configure_result::invalid_os;
+#else
+        if (config.submit_batch_size == 0 || config.submit_batch_size > 64u)
+            return configure_result::invalid_config;
+        fast_task::io::io_runtime_config next{};
+        next.kind = fast_task::io::active_backend_kind::thread_pool;
+        next.thread_pool = config;
+        return fast_task::io::detail::apply_config(
+            next, false, 0, false, config.submit_batch_size,
+            [](const fast_task::io::io_runtime_config& cfg) -> fast_task::io::io_backend* {
+                int err = 0;
+                const auto opts = fast_task::io::detail::to_thread_pool_options(cfg);
+                int wfd_write = -1;
+                const int wfd_read = fast_task::io::detail::create_wakeup_fd(wfd_write);
+                if (wfd_read < 0)
+                    throw std::runtime_error("wakeup fd init failed");
+                if (auto* b = fast_task::io::detail::create_thread_pool_reactor(wfd_read, err, opts)) {
+                    b->wakeup_write_fd = (wfd_write != wfd_read) ? wfd_write : -1;
+                    return b;
+                }
+                ::close(wfd_read);
+                if (wfd_write >= 0 && wfd_write != wfd_read)
+                    ::close(wfd_write);
+                throw std::runtime_error("thread_pool init failed");
+            }
+        );
+#endif
+    }
+
+    configure_result configure(const backend::custom& config) noexcept {
+#if FT_OS_WINDOWS
+        (void)config;
+        return configure_result::unsupported_backend;
+#else
+        if (!config.vtable ||
+            config.vtable->struct_size < sizeof(custom_backend_vtable) ||
+            config.vtable->abi_version != fast_task::abi_version() ||
+            !config.vtable->submit) {
+            return configure_result::invalid_config;
+        }
+        if (config.polling != polling_mode::workers &&
+            config.polling != polling_mode::dedicated_threads)
+            return configure_result::invalid_config;
+        if (config.polling == polling_mode::dedicated_threads &&
+            (config.poller_threads == 0 || config.poller_threads > 256u))
+            return configure_result::invalid_config;
+        fast_task::io::io_runtime_config next{};
+        next.kind = fast_task::io::active_backend_kind::custom;
+        next.custom = config;
+        const bool dedicated = (config.polling == polling_mode::dedicated_threads);
+        return fast_task::io::detail::apply_config(
+            next, dedicated, config.poller_threads, false, 32,
+            [](const fast_task::io::io_runtime_config& cfg) -> fast_task::io::io_backend* {
+                int err = 0;
+                int wfd_write = -1;
+                const int wfd_read = fast_task::io::detail::create_wakeup_fd(wfd_write);
+                if (wfd_read < 0)
+                    throw std::runtime_error("wakeup fd init failed");
+                const fast_task::io::detail::blocking_pool_lane_config fast{
+                    cfg.custom.blocking_pool.fast_threads, cfg.custom.blocking_pool.max_fast_queue};
+                const fast_task::io::detail::blocking_pool_lane_config slow{
+                    cfg.custom.blocking_pool.slow_threads, cfg.custom.blocking_pool.max_slow_queue};
+                if (auto* b = fast_task::io::detail::create_custom_reactor(wfd_read, cfg.custom.vtable, fast, slow, err)) {
+                    b->wakeup_write_fd = (wfd_write != wfd_read) ? wfd_write : -1;
+                    return b;
+                }
+                ::close(wfd_read);
+                if (wfd_write >= 0 && wfd_write != wfd_read)
+                    ::close(wfd_write);
+                throw std::runtime_error("custom backend init failed");
             }
         );
 #endif

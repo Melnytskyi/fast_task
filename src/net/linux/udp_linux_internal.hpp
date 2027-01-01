@@ -12,18 +12,10 @@
 #include "net_linux_common.hpp"
 
 namespace fast_task::net {
-    union FT_API_LOCAL udp_sockaddr_compact {
-        sockaddr_in6 v6;
-        sockaddr_in v4;
-    };
+    using udp_sockaddr_compact = sockaddr_compact;
 
     inline bool copy_udp_sockaddr(const address& addr, bool is_ipv6_socket, udp_sockaddr_compact& out, socklen_t& out_len) noexcept {
-        sockaddr_storage tmp{};
-        if (!copy_sockaddr_for_socket(addr, is_ipv6_socket, tmp, out_len) || out_len > sizeof(out))
-            return false;
-        std::memset(&out, 0, sizeof(out));
-        std::memcpy(&out, &tmp, static_cast<size_t>(out_len));
-        return true;
+        return copy_sockaddr_compact(addr, is_ipv6_socket, out, out_len);
     }
 
     class udp_handle : public detail::small_64_pooled {
@@ -99,14 +91,26 @@ namespace fast_task::net {
 
             if (config.dont_fragment) {
                 if (ipv6_socket_) {
+    #if defined(IPV6_MTU_DISCOVER) && defined(IPV6_PMTUDISC_DO)
                     cfg = IPV6_PMTUDISC_DO;
                     if (setsockopt(fd, IPPROTO_IPV6, IPV6_MTU_DISCOVER, &cfg, sizeof(cfg)) == -1)
                         return false;
+    #elif defined(IPV6_DONTFRAG)
+                    cfg = 1;
+                    if (setsockopt(fd, IPPROTO_IPV6, IPV6_DONTFRAG, &cfg, sizeof(cfg)) == -1)
+                        return false;
+    #endif
                 }
                 if (config.allow_ip4 || !ipv6_socket_) {
+    #if defined(IP_MTU_DISCOVER) && defined(IP_PMTUDISC_DO)
                     cfg = IP_PMTUDISC_DO;
                     if (setsockopt(fd, IPPROTO_IP, IP_MTU_DISCOVER, &cfg, sizeof(cfg)) == -1)
                         return false;
+    #elif defined(IP_DONTFRAG)
+                    cfg = 1;
+                    if (setsockopt(fd, IPPROTO_IP, IP_DONTFRAG, &cfg, sizeof(cfg)) == -1)
+                        return false;
+    #endif
                 }
             }
 
@@ -156,162 +160,65 @@ namespace fast_task::net {
         }
     };
 
-    struct FT_API_LOCAL udp_recv_state : public native_state {
-        address* out_sender;
-        uint32_t* out_bytes;
-        int32_t bytes_io = 0;
-        struct iovec iov{};
-        struct msghdr msg{};
-        sockaddr_in6 sender_addr{};
-
-        udp_recv_state(io::io_callback h, address* sender, uint32_t* bytes, uint8_t* data, size_t size)
-            : native_state(h), out_sender(sender), out_bytes(bytes) {
-            out_processed_bytes = &bytes_io;
-            iov.iov_base = data;
-            iov.iov_len = size;
-            msg.msg_iov = &iov;
-            msg.msg_iovlen = 1;
-            if (sender) {
-                msg.msg_name = &sender_addr;
-                msg.msg_namelen = sizeof(sender_addr);
+    inline bool set_udp_multicast_group(udp_handle* handle, const address& multicast_group, bool join) noexcept {
+        if (!handle)
+            return false;
+        sockaddr_storage addr_storage{};
+        socklen_t addr_len = 0;
+        if (!copy_sockaddr_for_socket(multicast_group, true, addr_storage, addr_len))
+            return false;
+        auto family = multicast_group.get_family();
+        if (family == address::family::ipv4) {
+            struct ip_mreq mreq{};
+            if (addr_storage.ss_family == AF_INET6 && IN6_IS_ADDR_V4MAPPED(&reinterpret_cast<const sockaddr_in6*>(&addr_storage)->sin6_addr)) {
+                memcpy(&mreq.imr_multiaddr, &reinterpret_cast<const sockaddr_in6*>(&addr_storage)->sin6_addr.s6_addr[12], sizeof(mreq.imr_multiaddr));
+            } else {
+                const auto* sin = reinterpret_cast<const sockaddr_in*>(&addr_storage);
+                mreq.imr_multiaddr = sin->sin_addr;
             }
-            on_complete = [](void* base) {
-                auto* s = static_cast<udp_recv_state*>(base);
-                if (s->out_bytes)
-                    *s->out_bytes = s->bytes_io >= 0 ? static_cast<uint32_t>(s->bytes_io) : 0;
-                if (s->out_sender && s->error == 0)
-                    *s->out_sender = to_address(static_cast<void*>(&s->sender_addr));
-            };
+            mreq.imr_interface.s_addr = INADDR_ANY;
+            return setsockopt(handle->get_socket(), IPPROTO_IP, join ? IP_ADD_MEMBERSHIP : IP_DROP_MEMBERSHIP, &mreq, sizeof(mreq)) == 0;
+        } else if (family == address::family::ipv6) {
+            struct ipv6_mreq mreq{};
+            const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(&addr_storage);
+            mreq.ipv6mr_multiaddr = sin6->sin6_addr;
+            mreq.ipv6mr_interface = 0;
+            return setsockopt(handle->get_socket(), IPPROTO_IPV6, join ? IPV6_JOIN_GROUP : IPV6_LEAVE_GROUP, &mreq, sizeof(mreq)) == 0;
         }
-    };
-    static_assert(sizeof(udp_recv_state) <= sizeof(opaque_network_state::data), "udp_recv_state exceeded opaque_network_state::data");
+        return false;
+    }
 
-    struct FT_API_LOCAL udp_send_state : public native_state {
-        uint32_t* out_bytes;
+    // Unified compact UDP async state (184 B <= 232 B) backed by pooled net_msg_payload.
+    struct FT_API_LOCAL udp_msg_state : public native_state {
+        net_msg_payload* payload = nullptr;
+        address* out_sender = nullptr;
+        uint32_t* out_bytes = nullptr;
         int32_t bytes_io = 0;
-        struct iovec iov{};
-        struct msghdr msg{};
-        udp_sockaddr_compact dest_addr{};
 
-        udp_send_state(io::io_callback h, uint32_t* bytes, const uint8_t* data, size_t size, const address* to = nullptr, bool is_ipv6 = true)
-            : native_state(h), out_bytes(bytes) {
-            out_processed_bytes = &bytes_io;
-            iov.iov_base = const_cast<uint8_t*>(data);
-            iov.iov_len = size;
-            msg.msg_iov = &iov;
-            msg.msg_iovlen = 1;
-            if (to) {
-                socklen_t dlen = 0;
-                if (copy_udp_sockaddr(*to, is_ipv6, dest_addr, dlen)) {
-                    msg.msg_name = &dest_addr;
-                    msg.msg_namelen = dlen;
-                }
-            }
-            on_complete = [](void* base) {
-                auto* s = static_cast<udp_send_state*>(base);
-                if (s->out_bytes)
-                    *s->out_bytes = s->bytes_io >= 0 ? static_cast<uint32_t>(s->bytes_io) : 0;
-            };
-        }
-    };
-    static_assert(sizeof(udp_send_state) <= sizeof(opaque_network_state::data), "udp_send_state exceeded opaque_network_state::data");
-
-    struct FT_API_LOCAL udp_recvv_state : public native_state {
-        static constexpr size_t inline_cap = 6;
-        address* out_sender;
-        uint32_t* out_bytes;
-        struct iovec* bufs = nullptr;
-        struct msghdr msg{};
-        sockaddr_in6 sender_addr{};
-        int32_t bytes_io = 0;
-        uint8_t alloc_tier = 0;
-        struct iovec inline_bufs[inline_cap];
-
-        udp_recvv_state(io::io_callback h, address* sender, uint32_t* bytes)
-            : native_state(h), out_sender(sender), out_bytes(bytes) {
+        udp_msg_state(io::io_callback h, address* sender, uint32_t* bytes)
+            : native_state(h), payload(net_msg_payload::create()), out_sender(sender), out_bytes(bytes) {
             out_processed_bytes = &bytes_io;
             if (sender) {
-                msg.msg_name = &sender_addr;
-                msg.msg_namelen = sizeof(sender_addr);
+                payload->msg.msg_name = &payload->addr.v6;
+                payload->msg.msg_namelen = sizeof(payload->addr.v6);
             }
             on_complete = [](void* base) {
-                auto* s = static_cast<udp_recvv_state*>(base);
+                auto* s = static_cast<udp_msg_state*>(base);
                 if (s->out_bytes)
                     *s->out_bytes = s->bytes_io >= 0 ? static_cast<uint32_t>(s->bytes_io) : 0;
-                if (s->out_sender && s->error == 0)
-                    *s->out_sender = to_address(static_cast<void*>(&s->sender_addr));
-                free_iovecs(s->bufs, s->alloc_tier);
+                if (s->out_sender && s->error == 0 && s->payload)
+                    *s->out_sender = to_address(static_cast<void*>(&s->payload->addr.v6));
+                net_msg_payload::destroy(s->payload);
             };
         }
 
-        ~udp_recvv_state() {
+        ~udp_msg_state() {
             cancel_and_wait();
-            free_iovecs(bufs, alloc_tier);
+            fast_task::io_deadline_node::disarm(deadline);
+            net_msg_payload::destroy(payload);
         }
     };
-    static_assert(sizeof(udp_recvv_state) <= sizeof(opaque_network_state::data), "udp_recvv_state exceeded opaque_network_state::data");
-
-    struct FT_API_LOCAL udp_sendv_state : public native_state {
-        static constexpr size_t inline_cap = 6;
-        uint32_t* out_bytes;
-        struct iovec* bufs = nullptr;
-        struct msghdr msg{};
-        udp_sockaddr_compact dest_addr{};
-        int32_t bytes_io = 0;
-        uint8_t alloc_tier = 0;
-        struct iovec inline_bufs[inline_cap];
-
-        udp_sendv_state(io::io_callback h, uint32_t* bytes, const address* to = nullptr, bool is_ipv6 = true)
-            : native_state(h), out_bytes(bytes) {
-            out_processed_bytes = &bytes_io;
-            if (to) {
-                socklen_t dlen = 0;
-                if (copy_udp_sockaddr(*to, is_ipv6, dest_addr, dlen)) {
-                    msg.msg_name = &dest_addr;
-                    msg.msg_namelen = dlen;
-                }
-            }
-            on_complete = [](void* base) {
-                auto* s = static_cast<udp_sendv_state*>(base);
-                if (s->out_bytes)
-                    *s->out_bytes = s->bytes_io >= 0 ? static_cast<uint32_t>(s->bytes_io) : 0;
-                free_iovecs(s->bufs, s->alloc_tier);
-            };
-        }
-
-        ~udp_sendv_state() {
-            cancel_and_wait();
-            free_iovecs(bufs, alloc_tier);
-        }
-    };
-    static_assert(sizeof(udp_sendv_state) <= sizeof(opaque_network_state::data), "udp_sendv_state exceeded opaque_network_state::data");
-
-    struct FT_API_LOCAL udp_peer_iov_state : public native_state {
-        static constexpr size_t inline_cap = 8;
-        uint32_t* out_bytes;
-        struct iovec* bufs = nullptr;
-        struct msghdr msg{};
-        int32_t bytes_io = 0;
-        uint8_t alloc_tier = 0;
-        struct iovec inline_bufs[inline_cap];
-
-        udp_peer_iov_state(io::io_callback h, uint32_t* bytes)
-            : native_state(h), out_bytes(bytes) {
-            out_processed_bytes = &bytes_io;
-            on_complete = [](void* base) {
-                auto* s = static_cast<udp_peer_iov_state*>(base);
-                if (s->out_bytes)
-                    *s->out_bytes = s->bytes_io >= 0 ? static_cast<uint32_t>(s->bytes_io) : 0;
-                free_iovecs(s->bufs, s->alloc_tier);
-            };
-        }
-
-        ~udp_peer_iov_state() {
-            cancel_and_wait();
-            free_iovecs(bufs, alloc_tier);
-        }
-    };
-    static_assert(sizeof(udp_peer_iov_state) <= sizeof(opaque_network_state::data), "udp_peer_iov_state exceeded opaque_network_state::data");
+    static_assert(sizeof(udp_msg_state) <= sizeof(opaque_network_state::data), "udp_msg_state exceeded opaque_network_state::data");
 }
 
 #endif /* !_WIN32 */

@@ -65,14 +65,14 @@ namespace fast_task::net {
     struct FT_API_LOCAL connect_state : public native_state {
         std::optional<tcp_socket>* out_socket = nullptr;
         tcp_socket pending_sock;
-        sockaddr_storage dest_addr{};
+        sockaddr_compact dest_addr{};
         socklen_t dest_len = 0;
 
         connect_state(
             io::io_callback mgr,
             std::optional<tcp_socket>* out,
             tcp_socket pending,
-            const sockaddr_storage& addr,
+            const sockaddr_compact& addr,
             socklen_t addr_len
         )
             : native_state(mgr), out_socket(out), pending_sock(std::move(pending)), dest_addr(addr), dest_len(addr_len) {
@@ -96,12 +96,12 @@ namespace fast_task::net {
     };
     static_assert(sizeof(connect_state) <= sizeof(opaque_network_state::data), "connect_state exceeded opaque_network_state::data");
 
-    bool tcp_socket::enter_connect(const task& t, opaque_network_state& state, std::optional<tcp_socket>& res, const address& ip_port, const tcp_configuration& config) {
+    bool tcp_socket::enter_connect(const task& t, opaque_network_state& state, std::optional<tcp_socket>& res, const address& ip_port, const tcp_configuration& config, fast_task::time_point deadline) {
         int32_t dummy_size = 0;
-        return enter_connect(t, state, res, ip_port, nullptr, dummy_size, config);
+        return enter_connect(t, state, res, ip_port, nullptr, dummy_size, config, deadline);
     }
 
-    bool tcp_socket::enter_connect(const task& t, opaque_network_state& state, std::optional<tcp_socket>& res, const address& ip_port, uint8_t* data, int32_t& size, const tcp_configuration& config) {
+    bool tcp_socket::enter_connect(const task& t, opaque_network_state& state, std::optional<tcp_socket>& res, const address& ip_port, uint8_t* data, int32_t& size, const tcp_configuration& config, fast_task::time_point dl) {
         res = std::nullopt;
         const bool is_fast = (data != nullptr);
         const bool use_ipv6 = ipv6_supported();
@@ -113,11 +113,11 @@ namespace fast_task::net {
         };
         if (!use_ipv6 && !config.allow_ip4)
             return fail(EAFNOSUPPORT);
-        sockaddr_storage target_addr{};
+        sockaddr_compact target_addr{};
         socklen_t target_len = 0;
-        if (!copy_sockaddr_for_socket(ip_port, use_ipv6, target_addr, target_len))
+        if (!copy_sockaddr_compact(ip_port, use_ipv6, target_addr, target_len))
             return fail(EAFNOSUPPORT);
-        SOCKET clientSocket = socket(use_ipv6 ? AF_INET6 : AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, IPPROTO_TCP);
+        SOCKET clientSocket = create_posix_socket(use_ipv6 ? AF_INET6 : AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (clientSocket == INVALID_SOCKET)
             return fail(errno);
         auto mgr = std::make_unique<manager>(clientSocket, use_ipv6);
@@ -134,7 +134,7 @@ namespace fast_task::net {
         auto& n_state = *state.use<connect_state>(socket_completion_mgr(), &res, std::move(pending_sock), target_addr, target_len);
         if (is_fast)
             n_state.out_processed_bytes = &size;
-        if (!arm_linux_net_deadline(n_state, config.connection_timeout_ms)) {
+        if (!arm_linux_net_deadline(n_state, dl, config.connection_timeout_ms)) {
             res = std::nullopt;
             if (is_fast)
                 size = -1;
@@ -163,13 +163,14 @@ namespace fast_task::net {
     static bool post_socket_op(
         const task& t,
         opaque_network_state& state,
+        fast_task::time_point dl,
         int32_t& out_bytes,
         uint32_t timeout_ms,
         PostFn&& post_fn
     ) {
         auto& ns = *state.use<native_state>(socket_completion_mgr());
         ns.out_processed_bytes = &out_bytes;
-        if (!arm_linux_net_deadline(ns, timeout_ms)) {
+        if (!arm_linux_net_deadline(ns, dl, timeout_ms)) {
             out_bytes = -1;
             return true;
         }
@@ -184,7 +185,7 @@ namespace fast_task::net {
         return false;
     }
 
-    bool tcp_socket::enter_recv(const task& t, opaque_network_state& state, int32_t& bytes_read, std::span<uint8_t> data) {
+    bool tcp_socket::enter_recv(const task& t, opaque_network_state& state, int32_t& bytes_read, std::span<uint8_t> data, fast_task::time_point dl) {
         const int fd = handle ? handle->get_socket() : INVALID_SOCKET;
         if (fd == INVALID_SOCKET) {
             bytes_read = -1;
@@ -208,18 +209,18 @@ namespace fast_task::net {
             }
             handle->note_recv_eagain();
         }
-        return post_socket_op(t, state, bytes_read, handle->recv_timeout_ms(), [&](native_state& ns) {
+        return post_socket_op(t, state, dl, bytes_read, handle->recv_timeout_ms(), [&](native_state& ns) {
             io::post_op(&ns, {.op = io::io_op::recv, .fd = fd, .buf = data.data(), .len = static_cast<uint32_t>(data.size())});
         });
     }
 
-    bool tcp_socket::enter_recvv(const task& t, opaque_network_state& state, int32_t& bytes_read, std::span<std::span<uint8_t>> data) {
-        static constexpr size_t max_inline_buffers = (sizeof(opaque_network_state::data) - sizeof(native_state) - sizeof(struct iovec*) - sizeof(uint8_t)) / sizeof(struct iovec);
+    bool tcp_socket::enter_recvv(const task& t, opaque_network_state& state, int32_t& bytes_read, std::span<std::span<uint8_t>> data, fast_task::time_point dl) {
+        static constexpr size_t max_inline_buffers = (sizeof(opaque_network_state::data) - sizeof(native_state) - sizeof(struct iovec*) - sizeof(uint8_t) - (alignof(struct iovec) - 1)) / sizeof(struct iovec);
 
         struct FT_API_LOCAL recvv_state : public native_state {
-            struct iovec inline_bufs[max_inline_buffers];
             struct iovec* bufs = nullptr;
             uint8_t alloc_tier = 0;
+            struct iovec inline_bufs[max_inline_buffers];
 
             explicit recvv_state(io::io_callback mgr) : native_state(mgr) {
                 on_complete = [](void* base) {
@@ -244,14 +245,7 @@ namespace fast_task::net {
         }
         if (data.size() <= 16 && !io::worker_io::prefer_batched_submission()) {
             struct iovec stack_iov[16];
-            size_t cnt = 0;
-            for (const auto& span : data) {
-                if (!span.empty()) {
-                    stack_iov[cnt].iov_base = span.data();
-                    stack_iov[cnt].iov_len = span.size();
-                    ++cnt;
-                }
-            }
+            const size_t cnt = fill_iovecs(stack_iov, data);
             if (cnt == 0) {
                 bytes_read = 0;
                 store_sync_net_error(state, 0);
@@ -280,18 +274,10 @@ namespace fast_task::net {
 
         auto& n_state = *state.use<recvv_state>(socket_completion_mgr());
         n_state.bufs = alloc_iovecs(data.size(), max_inline_buffers, n_state.inline_bufs, n_state.alloc_tier);
-
-        size_t buf_count = 0;
-        for (const auto& span : data) {
-            if (!span.empty()) {
-                n_state.bufs[buf_count].iov_base = span.data();
-                n_state.bufs[buf_count].iov_len = span.size();
-                buf_count++;
-            }
-        }
+        const size_t buf_count = fill_iovecs(n_state.bufs, data);
 
         n_state.out_processed_bytes = &bytes_read;
-        if (!arm_linux_net_deadline(n_state, handle->recv_timeout_ms())) {
+        if (!arm_linux_net_deadline(n_state, dl, handle->recv_timeout_ms())) {
             bytes_read = -1;
             return true;
         }
@@ -305,7 +291,7 @@ namespace fast_task::net {
         return false;
     }
 
-    bool tcp_socket::enter_send(const task& t, opaque_network_state& state, int32_t& bytes_sent, std::span<const uint8_t> data) {
+    bool tcp_socket::enter_send(const task& t, opaque_network_state& state, int32_t& bytes_sent, std::span<const uint8_t> data, fast_task::time_point dl) {
         const int fd = handle ? handle->get_socket() : INVALID_SOCKET;
         if (fd == INVALID_SOCKET) {
             bytes_sent = -1;
@@ -326,31 +312,25 @@ namespace fast_task::net {
             return true;
         }
 
-        return post_socket_op(t, state, bytes_sent, handle->send_timeout_ms(), [&](native_state& ns) {
+        return post_socket_op(t, state, dl, bytes_sent, handle->send_timeout_ms(), [&](native_state& ns) {
             io::post_op(&ns, {.op = io::io_op::send, .fd = fd, .cbuf = data.data(), .len = static_cast<uint32_t>(data.size()), .flags = MSG_NOSIGNAL});
         });
     }
 
-    bool tcp_socket::enter_sendv(const task& t, opaque_network_state& state, int32_t& bytes_sent, std::span<const std::span<const uint8_t>> data) {
-        static constexpr size_t max_inline_buffers = (sizeof(opaque_network_state::data) - sizeof(native_state) - sizeof(struct msghdr) - sizeof(struct iovec*) - sizeof(uint8_t)) / sizeof(struct iovec);
-
+    bool tcp_socket::enter_sendv(const task& t, opaque_network_state& state, int32_t& bytes_sent, std::span<const std::span<const uint8_t>> data, fast_task::time_point dl) {
         struct FT_API_LOCAL sendv_state : public native_state {
-            struct msghdr msg{};
-            struct iovec inline_bufs[max_inline_buffers];
-            struct iovec* bufs = nullptr;
-            uint8_t alloc_tier = 0;
+            net_msg_payload* payload = nullptr;
 
-            explicit sendv_state(io::io_callback mgr) : native_state(mgr) {
+            explicit sendv_state(io::io_callback mgr) : native_state(mgr), payload(net_msg_payload::create()) {
                 on_complete = [](void* base) {
-                    auto* s = static_cast<sendv_state*>(base);
-                    free_iovecs(s->bufs, s->alloc_tier);
+                    net_msg_payload::destroy(static_cast<sendv_state*>(base)->payload);
                 };
             }
 
             ~sendv_state() {
                 cancel_and_wait();
                 fast_task::io_deadline_node::disarm(deadline);
-                free_iovecs(bufs, alloc_tier);
+                net_msg_payload::destroy(payload);
             }
         };
         static_assert(sizeof(sendv_state) <= sizeof(opaque_network_state::data), "sendv_state exceeded opaque_network_state::data");
@@ -363,14 +343,7 @@ namespace fast_task::net {
         }
         if (data.size() <= 16 && !io::worker_io::prefer_batched_submission()) {
             struct iovec stack_iov[16];
-            size_t cnt = 0;
-            for (const auto& span : data) {
-                if (!span.empty()) {
-                    stack_iov[cnt].iov_base = const_cast<uint8_t*>(span.data());
-                    stack_iov[cnt].iov_len = span.size();
-                    ++cnt;
-                }
-            }
+            const size_t cnt = fill_iovecs(stack_iov, data);
             if (cnt == 0) {
                 bytes_sent = 0;
                 store_sync_net_error(state, 0);
@@ -398,27 +371,15 @@ namespace fast_task::net {
         }
 
         auto& n_state = *state.use<sendv_state>(socket_completion_mgr());
-        n_state.bufs = alloc_iovecs(data.size(), max_inline_buffers, n_state.inline_bufs, n_state.alloc_tier);
-
-        size_t buf_count = 0;
-        for (const auto& span : data) {
-            if (!span.empty()) {
-                n_state.bufs[buf_count].iov_base = const_cast<uint8_t*>(span.data());
-                n_state.bufs[buf_count].iov_len = span.size();
-                buf_count++;
-            }
-        }
-
-        n_state.msg.msg_iov = n_state.bufs;
-        n_state.msg.msg_iovlen = buf_count;
+        n_state.payload->set_iovs(data);
         n_state.out_processed_bytes = &bytes_sent;
-        if (!arm_linux_net_deadline(n_state, handle->send_timeout_ms())) {
+        if (!arm_linux_net_deadline(n_state, dl, handle->send_timeout_ms())) {
             bytes_sent = -1;
             return true;
         }
         n_state.awaiting_task = t;
         try {
-            io::post_op(&n_state, {.op = io::io_op::sendmsg, .fd = fd, .flags = MSG_NOSIGNAL, .msg = &n_state.msg});
+            io::post_op(&n_state, {.op = io::io_op::sendmsg, .fd = fd, .flags = MSG_NOSIGNAL, .msg = &n_state.payload->msg});
         } catch (...) {
             fast_task::io_deadline_node::disarm(n_state.deadline);
             throw;
@@ -451,63 +412,17 @@ namespace fast_task::net {
         return true;
     }
 
-    bool tcp_socket::enter_reset(const task& t, opaque_network_state& state) {
-        if (!handle)
-            return true;
-        int fd = handle->detach_socket();
-        if (fd == INVALID_SOCKET)
-            return true;
-
-        linger lingerStruct;
-        lingerStruct.l_onoff = 1;
-        lingerStruct.l_linger = 0;
-        ::setsockopt(fd, SOL_SOCKET, SO_LINGER, &lingerStruct, sizeof(lingerStruct));
-
-        auto& ns = *state.use<native_state>(socket_completion_mgr());
-        if (!arm_linux_net_deadline(ns, 0)) {
-            io::cleanup_fd(fd);
-            ::close(fd);
-            return true;
-        }
-        ns.awaiting_task = t;
-        try {
-            io::post_op(&ns, {.op = io::io_op::close, .fd = fd});
-        } catch (...) {
-            fast_task::io_deadline_node::disarm(ns.deadline);
-            if (!ns.is_in_flight()) {
-                io::cleanup_fd(fd);
-                ::close(fd);
-            }
-            throw;
-        }
-        return false;
+    bool tcp_socket::enter_reset(const task& t, opaque_network_state& state, fast_task::time_point deadline) {
+        return enter_close_fd(handle, t, state, socket_completion_mgr(), [](int fd) {
+            linger lingerStruct;
+            lingerStruct.l_onoff = 1;
+            lingerStruct.l_linger = 0;
+            ::setsockopt(fd, SOL_SOCKET, SO_LINGER, &lingerStruct, sizeof(lingerStruct));
+        }, deadline);
     }
 
-    bool tcp_socket::enter_close(const task& t, opaque_network_state& state) {
-        if (!handle)
-            return true;
-        int fd = handle->detach_socket();
-        if (fd == INVALID_SOCKET)
-            return true;
-
-        auto& ns = *state.use<native_state>(socket_completion_mgr());
-        if (!arm_linux_net_deadline(ns, 0)) {
-            io::cleanup_fd(fd);
-            ::close(fd);
-            return true;
-        }
-        ns.awaiting_task = t;
-        try {
-            io::post_op(&ns, {.op = io::io_op::close, .fd = fd});
-        } catch (...) {
-            fast_task::io_deadline_node::disarm(ns.deadline);
-            if (!ns.is_in_flight()) {
-                io::cleanup_fd(fd);
-                ::close(fd);
-            }
-            throw;
-        }
-        return false;
+    bool tcp_socket::enter_close(const task& t, opaque_network_state& state, fast_task::time_point deadline) {
+        return enter_close_fd(handle, t, state, socket_completion_mgr(), [](int) {}, deadline);
     }
 }
 

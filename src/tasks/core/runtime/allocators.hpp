@@ -11,7 +11,6 @@
 #include <fast_task/shared.hpp>
 #include <tasks/util/fixed_pool_allocator.hpp>
 #include <tasks/util/fixed_task_allocator.hpp>
-#include <tasks/util/hashed_timing_wheel.hpp>
 #include <tasks/util/macro.hpp>
 
 namespace fast_task {
@@ -21,7 +20,6 @@ namespace fast_task {
 
     struct FT_API_LOCAL allocators_local_t {
         tl_task_alloc_cache task_cache;
-        tl_timing_alloc_cache timing_cache;
         tl_pool_alloc_cache<small_64_allocator> small_64_cache;
         tl_pool_alloc_cache<exec_128_allocator> exec_128_cache;
         tl_pool_alloc_cache<medium_256_allocator> medium_256_cache;
@@ -39,7 +37,6 @@ namespace fast_task {
     NOINLINE allocators_local_t& get_alloc_loc() noexcept;
 
     struct FT_API_LOCAL runtime_allocators {
-        timing_allocator timing_alloc;
         global_task_allocator gba;
         small_64_allocator small_64;
         exec_128_allocator exec_128;

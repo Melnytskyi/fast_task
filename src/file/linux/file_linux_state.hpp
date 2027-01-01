@@ -11,9 +11,11 @@
 
 #include <errno.h>
 #include <fcntl.h>
-#include <linux/magic.h>
+#ifdef __linux__
+    #include <linux/magic.h>
+    #include <sys/statfs.h>
+#endif
 #include <sys/stat.h>
-#include <sys/statfs.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -71,6 +73,7 @@ namespace fast_task::file {
     }
 
     inline bool is_memfs_fd(int fd) noexcept {
+#ifdef __linux__
         struct stat st{};
         if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
             return false;
@@ -79,6 +82,10 @@ namespace fast_task::file {
             return false;
         const auto t = static_cast<unsigned long>(sfs.f_type);
         return t == TMPFS_MAGIC || t == RAMFS_MAGIC;
+#else
+        (void)fd;
+        return false;
+#endif
     }
 
     inline constexpr uint32_t MEMFS_DIRECT_MAX_BYTES = 65536u;
@@ -447,7 +454,7 @@ namespace fast_task::file {
         void resubmit() noexcept;
         void handle_progress(uint32_t len) noexcept;
         void handle_error(int err) noexcept;
-        bool start_after_begin(const task& t, uint32_t initial_bytes, bool already_begun);
+        bool start_after_begin(const task& t, uint32_t initial_bytes, bool already_begun, fast_task::time_point deadline = fast_task::time_point::max());
     };
 
     void store_sync_file_enter_result(opaque_file_state& state, io_errors err, uint32_t bytes) noexcept;

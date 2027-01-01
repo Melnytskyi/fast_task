@@ -50,6 +50,14 @@ namespace fast_task::io {
                 b->shutdown_drain();
                 delete b;
             }
+            if (void* reg = ctx.fixed_files_registry.exchange(nullptr, std::memory_order_acq_rel)) {
+                if (ctx.destroy_fixed_files_registry)
+                    ctx.destroy_fixed_files_registry(reg);
+            }
+            if (void* bp = ctx.blocking_pool.exchange(nullptr, std::memory_order_acq_rel)) {
+                if (ctx.destroy_blocking_pool)
+                    ctx.destroy_blocking_pool(bp);
+            }
             ctx.active_ops.store(0, std::memory_order_release);
             ctx.active_worker_rings.store(0, std::memory_order_release);
             ctx.pending_tl_batches.store(0, std::memory_order_release);
@@ -259,10 +267,14 @@ namespace fast_task::io {
     }
 
     bool io_reactor::is_disabled() noexcept {
+        if (const auto* ops = glob.io.ops.load(std::memory_order_acquire))
+            return (ops->caps & io_reactor_context::io_dispatch_ops::cap_disabled) != 0;
         return detail::io_is_disabled();
     }
 
     bool io_reactor::is_dedicated_polling() noexcept {
+        if (const auto* ops = glob.io.ops.load(std::memory_order_acquire))
+            return (ops->caps & io_reactor_context::io_dispatch_ops::cap_dedicated_poll) != 0;
         return detail::io_is_dedicated_polling();
     }
 
@@ -271,12 +283,19 @@ namespace fast_task::io {
     }
 
     bool io_reactor::needs_sendfile_pipes() noexcept {
+        if (const auto* ops = glob.io.ops.load(std::memory_order_acquire))
+            return (ops->caps & io_reactor_context::io_dispatch_ops::cap_sendfile_pipes) != 0;
 #if FT_HAS_IO_URING
         if (detail::io_is_disabled())
             return false;
         const auto cur = scheduler::io::current_backend();
-        if (cur == scheduler::io::active_backend::epoll || cur == scheduler::io::active_backend::disabled)
+        if (cur == scheduler::io::active_backend::epoll ||
+            cur == scheduler::io::active_backend::posix_poll ||
+            cur == scheduler::io::active_backend::kqueue ||
+            cur == scheduler::io::active_backend::thread_pool ||
+            cur == scheduler::io::active_backend::disabled) {
             return false;
+        }
         return true;
 #else
         return false;
@@ -323,12 +342,16 @@ namespace fast_task::io {
     }
 
     bool io_reactor::has_ready_work() noexcept {
+        if (const auto* ops = glob.io.ops.load(std::memory_order_acquire); ops && ops->has_ready_work)
+            return ops->has_ready_work();
         if (auto lease = detail::acquire_backend(glob.io, false))
             return lease->has_ready_work();
         return false;
     }
 
     bool io_reactor::poll_all(int timeout_ms) {
+        if (const auto* ops = glob.io.ops.load(std::memory_order_acquire); ops && ops->poll_all)
+            return ops->poll_all(timeout_ms);
         if (detail::io_is_dedicated_polling())
             return false;
         if (auto lease = detail::acquire_backend(glob.io, true))
@@ -337,6 +360,8 @@ namespace fast_task::io {
     }
 
     bool io_reactor::poll_for_cancel() noexcept {
+        if (const auto* ops = glob.io.ops.load(std::memory_order_acquire); ops && ops->poll_for_cancel)
+            return ops->poll_for_cancel();
         if (detail::io_is_dedicated_polling() && !tl_io_shutdown_drain_active) {
             wake_all();
             return false;

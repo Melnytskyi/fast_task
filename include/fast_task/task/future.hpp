@@ -541,17 +541,19 @@ namespace fast_task {
 
             std::vector<future_ptr<Result>> futures;
             futures.reserve(container.size());
-            for (const auto& item : container)
-                futures.push_back(future<Result>::start([&item, &fn] { return fn(item); }));
 
             std::vector<Result> res;
             res.reserve(container.size());
             try {
+                for (const auto& item : container)
+                    futures.push_back(future<Result>::start([&item, &fn] { return fn(item); }));
                 for (auto& future_ : futures)
                     res.push_back(future_->take());
             } catch (...) {
                 for (auto& future_ : futures)
                     future_->cancel();
+                for (auto& future_ : futures)
+                    future_->wait_no_except();
                 throw;
             }
             return res;
@@ -564,17 +566,19 @@ namespace fast_task {
 
             std::vector<future_ptr<Result>> futures;
             futures.reserve(container.size());
-            for (const auto& item : container)
-                futures.push_back(future<Result>::start(queue, [&item, &fn] { return fn(item); }));
 
             std::vector<Result> res;
             res.reserve(container.size());
             try {
+                for (const auto& item : container)
+                    futures.push_back(future<Result>::start(queue, [&item, &fn] { return fn(item); }));
                 for (auto& future_ : futures)
                     res.push_back(future_->take());
             } catch (...) {
                 for (auto& future_ : futures)
                     future_->cancel();
+                for (auto& future_ : futures)
+                    future_->wait_no_except();
                 throw;
             }
             return res;
@@ -793,7 +797,7 @@ namespace fast_task {
         struct future_access {
             template <class T>
             static task get_task(const std::shared_ptr<future<T>>& fut) noexcept {
-                return fut->task_;
+                return fut ? fut->task_ : task{};
             }
 
             template <class T>

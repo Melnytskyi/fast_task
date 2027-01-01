@@ -30,8 +30,6 @@ namespace fast_task::file {
         FT_API void io_operation_release(void* slot) noexcept;
         FT_API void io_operation_cancel(void* slot) noexcept;
         FT_API void throw_io_error(io_errors error);
-        FT_API void set_next_file_deadline(fast_task::time_point tp) noexcept;
-        FT_API void clear_next_file_deadline() noexcept;
         FT_API bool file_state_timed_out(const opaque_file_state& state) noexcept;
 
         // C++20 awaiter for eager, movable file::io_operation<T> handles.
@@ -160,8 +158,8 @@ namespace fast_task::file {
             StartFn fn;
             uint32_t bytes = 0;
 
-            bool start(const task& t, opaque_file_state& st) {
-                return fn(t, st, bytes);
+            bool start(const task& t, opaque_file_state& st, fast_task::time_point dl) {
+                return fn(t, st, bytes, dl);
             }
 
             uint32_t take() noexcept {
@@ -179,7 +177,7 @@ namespace fast_task::file {
             uint32_t bytes = 0;
             std::vector<uint8_t> buf{};
 
-            bool start(const task& t, opaque_file_state& st);
+            bool start(const task& t, opaque_file_state& st, fast_task::time_point dl);
 
             std::vector<uint8_t> take() noexcept {
                 if (!fixed)
@@ -193,8 +191,8 @@ namespace fast_task::file {
         struct void_starter {
             StartFn fn;
 
-            bool start(const task& t, opaque_file_state& st) {
-                return fn(t, st);
+            bool start(const task& t, opaque_file_state& st, fast_task::time_point dl) {
+                return fn(t, st, dl);
             }
         };
 
@@ -239,14 +237,9 @@ namespace fast_task::file {
             template <class Promise>
             bool await_suspend(std::coroutine_handle<Promise> h) {
                 if constexpr (Timed)
-                    set_next_file_deadline(deadline_);
-                const bool sync_done = starter_.start(fast_task::detail::await_task_for(h), state_);
-                if (sync_done) {
-                    if constexpr (Timed)
-                        clear_next_file_deadline();
-                    return false;
-                }
-                return true;
+                    return !starter_.start(fast_task::detail::await_task_for(h), state_, deadline_);
+                else
+                    return !starter_.start(fast_task::detail::await_task_for(h), state_, fast_task::time_point::max());
             }
 
             final_ret_t await_resume() {

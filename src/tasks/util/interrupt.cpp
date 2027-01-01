@@ -18,6 +18,7 @@
 #include <tasks/core/execution/task_access.hpp>
 #include <tasks/core/runtime/runtime.hpp>
 #include <tasks/util/interrupt.hpp>
+#include <tasks/util/macro.hpp>
 
 #ifdef FT_ENABLE_PREEMPTIVE_SCHEDULER
     #include <boost/context/continuation.hpp>
@@ -29,10 +30,12 @@
         #include <windows.h>
     #else
         #include <signal.h>
-        #include <sys/syscall.h>
+        #if PLATFORM_LINUX
+            #include <sys/syscall.h>
+            #include <ucontext.h>
+        #endif
         #include <tasks/util/cpu.hpp>
         #include <time.h>
-        #include <ucontext.h>
         #include <unistd.h>
     #endif
 

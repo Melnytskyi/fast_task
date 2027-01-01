@@ -24,7 +24,7 @@ namespace fast_task {
             return ptr;
         }
 
-        void release() {
+        void release() noexcept {
             if (destruct) {
                 auto fn = destruct;
                 destruct = nullptr;

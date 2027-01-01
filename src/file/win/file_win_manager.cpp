@@ -89,7 +89,7 @@ namespace fast_task::file {
             creation_mode = TRUNCATE_EXISTING;
             break;
         default:
-            return set_err("Invalid open action, expected open, always_new, create_new, open_exists or truncate_exists, but got " + std::to_string(static_cast<int>(open)));
+            return set_err("Invalid open action, expected open, always_new, create_new, open_exists or truncate_exists, but got " + std::to_string(static_cast<int>(action)));
         }
         ptr->_handle = CreateFileW(wpath.c_str(), wopen, wshare_mode, NULL, creation_mode, wflags, NULL);
         if (ptr->_handle == INVALID_HANDLE_VALUE) {
@@ -186,6 +186,50 @@ namespace fast_task::file {
 
     void* file_handle::internal_get_handle() const noexcept {
         return handle ? handle->get_handle() : nullptr;
+    }
+
+    namespace detail {
+        struct file_handle_access {
+            static bool pin_for_sendfile(const file_handle& fh, void*& out_state, void*& out_handle) noexcept {
+                out_state = nullptr;
+                out_handle = nullptr;
+                if (!fh.handle)
+                    return false;
+                file_pending_state* ps = fh.handle;
+                ps->add_ref();
+                if (!ps->begin_op()) {
+                    ps->release_ref();
+                    return false;
+                }
+                void* h = ps->handle.load(std::memory_order_acquire);
+                if (!h || h == INVALID_HANDLE_VALUE) {
+                    ps->end_op();
+                    ps->release_ref();
+                    return false;
+                }
+                out_state = ps;
+                out_handle = h;
+                return true;
+            }
+
+            static void unpin_for_sendfile(void* state) noexcept {
+                if (!state)
+                    return;
+                auto* ps = static_cast<file_pending_state*>(state);
+                ps->end_op();
+                ps->release_ref();
+            }
+        };
+    }
+
+    namespace internal {
+        bool file_pin_for_sendfile_win(const file_handle& fh, void*& out_state, void*& out_handle) noexcept {
+            return detail::file_handle_access::pin_for_sendfile(fh, out_state, out_handle);
+        }
+
+        void file_unpin_for_sendfile_win(void* state) noexcept {
+            detail::file_handle_access::unpin_for_sendfile(state);
+        }
     }
 }
 

@@ -12,6 +12,7 @@
 #include <mutex>
 
 #include <fast_task/shared.hpp>
+#include <tasks/io/io_platform.hpp>
 
 namespace fast_task::io {
     struct io_backend;
@@ -19,8 +20,38 @@ namespace fast_task::io {
     struct FT_API_LOCAL io_reactor_context {
         static constexpr uint32_t stopping_bit = 1u << 31;
 
+        struct config_state {
+            std::atomic<bool> disabled{false};
+            std::atomic<bool> worker_uring_enabled{FT_HAS_IO_URING != 0};
+            std::atomic<bool> dedicated_polling{false};
+            std::atomic<uint8_t> submit_batch_size{32};
+            std::atomic<uint32_t> park_spin_iters{64};
+            std::atomic<uint8_t> active_backend{0}; // scheduler::io::active_backend::automatic
+            std::atomic<bool> initialized{false};
+        };
+
+        struct io_dispatch_ops {
+            static constexpr uint32_t cap_native_sockets  = 1u << 0;
+            static constexpr uint32_t cap_native_file_io  = 1u << 1;
+            static constexpr uint32_t cap_native_fsync    = 1u << 2;
+            static constexpr uint32_t cap_native_close    = 1u << 3;
+            static constexpr uint32_t cap_native_poll_fd  = 1u << 4;
+            static constexpr uint32_t cap_native_sendfile = 1u << 5;
+            static constexpr uint32_t cap_sendfile_pipes  = 1u << 6;
+            static constexpr uint32_t cap_dedicated_poll  = 1u << 7;
+            static constexpr uint32_t cap_worker_uring    = 1u << 8;
+            static constexpr uint32_t cap_disabled        = 1u << 9;
+
+            uint32_t caps = 0;
+            bool (*poll_all)(int timeout_ms) = nullptr;
+            bool (*poll_for_cancel)() noexcept = nullptr;
+            bool (*has_ready_work)() noexcept = nullptr;
+            void (*wake_all)() noexcept = nullptr;
+        };
+
         std::atomic<io_backend*> backend{nullptr};
-        // Tier-2 (shared ring / epoll / IOCP / file_pool) ops.
+        std::atomic<const io_dispatch_ops*> ops{nullptr};
+        // Tier-2 (shared ring / epoll / kqueue / posix_poll / IOCP / blocking_pool) ops.
         std::atomic<uint64_t> active_ops{0};
         // Tier-2 active completion callbacks (checked by driver_needed()).
         std::atomic<uint32_t> active_callbacks{0};
@@ -36,6 +67,19 @@ namespace fast_task::io {
         std::atomic<uint32_t> drain_state{0};
         std::atomic<bool> finalize_on_last_lease{false};
         std::atomic<bool> finalize_claimed{false};
+        config_state config{};
+        std::atomic<void*> fixed_files_registry{nullptr};
+        void (*destroy_fixed_files_registry)(void*) noexcept = nullptr;
+        std::atomic<void*> blocking_pool{nullptr};
+        void (*destroy_blocking_pool)(void*) noexcept = nullptr;
+        // Consolidated process-wide I/O state (formerly scattered file-scope globals).
+        std::mutex worker_rings_mtx;
+        void* worker_rings_head = nullptr;
+        std::mutex append_mtx;
+#if FT_OS_WINDOWS
+        std::atomic<bool> skip_iocp_on_sync_success{true};
+        std::atomic<uint64_t> iocp_epoch{1};
+#endif
         std::mutex init_mtx;
     };
 

@@ -50,6 +50,16 @@
             "name": "Linux-Test-Rel",
             "configurePreset": "Linux-Test-Rel",
             "configuration": "RelWithDebInfo"
+        },
+        {
+            "name": "macOS-Test",
+            "configurePreset": "macOS-Test",
+            "configuration": "Debug"
+        },
+        {
+            "name": "FreeBSD-Test",
+            "configurePreset": "FreeBSD-Test",
+            "configuration": "Release"
         }
     ],
     "configurePresets": [
@@ -212,6 +222,32 @@
             "cacheVariables": {
                 "FAST_TASK_BUILD_TESTS": "ON",
                 "FAST_TASK_ENABLE_PREEMPTIVE_SCHEDULER": "ON"
+            }
+        },
+        {
+            "name": "macOS-Test",
+            "displayName": "macOS-Test",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/out/build/${presetName}",
+            "inherits": [
+                "Test"
+            ],
+            "cacheVariables": {
+                "FAST_TASK_ENABLE_IO_URING": "OFF",
+                "FAST_TASK_BUILD_TESTS": "ON"
+            }
+        },
+        {
+            "name": "FreeBSD-Test",
+            "displayName": "FreeBSD-Test",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/out/build/${presetName}",
+            "inherits": [
+                "Release"
+            ],
+            "cacheVariables": {
+                "FAST_TASK_ENABLE_IO_URING": "OFF",
+                "FAST_TASK_BUILD_TESTS": "ON"
             }
         }
     ],

@@ -239,3 +239,67 @@ jobs:
             foreach ($d in $asanDirs) { $env:PATH = "$d;$env:PATH" }
           }
           ctest --test-dir build -C ${{ matrix.build_type }} --parallel 4 --timeout ${{ matrix.timeout || 14 }} --output-on-failure
+
+  macos:
+    name: macOS (${{ matrix.arch }} / ${{ matrix.config }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            arch: arm64
+            config: Debug
+            build_type: Debug
+            cmake_args: ""
+          - os: macos-latest
+            arch: arm64
+            config: Release
+            build_type: Release
+            cmake_args: ""
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install dependencies
+        run: brew install ninja cmake pkg-config c-ares boost
+
+      - name: Check scheduler layer includes
+        run: bash scripts/check_layers.sh
+
+      - name: Configure CMake
+        run: >
+          cmake -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+          -DFAST_TASK_ENABLE_IO_URING=OFF
+          -DFAST_TASK_BUILD_TESTS=ON
+          -DFAST_TASK_DISABLE_IO_TESTS=OFF
+          ${{ matrix.cmake_args }}
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Test
+        run: ctest --test-dir build --parallel 4 --timeout 60 --output-on-failure
+
+  freebsd:
+    name: FreeBSD (x64 / Release)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build and test in FreeBSD VM
+        uses: vmactions/freebsd-vm@v1
+        with:
+          usesh: true
+          prepare: |
+            pkg install -y cmake ninja pkgconf c-ares boost-libs
+          run: |
+            sh scripts/check_layers.sh
+            cmake -B build -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DFAST_TASK_ENABLE_IO_URING=OFF \
+              -DFAST_TASK_BUILD_TESTS=ON \
+              -DFAST_TASK_DISABLE_IO_TESTS=OFF
+            cmake --build build --parallel
+            ctest --test-dir build --parallel 4 --timeout 60 --output-on-failure

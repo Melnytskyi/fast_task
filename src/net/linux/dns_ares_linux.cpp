@@ -22,6 +22,7 @@ namespace fast_task::net {
         int* out_error = nullptr;
         task awaiting_task;
         native_waiter* waiter = nullptr;
+        fast_task::io_deadline_node** deadline_slot = nullptr;
 
         std::recursive_mutex mut;
         std::atomic<uint32_t> refs{1};
@@ -149,6 +150,43 @@ namespace fast_task::net {
             }
         }
 
+        void cancel_on_timeout() noexcept {
+            task to_resume;
+            native_waiter* w_to_notify = nullptr;
+            {
+                std::lock_guard<std::recursive_mutex> lk(mut);
+                if (done)
+                    return;
+                done = true;
+                if (out_error)
+                    *out_error = ECANCELED;
+                if (channel && !in_ares_call) {
+                    in_ares_call = true;
+                    ares_cancel(channel);
+                    in_ares_call = false;
+                }
+                for (auto* ph = active_polls; ph; ph = ph->next) {
+                    ph->events = 0;
+                    if (ph->is_active || ph->is_in_flight())
+                        ph->request_cancel();
+                }
+                to_resume = std::move(awaiting_task);
+                w_to_notify = waiter;
+                waiter = nullptr;
+                out_single = nullptr;
+                out_multi = nullptr;
+                out_error = nullptr;
+            }
+            if (to_resume) {
+                try {
+                    transfer_task(std::move(to_resume));
+                } catch (...) {
+                }
+            } else if (w_to_notify) {
+                w_to_notify->notify();
+            }
+        }
+
         void handle(io::io_request* h, int32_t res, uint32_t) noexcept {
             interrupt_unsafe_region ir;
             auto* ph = static_cast<sock_poll_handle*>(h);
@@ -184,6 +222,10 @@ namespace fast_task::net {
                 }
 
                 if (done) {
+                    if (deadline_slot) {
+                        (void)fast_task::io_deadline_node::disarm(*deadline_slot);
+                        deadline_slot = nullptr;
+                    }
                     if (channel) {
                         in_ares_call = true;
                         ares_destroy(channel);
@@ -236,17 +278,33 @@ namespace fast_task::net {
 
         resolve_state() : native_state(nullptr), impl(pool_new_small<resolve_impl>()) {
             impl->out_error = &error;
+            impl->deadline_slot = &deadline;
         }
 
         ~resolve_state() {
             if (impl) {
+                {
+                    std::lock_guard<std::recursive_mutex> lk(impl->mut);
+                    impl->deadline_slot = nullptr;
+                }
+                (void)fast_task::io_deadline_node::disarm(deadline);
                 impl->cancel_from_dtor();
                 impl->release_ref();
                 impl = nullptr;
+            } else {
+                (void)fast_task::io_deadline_node::disarm(deadline);
             }
         }
     };
     static_assert(sizeof(resolve_state) <= sizeof(opaque_network_state::data), "resolve_state exceeded opaque_network_state::data");
+
+    static void cancel_linux_dns_op(void* raw) noexcept {
+        auto* rs = static_cast<resolve_state*>(raw);
+        if (!rs || !rs->impl)
+            return;
+        rs->awaiter_timed_out = true;
+        rs->impl->cancel_on_timeout();
+    }
 
     static void ares_sock_state_cb(void* data, ares_socket_t socket_fd, int readable, int writable) noexcept {
         auto* impl = static_cast<resolve_impl*>(data);
@@ -353,7 +411,7 @@ namespace fast_task::net {
         }
     }
 
-    static bool enter_resolve_impl( //TODO add timeout handling
+    static bool enter_resolve_impl(
         const task& t,
         opaque_network_state& state,
         address* out_single,
@@ -361,8 +419,15 @@ namespace fast_task::net {
         std::string_view host,
         std::string_view service,
         uint16_t port_override,
-        address::family preferred_family
+        address::family preferred_family,
+        fast_task::time_point dl
     ) {
+        if (dl != fast_task::time_point::max() && fast_task::clock::now() >= dl) {
+            auto* rs = state.use<resolve_state>();
+            rs->awaiter_timed_out = true;
+            rs->error = ECANCELED;
+            return true;
+        }
         init_networking();
         auto* rs = state.use<resolve_state>();
         auto* impl = rs->impl;
@@ -407,6 +472,12 @@ namespace fast_task::net {
         int optmask = ARES_OPT_SOCK_STATE_CB;
         options.sock_state_cb = ares_sock_state_cb;
         options.sock_state_cb_data = impl;
+        if (dl != fast_task::time_point::max()) {
+            const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(dl - fast_task::clock::now()).count();
+            options.timeout = static_cast<int>(std::clamp<int64_t>(rem, 1, 60000));
+            options.tries = 1;
+            optmask |= ARES_OPT_TIMEOUTMS | ARES_OPT_TRIES;
+        }
 
         if (const int init_status = ares_init_options(&impl->channel, &options, optmask); init_status != ARES_SUCCESS) {
             rs->error = init_status | ARES_ERR_BIT;
@@ -441,23 +512,37 @@ namespace fast_task::net {
             return true;
         }
         impl->awaiting_task = t;
+        if (dl != fast_task::time_point::max()) {
+            rs->deadline_is_awaiter = true;
+            auto* armed = fast_task::io_deadline_node::arm_at(dl, rs, &cancel_linux_dns_op);
+            if (armed == fast_task::io_deadline_node::already_expired_sentinel()) {
+                rs->deadline = nullptr;
+                rs->awaiter_timed_out = true;
+                rs->error = ECANCELED;
+                impl->deadline_slot = nullptr;
+                impl->awaiting_task.reset();
+                impl->cancel_on_timeout();
+                return true;
+            }
+            rs->deadline = armed;
+        }
         return false;
     }
 
-    bool address::enter_resolve(const task& t, opaque_network_state& state, address& res, std::string_view host, std::string_view service, address::family preferred_family) {
-        return enter_resolve_impl(t, state, &res, nullptr, host, service, 0, preferred_family);
+    bool address::enter_resolve(const task& t, opaque_network_state& state, address& res, std::string_view host, std::string_view service, address::family preferred_family, fast_task::time_point deadline) {
+        return enter_resolve_impl(t, state, &res, nullptr, host, service, 0, preferred_family, deadline);
     }
 
-    bool address::enter_resolve(const task& t, opaque_network_state& state, address& res, std::string_view host, std::string_view service, uint16_t port, address::family preferred_family) {
-        return enter_resolve_impl(t, state, &res, nullptr, host, service, port, preferred_family);
+    bool address::enter_resolve(const task& t, opaque_network_state& state, address& res, std::string_view host, std::string_view service, uint16_t port, address::family preferred_family, fast_task::time_point deadline) {
+        return enter_resolve_impl(t, state, &res, nullptr, host, service, port, preferred_family, deadline);
     }
 
-    bool address::enter_resolve_multiple(const task& t, opaque_network_state& state, std::vector<address>& res, std::string_view host, std::string_view service, address::family preferred_family) {
-        return enter_resolve_impl(t, state, nullptr, &res, host, service, 0, preferred_family);
+    bool address::enter_resolve_multiple(const task& t, opaque_network_state& state, std::vector<address>& res, std::string_view host, std::string_view service, address::family preferred_family, fast_task::time_point deadline) {
+        return enter_resolve_impl(t, state, nullptr, &res, host, service, 0, preferred_family, deadline);
     }
 
-    bool address::enter_resolve_multiple(const task& t, opaque_network_state& state, std::vector<address>& res, std::string_view host, std::string_view service, uint16_t port, address::family preferred_family) {
-        return enter_resolve_impl(t, state, nullptr, &res, host, service, port, preferred_family);
+    bool address::enter_resolve_multiple(const task& t, opaque_network_state& state, std::vector<address>& res, std::string_view host, std::string_view service, uint16_t port, address::family preferred_family, fast_task::time_point deadline) {
+        return enter_resolve_impl(t, state, nullptr, &res, host, service, port, preferred_family, deadline);
     }
 }
 

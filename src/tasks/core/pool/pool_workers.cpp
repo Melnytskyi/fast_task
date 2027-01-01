@@ -67,7 +67,7 @@ namespace fast_task {
         launch_pool_workers(storage, spawn_count);
     }
 
-    void ensure_pool_worker(worker_pool_storage& storage) noexcept {
+    void ensure_pool_worker(worker_pool_storage& storage, bool require_work) noexcept {
         fast_task::shared_lock guard(storage.no_race);
         if (storage.closing.load(std::memory_order_acquire) ||
             storage.runtime.stop_requested.load(std::memory_order_acquire))
@@ -77,7 +77,7 @@ namespace fast_task {
         if (storage.config.fixed_workers) {
             const uint16_t max_workers = storage.threads.max_limit();
             if (max_workers == 0 || storage.threads.target() >= max_workers ||
-                !storage.ops.queue.has_runnable_work(storage, nullptr))
+                (require_work && !storage.ops.queue.has_runnable_work(storage, nullptr)))
                 return;
             try {
                 spawn_pool_worker(storage, max_workers);
@@ -91,17 +91,21 @@ namespace fast_task {
         }
         if (storage.threads.active() != 0 || storage.threads.target() != 0)
             return;
-        if (storage.threads.live() != 0) {
-            if (!storage.is_global)
-                return;
-            if (!storage.explicitly_configured ||
-                (storage.config.initial_workers == 0 && storage.threads.min_limit() == 0)) {
-                if (auto* loc = get_loc(); loc && loc->owner_pool == &storage && !loc->is_task_thread)
-                    return;
-            }
-        }
-        if (!storage.ops.queue.has_runnable_work(storage, nullptr))
+        if (storage.threads.max_limit() == 0)
             return;
+        if (require_work) {
+            if (storage.threads.live() != 0) {
+                if (!storage.is_global)
+                    return;
+                if (!storage.explicitly_configured ||
+                    (storage.config.initial_workers == 0 && storage.threads.min_limit() == 0)) {
+                    if (auto* loc = get_loc(); loc && loc->owner_pool == &storage && !loc->is_task_thread)
+                        return;
+                }
+            }
+            if (!storage.ops.queue.has_runnable_work(storage, nullptr))
+                return;
+        }
         try {
             spawn_pool_worker(storage, 1);
         } catch (...) {
@@ -145,13 +149,7 @@ namespace fast_task {
                 skip_idx = loc->pool_index;
         }
         auto try_driver_pools_self_first = [skip_idx](auto&& fn) noexcept -> bool {
-            if (skip_idx < user_pool_count) {
-                if (auto p = acquire_pool_ref(skip_idx)) {
-                    if (fn(*p))
-                        return true;
-                }
-            }
-            return glob.driver.for_each_user_driver_pool(skip_idx, [&fn](uint8_t idx) noexcept {
+            return glob.driver.for_each_user_driver_pool_self_first(skip_idx, [&fn](uint8_t idx) noexcept {
                 if (auto p = acquire_pool_ref(idx))
                     return fn(*p);
                 return false;

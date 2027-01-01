@@ -68,64 +68,65 @@ unset(CONCURRENTQUEUE_EXTRA_INCLUDE_DIR)
 
 
 
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    # Fallback runtime atomics for non-x86_64/TSan builds (x86_64 release uses inline -mcx16 DWCAS)
-    target_link_libraries(fast_task_dependencies INTERFACE atomic)
+if(UNIX)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        # Fallback runtime atomics for non-x86_64/TSan builds (x86_64 release uses inline -mcx16 DWCAS)
+        target_link_libraries(fast_task_dependencies INTERFACE atomic)
 
-    #liburing
-    if(FAST_TASK_ENABLE_IO_URING)
-        find_package(PkgConfig QUIET)
-        if(PkgConfig_FOUND)
-            pkg_check_modules(LIBURING IMPORTED_TARGET liburing)
-        endif()
-        if(LIBURING_FOUND)
-            target_include_directories(fast_task_dependencies INTERFACE ${LIBURING_INCLUDE_DIRS})
-            target_link_libraries(fast_task_dependencies INTERFACE PkgConfig::LIBURING)
-            set(FAST_TASK_LIBURING_LINK_TYPE "pkg_config")
-        else()
-            find_path(LIBURING_INCLUDE_DIR NAMES liburing.h)
-            find_library(LIBURING_LIBRARY NAMES uring liburing)
-            if(LIBURING_INCLUDE_DIR AND LIBURING_LIBRARY)
-                add_library(fast_task_liburing UNKNOWN IMPORTED)
-                set_target_properties(fast_task_liburing PROPERTIES
-                    IMPORTED_LOCATION "${LIBURING_LIBRARY}"
-                    INTERFACE_INCLUDE_DIRECTORIES "${LIBURING_INCLUDE_DIR}"
-                )
-                target_include_directories(fast_task_dependencies INTERFACE "${LIBURING_INCLUDE_DIR}")
-                target_link_libraries(fast_task_dependencies INTERFACE fast_task_liburing)
-                set(FAST_TASK_LIBURING_LINK_TYPE "system")
+        #liburing
+        if(FAST_TASK_ENABLE_IO_URING)
+            find_package(PkgConfig QUIET)
+            if(PkgConfig_FOUND)
+                pkg_check_modules(LIBURING IMPORTED_TARGET liburing)
+            endif()
+            if(LIBURING_FOUND)
+                target_include_directories(fast_task_dependencies INTERFACE ${LIBURING_INCLUDE_DIRS})
+                target_link_libraries(fast_task_dependencies INTERFACE PkgConfig::LIBURING)
+                set(FAST_TASK_LIBURING_LINK_TYPE "pkg_config")
             else()
-                include(ExternalProject)
-                set(_ft_liburing_archive "${CMAKE_CURRENT_BINARY_DIR}/liburing-prefix/src/liburing/src/liburing.a")
-                ExternalProject_Add(
-                    liburing
-                    GIT_REPOSITORY https://github.com/axboe/liburing.git
-                    GIT_TAG        liburing-2.13
-                    CONFIGURE_COMMAND <SOURCE_DIR>/configure
-                    BUILD_COMMAND make -C <SOURCE_DIR> src/liburing.a
-                    INSTALL_COMMAND ""
-                    BUILD_IN_SOURCE 1
-                    BUILD_BYPRODUCTS "${_ft_liburing_archive}"
-                )
-                ExternalProject_Get_Property(liburing SOURCE_DIR)
-                file(MAKE_DIRECTORY "${SOURCE_DIR}/src/include")
-                add_library(fast_task_liburing STATIC IMPORTED)
-                set_target_properties(fast_task_liburing PROPERTIES
-                    IMPORTED_LOCATION "${SOURCE_DIR}/src/liburing.a"
-                    INTERFACE_INCLUDE_DIRECTORIES "${SOURCE_DIR}/src/include"
-                )
-                add_dependencies(fast_task_liburing liburing)
-                target_include_directories(fast_task_dependencies INTERFACE "${SOURCE_DIR}/src/include")
-                add_dependencies(fast_task_dependencies liburing)
-                target_link_libraries(fast_task_dependencies INTERFACE fast_task_liburing)
-                set(FAST_TASK_LIBURING_LINK_TYPE "external")
-                set(FAST_TASK_LIBURING_ARCHIVE "${SOURCE_DIR}/src/liburing.a")
+                find_path(LIBURING_INCLUDE_DIR NAMES liburing.h)
+                find_library(LIBURING_LIBRARY NAMES uring liburing)
+                if(LIBURING_INCLUDE_DIR AND LIBURING_LIBRARY)
+                    add_library(fast_task_liburing UNKNOWN IMPORTED)
+                    set_target_properties(fast_task_liburing PROPERTIES
+                        IMPORTED_LOCATION "${LIBURING_LIBRARY}"
+                        INTERFACE_INCLUDE_DIRECTORIES "${LIBURING_INCLUDE_DIR}"
+                    )
+                    target_include_directories(fast_task_dependencies INTERFACE "${LIBURING_INCLUDE_DIR}")
+                    target_link_libraries(fast_task_dependencies INTERFACE fast_task_liburing)
+                    set(FAST_TASK_LIBURING_LINK_TYPE "system")
+                else()
+                    include(ExternalProject)
+                    set(_ft_liburing_archive "${CMAKE_CURRENT_BINARY_DIR}/liburing-prefix/src/liburing/src/liburing.a")
+                    ExternalProject_Add(
+                        liburing
+                        GIT_REPOSITORY https://github.com/axboe/liburing.git
+                        GIT_TAG        liburing-2.13
+                        CONFIGURE_COMMAND <SOURCE_DIR>/configure
+                        BUILD_COMMAND make -C <SOURCE_DIR> src/liburing.a
+                        INSTALL_COMMAND ""
+                        BUILD_IN_SOURCE 1
+                        BUILD_BYPRODUCTS "${_ft_liburing_archive}"
+                    )
+                    ExternalProject_Get_Property(liburing SOURCE_DIR)
+                    file(MAKE_DIRECTORY "${SOURCE_DIR}/src/include")
+                    add_library(fast_task_liburing STATIC IMPORTED)
+                    set_target_properties(fast_task_liburing PROPERTIES
+                        IMPORTED_LOCATION "${SOURCE_DIR}/src/liburing.a"
+                        INTERFACE_INCLUDE_DIRECTORIES "${SOURCE_DIR}/src/include"
+                    )
+                    add_dependencies(fast_task_liburing liburing)
+                    target_include_directories(fast_task_dependencies INTERFACE "${SOURCE_DIR}/src/include")
+                    add_dependencies(fast_task_dependencies liburing)
+                    target_link_libraries(fast_task_dependencies INTERFACE fast_task_liburing)
+                    set(FAST_TASK_LIBURING_LINK_TYPE "external")
+                    set(FAST_TASK_LIBURING_ARCHIVE "${SOURCE_DIR}/src/liburing.a")
+                endif()
             endif()
         endif()
     endif()
 
-        
-    #c-ares
+    #c-ares (all POSIX: Linux, macOS, FreeBSD, OpenBSD, NetBSD)
     set(FAST_TASK_CARES_BUNDLED OFF)
     find_package(c-ares CONFIG)
     if(NOT c-ares_FOUND)

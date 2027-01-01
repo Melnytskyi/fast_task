@@ -3,7 +3,6 @@
 #include <fast_task/allocator.hpp>
 #include <fast_task/interrupt.hpp>
 #include <limits>
-#include <malloc.h>
 #include <new>
 #include <tasks/util/interrupt.hpp>
 

@@ -10,6 +10,7 @@
 #include <tasks/core/execution/executors_local.hpp>
 #include <tasks/core/execution/task_accounting.hpp>
 #include <tasks/core/notify/pool_wake.hpp>
+#include <tasks/core/pool/pool_lifecycle.hpp>
 #include <tasks/core/pool/pool_table.hpp>
 #include <tasks/core/pool/router.hpp>
 #include <tasks/core/runtime/runtime.hpp>
@@ -23,12 +24,13 @@ namespace fast_task {
         if (!global || !pool_counters_enabled(*global))
             return true;
         size_t running = 0;
-        for (uint16_t i = 0; i < pool_table_size; ++i) {
-            if (auto pool = acquire_pool_ref(static_cast<uint8_t>(i))) {
+        glob.pools.for_each_active_pool([&running](uint8_t i) noexcept {
+            if (auto pool = acquire_pool_ref(i)) {
                 if (pool_counters_enabled(*pool))
                     running += pool_in_run_tasks(*pool);
             }
-        }
+            return false;
+        });
         return task::max_running_tasks > running;
     }
 
@@ -79,38 +81,7 @@ namespace fast_task {
         }
 
         inline void ensure_global_for_enqueue(worker_pool_storage& global) {
-            if (global.config.fixed_workers) {
-                if (global.threads.target() == 0 && global.threads.max_limit() != 0)
-                    scheduler::ensure_global_worker();
-                return;
-            }
-            if (global.threads.active() != 0 || global.threads.target() != 0)
-                return;
-            if (global.closing.load(std::memory_order_acquire) ||
-                global.runtime.stop_requested.load(std::memory_order_acquire) ||
-                global.runtime.paused.load(std::memory_order_acquire))
-                return;
-            if (global.threads.dormant() != 0) {
-                global.dormant_event.notify_one();
-                return;
-            }
-            if (global.threads.live() != 0) {
-                if (!global.explicitly_configured)
-                    return;
-                if (global.config.initial_workers == 0 && global.threads.min_limit() == 0) {
-                    if (auto* loc = get_loc(); loc && loc->owner_pool == &global && !loc->is_task_thread)
-                        return;
-                }
-            }
-            if (global.threads.max_limit() != 0)
-                scheduler::ensure_global_worker();
-        }
-        inline void spin_wait_migrating(task_object& td, uint64_t& cur) noexcept {
-            unsigned mig_spins = 0;
-            do {
-                spin_backoff(mig_spins);
-                cur = td.control.load(std::memory_order_acquire);
-            } while ((cur & task_object::ctrl_pool_migrating_bit) != 0);
+            ensure_pool_worker(global, false);
         }
     }
 
@@ -145,7 +116,7 @@ namespace fast_task {
             }
 
             if ((cur & task_object::ctrl_pool_migrating_bit) != 0) {
-                spin_wait_migrating(td, cur);
+                td.spin_wait_migrating(cur);
                 continue;
             }
 
@@ -223,7 +194,7 @@ namespace fast_task {
                     continue;
                 }
                 if ((cur & task_object::ctrl_pool_migrating_bit) != 0) {
-                    spin_wait_migrating(td, cur);
+                    td.spin_wait_migrating(cur);
                     continue;
                 }
                 created = (st == task_object::status_e::created);
@@ -365,7 +336,7 @@ namespace fast_task {
 
             if (st == task_object::status_e::created) {
                 if ((cur & task_object::ctrl_pool_migrating_bit) != 0) {
-                    spin_wait_migrating(td, cur);
+                    td.spin_wait_migrating(cur);
                     continue;
                 }
                 const bool want_acc = ((cur & static_cast<uint64_t>(task_object::state_f::exec_accounted)) == 0) &&
@@ -386,14 +357,12 @@ namespace fast_task {
             // st == suspended
             retarget_task(td, *target, loc);
             cur = td.control.load(std::memory_order_acquire);
-            unsigned mig_spins2 = 0;
             for (;;) {
                 const auto st2 = task_object::extract_status(cur);
                 if (st2 != task_object::status_e::suspended)
                     break;
                 if ((cur & task_object::ctrl_pool_migrating_bit) != 0) {
-                    spin_backoff(mig_spins2);
-                    cur = td.control.load(std::memory_order_acquire);
+                    td.spin_wait_migrating(cur);
                     continue;
                 }
                 worker_pool_storage* cur_target =

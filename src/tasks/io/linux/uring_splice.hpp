@@ -18,7 +18,7 @@ struct io_uring_sqe;
 namespace fast_task::io::detail {
     void prep_uring_splice_sqe(struct io_uring_sqe* sqe, io_request* h, linux_request_data& req) noexcept;
 
-    // Returns true if the request must be resubmitted (req.send_file_v.splice_stage was updated).
+    // Returns true if the request must be resubmitted (req.send_file_v->splice_stage was updated).
     // Returns false when the operation is complete (res updated to final result or negative errno).
     bool advance_uring_splice_cqe(io_request* h, linux_request_data& req, int32_t& res) noexcept;
 }

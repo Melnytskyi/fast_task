@@ -47,59 +47,11 @@ namespace fast_task::net {
     }
 
     bool udp_socket::join_multicast_group(const address& multicast_group) {
-        if (!handle)
-            return false;
-        sockaddr_storage addr_storage{};
-        int addr_len = 0;
-        if (!copy_sockaddr(multicast_group, addr_storage, addr_len))
-            return false;
-        auto family = multicast_group.get_family();
-        if (family == address::family::ipv4) {
-            struct ip_mreq mreq{};
-            if (addr_storage.ss_family == AF_INET6 && IN6_IS_ADDR_V4MAPPED(&reinterpret_cast<const sockaddr_in6*>(&addr_storage)->sin6_addr)) {
-                memcpy(&mreq.imr_multiaddr, &reinterpret_cast<const sockaddr_in6*>(&addr_storage)->sin6_addr.s6_addr[12], sizeof(mreq.imr_multiaddr));
-            } else {
-                const auto* sin = reinterpret_cast<const sockaddr_in*>(&addr_storage);
-                mreq.imr_multiaddr = sin->sin_addr;
-            }
-            mreq.imr_interface.s_addr = INADDR_ANY;
-            return setsockopt(handle->get_socket(), IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<char*>(&mreq), sizeof(mreq)) == 0;
-        } else if (family == address::family::ipv6) {
-            struct ipv6_mreq mreq{};
-            const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(&addr_storage);
-            mreq.ipv6mr_multiaddr = sin6->sin6_addr;
-            mreq.ipv6mr_interface = 0;
-            return setsockopt(handle->get_socket(), IPPROTO_IPV6, IPV6_JOIN_GROUP, reinterpret_cast<char*>(&mreq), sizeof(mreq)) == 0;
-        }
-        return false;
+        return set_udp_multicast_group(handle.get(), multicast_group, true);
     }
 
     bool udp_socket::leave_multicast_group(const address& multicast_group) {
-        if (!handle)
-            return false;
-        sockaddr_storage addr_storage{};
-        int addr_len = 0;
-        if (!copy_sockaddr(multicast_group, addr_storage, addr_len))
-            return false;
-        auto family = multicast_group.get_family();
-        if (family == address::family::ipv4) {
-            struct ip_mreq mreq{};
-            if (addr_storage.ss_family == AF_INET6 && IN6_IS_ADDR_V4MAPPED(&reinterpret_cast<const sockaddr_in6*>(&addr_storage)->sin6_addr)) {
-                memcpy(&mreq.imr_multiaddr, &reinterpret_cast<const sockaddr_in6*>(&addr_storage)->sin6_addr.s6_addr[12], sizeof(mreq.imr_multiaddr));
-            } else {
-                const auto* sin = reinterpret_cast<const sockaddr_in*>(&addr_storage);
-                mreq.imr_multiaddr = sin->sin_addr;
-            }
-            mreq.imr_interface.s_addr = INADDR_ANY;
-            return setsockopt(handle->get_socket(), IPPROTO_IP, IP_DROP_MEMBERSHIP, reinterpret_cast<char*>(&mreq), sizeof(mreq)) == 0;
-        } else if (family == address::family::ipv6) {
-            struct ipv6_mreq mreq{};
-            const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(&addr_storage);
-            mreq.ipv6mr_multiaddr = sin6->sin6_addr;
-            mreq.ipv6mr_interface = 0;
-            return setsockopt(handle->get_socket(), IPPROTO_IPV6, IPV6_LEAVE_GROUP, reinterpret_cast<char*>(&mreq), sizeof(mreq)) == 0;
-        }
-        return false;
+        return set_udp_multicast_group(handle.get(), multicast_group, false);
     }
 
     void udp_socket::close() {
@@ -109,8 +61,9 @@ namespace fast_task::net {
         });
     }
 
-    bool udp_socket::enter_recv(const task& t, opaque_network_state& state, uint32_t& bytes_read, std::span<uint8_t> data, address& sender) {
-        if (!handle || handle->get_socket() == INVALID_SOCKET) {
+    bool udp_socket::enter_recv(const task& t, opaque_network_state& state, uint32_t& bytes_read, std::span<uint8_t> data, address& sender, fast_task::time_point dl) {
+        const SOCKET sock = handle ? handle->get_socket() : INVALID_SOCKET;
+        if (sock == INVALID_SOCKET) {
             bytes_read = 0;
             state.use<native_state>(nullptr)->error = WSAENOTSOCK;
             return true;
@@ -121,15 +74,15 @@ namespace fast_task::net {
             return true;
         }
         auto& ns = *state.use<udp_recv_state>(handle.get(), &sender, &bytes_read, data.data(), static_cast<uint32_t>(data.size()));
-        if (!arm_win_net_deadline(ns, 0)) {
+        if (!arm_win_net_deadline(ns, dl, 0)) {
             bytes_read = 0;
             return true;
         }
         ns.awaiting_task = t;
         ns.error = WSA_IO_PENDING;
-        ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
+        ns.arm_cancel(reinterpret_cast<HANDLE>(sock));
         io::on_win_op_started();
-        if (WSARecvFrom(handle->get_socket(), &ns.buf, 1, nullptr, &ns.flags, reinterpret_cast<sockaddr*>(&ns.sender_addr), &ns.sender_len, &ns.overlapped, nullptr) == SOCKET_ERROR) {
+        if (WSARecvFrom(sock, &ns.buf, 1, nullptr, &ns.flags, reinterpret_cast<sockaddr*>(&ns.sender_addr), &ns.sender_len, &ns.overlapped, nullptr) == SOCKET_ERROR) {
             int err = ::WSAGetLastError();
             if (err != WSA_IO_PENDING) {
                 ns.disarm_cancel();
@@ -144,8 +97,9 @@ namespace fast_task::net {
         return false;
     }
 
-    bool udp_socket::enter_send(const task& t, opaque_network_state& state, uint32_t& bytes_sent, std::span<const uint8_t> data, const address& to) {
-        if (!handle || handle->get_socket() == INVALID_SOCKET) {
+    bool udp_socket::enter_send(const task& t, opaque_network_state& state, uint32_t& bytes_sent, std::span<const uint8_t> data, const address& to, fast_task::time_point dl) {
+        const SOCKET sock = handle ? handle->get_socket() : INVALID_SOCKET;
+        if (sock == INVALID_SOCKET) {
             bytes_sent = 0;
             state.use<native_state>(nullptr)->error = WSAENOTSOCK;
             return true;
@@ -156,15 +110,15 @@ namespace fast_task::net {
             return true;
         }
         auto& ns = *state.use<udp_send_state>(handle.get(), &bytes_sent, data.data(), static_cast<uint32_t>(data.size()), &to);
-        if (!arm_win_net_deadline(ns, 0)) {
+        if (!arm_win_net_deadline(ns, dl, 0)) {
             bytes_sent = 0;
             return true;
         }
         ns.awaiting_task = t;
         ns.error = WSA_IO_PENDING;
-        ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
+        ns.arm_cancel(reinterpret_cast<HANDLE>(sock));
         io::on_win_op_started();
-        if (WSASendTo(handle->get_socket(), &ns.buf, 1, nullptr, 0, reinterpret_cast<sockaddr*>(&ns.dest_addr), static_cast<int>(sizeof(ns.dest_addr)), &ns.overlapped, nullptr) == SOCKET_ERROR) {
+        if (WSASendTo(sock, &ns.buf, 1, nullptr, 0, reinterpret_cast<sockaddr*>(&ns.dest_addr), static_cast<int>(sizeof(ns.dest_addr)), &ns.overlapped, nullptr) == SOCKET_ERROR) {
             int err = ::WSAGetLastError();
             if (err != WSA_IO_PENDING) {
                 ns.disarm_cancel();
@@ -179,8 +133,9 @@ namespace fast_task::net {
         return false;
     }
 
-    bool udp_socket::enter_recvv(const task& t, opaque_network_state& state, uint32_t& bytes_read, std::span<std::span<uint8_t>> buffers, address& sender) {
-        if (!handle || handle->get_socket() == INVALID_SOCKET) {
+    bool udp_socket::enter_recvv(const task& t, opaque_network_state& state, uint32_t& bytes_read, std::span<std::span<uint8_t>> buffers, address& sender, fast_task::time_point dl) {
+        const SOCKET sock = handle ? handle->get_socket() : INVALID_SOCKET;
+        if (sock == INVALID_SOCKET) {
             bytes_read = 0;
             state.use<native_state>(nullptr)->error = WSAENOTSOCK;
             return true;
@@ -200,16 +155,16 @@ namespace fast_task::net {
                 count++;
             }
         }
-        if (!arm_win_net_deadline(ns, 0)) {
+        if (!arm_win_net_deadline(ns, dl, 0)) {
             free_wsabufs(ns.bufs, ns.alloc_tier);
             bytes_read = 0;
             return true;
         }
         ns.awaiting_task = t;
         ns.error = WSA_IO_PENDING;
-        ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
+        ns.arm_cancel(reinterpret_cast<HANDLE>(sock));
         io::on_win_op_started();
-        if (WSARecvFrom(handle->get_socket(), ns.bufs, count, nullptr, &ns.flags, reinterpret_cast<sockaddr*>(&ns.sender_addr), &ns.sender_len, &ns.overlapped, nullptr) == SOCKET_ERROR) {
+        if (WSARecvFrom(sock, ns.bufs, count, nullptr, &ns.flags, reinterpret_cast<sockaddr*>(&ns.sender_addr), &ns.sender_len, &ns.overlapped, nullptr) == SOCKET_ERROR) {
             int err = ::WSAGetLastError();
             if (err != WSA_IO_PENDING) {
                 ns.disarm_cancel();
@@ -225,8 +180,9 @@ namespace fast_task::net {
         return false;
     }
 
-    bool udp_socket::enter_sendv(const task& t, opaque_network_state& state, uint32_t& bytes_sent, std::span<const std::span<const uint8_t>> data, const address& to) {
-        if (!handle || handle->get_socket() == INVALID_SOCKET) {
+    bool udp_socket::enter_sendv(const task& t, opaque_network_state& state, uint32_t& bytes_sent, std::span<const std::span<const uint8_t>> data, const address& to, fast_task::time_point dl) {
+        const SOCKET sock = handle ? handle->get_socket() : INVALID_SOCKET;
+        if (sock == INVALID_SOCKET) {
             bytes_sent = 0;
             state.use<native_state>(nullptr)->error = WSAENOTSOCK;
             return true;
@@ -246,16 +202,16 @@ namespace fast_task::net {
                 count++;
             }
         }
-        if (!arm_win_net_deadline(ns, 0)) {
+        if (!arm_win_net_deadline(ns, dl, 0)) {
             free_wsabufs(ns.bufs, ns.alloc_tier);
             bytes_sent = 0;
             return true;
         }
         ns.awaiting_task = t;
         ns.error = WSA_IO_PENDING;
-        ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
+        ns.arm_cancel(reinterpret_cast<HANDLE>(sock));
         io::on_win_op_started();
-        if (WSASendTo(handle->get_socket(), ns.bufs, count, nullptr, 0, reinterpret_cast<sockaddr*>(&ns.dest_addr), static_cast<int>(sizeof(ns.dest_addr)), &ns.overlapped, nullptr) == SOCKET_ERROR) {
+        if (WSASendTo(sock, ns.bufs, count, nullptr, 0, reinterpret_cast<sockaddr*>(&ns.dest_addr), static_cast<int>(sizeof(ns.dest_addr)), &ns.overlapped, nullptr) == SOCKET_ERROR) {
             int err = ::WSAGetLastError();
             if (err != WSA_IO_PENDING) {
                 ns.disarm_cancel();
@@ -271,7 +227,7 @@ namespace fast_task::net {
         return false;
     }
 
-    bool udp_socket::enter_close([[maybe_unused]] const task& t, [[maybe_unused]] opaque_network_state& state) {
+    bool udp_socket::enter_close([[maybe_unused]] const task& t, [[maybe_unused]] opaque_network_state& state, fast_task::time_point) {
         if (!handle || handle->get_socket() == INVALID_SOCKET)
             return true;
         handle->close_socket();

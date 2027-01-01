@@ -91,10 +91,10 @@ namespace fast_task::scheduler {
             glob.shutdown.requested.load(std::memory_order_acquire);
         stats.timers_pending = glob.timing.wheel.size() + glob.timing.locals.total_size();
 
-        for (uint16_t i = 0; i < pool_table_size; ++i) {
-            auto pool = acquire_pool_ref(static_cast<uint8_t>(i));
+        glob.pools.for_each_active_pool([&stats](uint8_t i) {
+            auto pool = acquire_pool_ref(i);
             if (!pool)
-                continue;
+                return false;
 
             worker_pool_stats ws = describe(*pool);
             stats.active_pools += 1;
@@ -105,7 +105,8 @@ namespace fast_task::scheduler {
             stats.executing_tasks += ws.executing_tasks;
             stats.in_run_tasks += ws.in_run_tasks;
             stats.pools.push_back(std::move(ws));
-        }
+            return false;
+        });
         return stats;
     }
 }

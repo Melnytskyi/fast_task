@@ -7,8 +7,18 @@
 #ifndef FAST_TASK_SRC_C_API_INTERNAL
 #define FAST_TASK_SRC_C_API_INTERNAL
 
-#include <fast_task.hpp>
+#include <fast_task/allocator.hpp>
 #include <fast_task/c_api.h>
+#include <fast_task/clock.hpp>
+#include <fast_task/debug.hpp>
+#include <fast_task/exceptions.hpp>
+#include <fast_task/file.hpp>
+#include <fast_task/futex.hpp>
+#include <fast_task/interrupt.hpp>
+#include <fast_task/logging.hpp>
+#include <fast_task/native.hpp>
+#include <fast_task/net.hpp>
+#include <fast_task/task.hpp>
 #include <tasks/core/task_object.hpp>
 
 #include <atomic>
@@ -63,15 +73,23 @@ inline ft_status_t ft_try_status(Fn&& fn) noexcept {
     }
 }
 
+template <class Fn>
+inline auto ft_try_create(ft_status_t* out_status, Fn&& fn) noexcept -> decltype(fn()) {
+    try {
+        auto* ptr = fn();
+        if (out_status)
+            *out_status = ptr ? FT_STATUS_OK : FT_STATUS_IO_ERROR;
+        return ptr;
+    } catch (...) {
+        ft_status_t st = fast_task::c_api_detail::translate_exception();
+        if (out_status)
+            *out_status = st;
+        return nullptr;
+    }
+}
+
 #define FT_TRY_STATUS(...)                                                       \
-    do {                                                                         \
-        try {                                                                    \
-            __VA_ARGS__;                                                         \
-            return FT_STATUS_OK;                                                 \
-        } catch (...) {                                                          \
-            return fast_task::c_api_detail::translate_exception();               \
-        }                                                                        \
-    } while (0)
+    return ft_try_status([&]() { __VA_ARGS__; })
 
 
 struct ft_task {
@@ -390,7 +408,6 @@ namespace fast_task::c_api_detail {
     static_assert(alignof(ft_net_state_t) == alignof(fast_task::net::opaque_network_state), "ft_net_state_t align mismatch");
     static_assert(offsetof(ft_net_state_t, data) == offsetof(fast_task::net::opaque_network_state, data), "ft_net_state_t data offset mismatch");
     static_assert(offsetof(ft_net_state_t, destruct) == offsetof(fast_task::net::opaque_network_state, destruct), "ft_net_state_t destruct offset mismatch");
-    static_assert(offsetof(ft_net_state_t, state_kind) == offsetof(fast_task::net::opaque_network_state, state_kind), "ft_net_state_t state_kind offset mismatch");
 
     FT_API_LOCAL void set_last_error(const char* msg) noexcept;
     FT_API_LOCAL const char* last_error_cstr() noexcept;
@@ -398,6 +415,8 @@ namespace fast_task::c_api_detail {
     FT_API_LOCAL ft_status_t translate_exception() noexcept;
 
     inline fast_task::time_point ns_to_tp(ft_time_point_ns ns) noexcept {
+        static_assert(std::ratio_equal_v<fast_task::clock::period, std::nano>, "fast_task::clock must use nanosecond period");
+        static_assert(sizeof(fast_task::time_point) == sizeof(int64_t), "fast_task::time_point must be 64-bit");
         if (ns == FT_NO_DEADLINE)
             return fast_task::time_point::min();
         if (ns == FT_TIME_POINT_MAX)

@@ -102,10 +102,11 @@ namespace fast_task {
             }
         } release_guard;
 
-        for (uint16_t i = 0; i < pool_table_size; ++i) {
-            if (auto pool = acquire_pool_ref(static_cast<uint8_t>(i)))
+        glob.pools.for_each_active_pool([](uint8_t i) noexcept {
+            if (auto pool = acquire_pool_ref(i))
                 wake_control(*pool);
-        }
+            return false;
+        });
 
         {
             fast_task::unique_lock guard(glob.stw.cv_mutex);

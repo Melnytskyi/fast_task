@@ -22,14 +22,14 @@ namespace {
     static_assert(alignof(fast_task::enter_state) == alignof(std::max_align_t), "enter_state alignment changed");
     static_assert(offsetof(fast_task::enter_state, data) == 0, "enter_state::data offset changed");
     static_assert(offsetof(fast_task::enter_state, destruct) == 120, "enter_state::destruct offset changed");
-    static_assert(sizeof(fast_task::file::opaque_file_state) == 256 + alignof(std::max_align_t), "opaque_file_state layout changed");
+    static_assert(sizeof(fast_task::file::opaque_file_state) == 256, "opaque_file_state layout changed");
     static_assert(alignof(fast_task::file::opaque_file_state) == alignof(std::max_align_t), "opaque_file_state alignment changed");
     static_assert(offsetof(fast_task::file::opaque_file_state, data) == 0, "opaque_file_state::data offset changed");
-    static_assert(offsetof(fast_task::file::opaque_file_state, destruct) == 256, "opaque_file_state::destruct offset changed");
-    static_assert(sizeof(fast_task::net::opaque_network_state) == 384 + alignof(std::max_align_t), "opaque_network_state layout changed");
+    static_assert(offsetof(fast_task::file::opaque_file_state, destruct) == 248, "opaque_file_state::destruct offset changed");
+    static_assert(sizeof(fast_task::net::opaque_network_state) == 256, "opaque_network_state layout changed");
     static_assert(alignof(fast_task::net::opaque_network_state) == alignof(std::max_align_t), "opaque_network_state alignment changed");
     static_assert(offsetof(fast_task::net::opaque_network_state, data) == 0, "opaque_network_state::data offset changed");
-    static_assert(offsetof(fast_task::net::opaque_network_state, destruct) == 384, "opaque_network_state::destruct offset changed");
+    static_assert(offsetof(fast_task::net::opaque_network_state, destruct) == 248, "opaque_network_state::destruct offset changed");
     static_assert(sizeof(fast_task::net::address) == 128, "net::address layout changed");
     static_assert(alignof(fast_task::net::address) == 1, "net::address alignment changed");
     static_assert(sizeof(fast_task::task_vtable) == 6 * sizeof(void*), "task_vtable layout changed");

@@ -65,7 +65,7 @@ namespace fast_task {
 
         static constexpr size_t num_shards = 16;
         static constexpr size_t shard_mask = num_shards - 1;
-        static constexpr size_t ring_cap = 256;
+        static constexpr size_t ring_cap = 32;
         static constexpr size_t ring_mask = ring_cap - 1;
         static_assert((num_shards & shard_mask) == 0, "num_shards must be power of two");
         static_assert((ring_cap & ring_mask) == 0, "ring_cap must be power of two");

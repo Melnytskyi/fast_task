@@ -92,13 +92,21 @@ namespace fast_task::detail {
         bool await_suspend(std::coroutine_handle<Promise> h) {
             task_obj = fast_task::detail::await_task_for(h);
             hook_tok = install_coro_resume_hook(task_obj, &on_wake, this);
+            struct hook_guard {
+                task& t;
+                coro_resume_hook_token& tok;
+                bool active = true;
+                ~hook_guard() noexcept {
+                    if (active && tok.handle) {
+                        uninstall_coro_resume_hook(t, tok);
+                        tok = {};
+                    }
+                }
+            } hg{task_obj, hook_tok};
             bool timed_out = false;
             for (;;) {
-                if (try_step(timed_out)) {
-                    uninstall_coro_resume_hook(task_obj, hook_tok);
-                    hook_tok = {};
+                if (try_step(timed_out))
                     return false;
-                }
                 if constexpr (Policy::timed)
                     task_obj.reset_awake();
                 bool ready = false;
@@ -106,8 +114,10 @@ namespace fast_task::detail {
                     ready = policy.enter(task_obj, state, timer_state);
                 else
                     ready = policy.enter(task_obj, state);
-                if (!ready)
+                if (!ready) {
+                    hg.active = false;
                     return true;
+                }
                 state.release();
                 timer_state.release();
                 if constexpr (Policy::timed)

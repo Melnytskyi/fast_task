@@ -20,36 +20,88 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <tasks/io/io_config.hpp>
 #include <tasks/io/linux/uring_core.hpp>
 #include <tasks/io/linux/uring_splice.hpp>
 
 namespace fast_task::io::detail {
     namespace {
-        std::atomic<uint32_t> g_fd_epoch[uring_fixed_files::MAX_SLOTS]{};
-        std::atomic<uint64_t> g_any_active_fd[uring_fixed_files::GLOBAL_BITMAP_WORDS]{};
-        std::mutex g_fixed_rings_mtx;
-        uring_fixed_files* g_fixed_rings_head = nullptr;
+        // Lazily allocated registry stored in glob.io.fixed_files_registry (0 B when disabled,
+        // 4 KiB + 128 B at default 1024 slots vs 132 KiB unconditional static .bss).
+        struct fixed_files_registry_t {
+            uint32_t capacity = 0;
+            size_t bitmap_words = 0;
+            std::unique_ptr<std::atomic<uint32_t>[]> fd_epoch;
+            std::unique_ptr<std::atomic<uint64_t>[]> any_active_fd;
+            std::mutex rings_mtx;
+            uring_fixed_files* rings_head = nullptr;
 
-        void link_fixed_ring(uring_fixed_files* ff) noexcept {
-            std::lock_guard<std::mutex> lk(g_fixed_rings_mtx);
+            explicit fixed_files_registry_t(uint32_t cap)
+                : capacity(cap),
+                  bitmap_words((static_cast<size_t>(cap) + 63u) / 64u),
+                  fd_epoch(std::make_unique<std::atomic<uint32_t>[]>(cap)),
+                  any_active_fd(std::make_unique<std::atomic<uint64_t>[]>(bitmap_words)) {
+                for (uint32_t i = 0; i < cap; ++i)
+                    fd_epoch[i].store(0, std::memory_order_relaxed);
+                for (size_t i = 0; i < bitmap_words; ++i)
+                    any_active_fd[i].store(0, std::memory_order_relaxed);
+            }
+        };
+
+        void destroy_fixed_files_reg(void* p) noexcept {
+            delete static_cast<fixed_files_registry_t*>(p);
+        }
+
+        fixed_files_registry_t* get_fixed_reg() noexcept {
+            return static_cast<fixed_files_registry_t*>(reactor_context().fixed_files_registry.load(std::memory_order_acquire));
+        }
+
+        fixed_files_registry_t* ensure_fixed_reg(uint32_t needed_slots) noexcept {
+            auto& ctx = reactor_context();
+            if (auto* existing = static_cast<fixed_files_registry_t*>(ctx.fixed_files_registry.load(std::memory_order_acquire)))
+                return existing;
+            const uint32_t cap = std::clamp(needed_slots, uring_fixed_files::DEFAULT_SLOTS, uring_fixed_files::MAX_SLOTS);
+            std::unique_ptr<fixed_files_registry_t> fresh;
+            try {
+                fresh = std::make_unique<fixed_files_registry_t>(cap);
+            } catch (...) {
+                return nullptr;
+            }
+            void* expected = nullptr;
+            if (ctx.fixed_files_registry.compare_exchange_strong(expected, fresh.get(), std::memory_order_acq_rel, std::memory_order_acquire)) {
+                ctx.destroy_fixed_files_registry = &destroy_fixed_files_reg;
+                return fresh.release();
+            }
+            return static_cast<fixed_files_registry_t*>(expected);
+        }
+
+        void link_fixed_ring(fixed_files_registry_t* reg, uring_fixed_files* ff) noexcept {
+            std::lock_guard<std::mutex> lk(reg->rings_mtx);
             if (ff->registered_in_global_list)
                 return;
             ff->list_prev = nullptr;
-            ff->list_next = g_fixed_rings_head;
-            if (g_fixed_rings_head)
-                g_fixed_rings_head->list_prev = ff;
-            g_fixed_rings_head = ff;
+            ff->list_next = reg->rings_head;
+            if (reg->rings_head)
+                reg->rings_head->list_prev = ff;
+            reg->rings_head = ff;
             ff->registered_in_global_list = true;
         }
 
         void unlink_fixed_ring(uring_fixed_files* ff) noexcept {
-            std::lock_guard<std::mutex> lk(g_fixed_rings_mtx);
+            auto* reg = get_fixed_reg();
+            if (!reg) {
+                ff->list_prev = nullptr;
+                ff->list_next = nullptr;
+                ff->registered_in_global_list = false;
+                return;
+            }
+            std::lock_guard<std::mutex> lk(reg->rings_mtx);
             if (!ff->registered_in_global_list)
                 return;
             if (ff->list_prev)
                 ff->list_prev->list_next = ff->list_next;
             else
-                g_fixed_rings_head = ff->list_next;
+                reg->rings_head = ff->list_next;
             if (ff->list_next)
                 ff->list_next->list_prev = ff->list_prev;
             ff->list_prev = nullptr;
@@ -62,7 +114,18 @@ namespace fast_task::io::detail {
         unlink_fixed_ring(this);
     }
 
+    void uring_fixed_files::configure(uint32_t slot_count, int owner_wakeup_fd) noexcept {
+        configured_slots = std::min(slot_count, MAX_SLOTS);
+        wakeup_fd = owner_wakeup_fd;
+        init_attempted = (configured_slots == 0);
+        enabled = false;
+        capacity = 0;
+        bitmap_words = 0;
+        has_stale.store(false, std::memory_order_relaxed);
+    }
+
     void uring_fixed_files::init(struct io_uring* ring, uint32_t slot_count, int owner_wakeup_fd) noexcept {
+        init_attempted = true;
         enabled = false;
         capacity = 0;
         bitmap_words = 0;
@@ -70,7 +133,10 @@ namespace fast_task::io::detail {
         has_stale.store(false, std::memory_order_relaxed);
         if (!ring || slot_count == 0)
             return;
-        const uint32_t capped = std::min(slot_count, MAX_SLOTS);
+        auto* reg = ensure_fixed_reg(slot_count);
+        if (!reg)
+            return;
+        const uint32_t capped = std::min(slot_count, reg->capacity);
         if (io_uring_register_files_sparse(ring, capped) < 0)
             return;
         const size_t words = (static_cast<size_t>(capped) + 63u) / 64u;
@@ -93,7 +159,7 @@ namespace fast_task::io::detail {
         capacity = capped;
         bitmap_words = words;
         enabled = true;
-        link_fixed_ring(this);
+        link_fixed_ring(reg, this);
     }
 
     void uring_fixed_files::teardown(struct io_uring* ring) noexcept {
@@ -101,6 +167,7 @@ namespace fast_task::io::detail {
             return;
         unlink_fixed_ring(this);
         enabled = false;
+        init_attempted = false;
         if (ring)
             io_uring_unregister_files(ring);
         local_epoch.reset();
@@ -113,18 +180,23 @@ namespace fast_task::io::detail {
     }
 
     int uring_fixed_files::get_or_register(struct io_uring* ring, int fd) noexcept {
+        if (!init_attempted)
+            init(ring, configured_slots, wakeup_fd);
         if (!enabled || !ring || fd < 0 || static_cast<uint32_t>(fd) >= capacity)
+            return -1;
+        auto* reg = get_fixed_reg();
+        if (!reg)
             return -1;
         const uint32_t idx = static_cast<uint32_t>(fd);
         const size_t word = idx >> 6;
         const uint64_t bit = uint64_t(1) << (idx & 63u);
-        const uint32_t global_ep = g_fd_epoch[idx].load(std::memory_order_acquire);
+        const uint32_t global_ep = reg->fd_epoch[idx].load(std::memory_order_acquire);
         const bool active = (active_bitmap[word].load(std::memory_order_relaxed) & bit) != 0;
         if (active && local_epoch[idx] == global_ep)
             return fd;
 
-        if ((g_any_active_fd[word].load(std::memory_order_acquire) & bit) == 0)
-            g_any_active_fd[word].fetch_or(bit, std::memory_order_release);
+        if ((reg->any_active_fd[word].load(std::memory_order_acquire) & bit) == 0)
+            reg->any_active_fd[word].fetch_or(bit, std::memory_order_release);
         if (io_uring_register_files_update(ring, idx, &fd, 1) != 1)
             return -1;
 
@@ -132,7 +204,7 @@ namespace fast_task::io::detail {
         stale_bitmap[word].fetch_and(~bit, std::memory_order_release);
         active_bitmap[word].fetch_or(bit, std::memory_order_release);
         std::atomic_thread_fence(std::memory_order_seq_cst);
-        if (g_fd_epoch[idx].load(std::memory_order_acquire) != global_ep) {
+        if (reg->fd_epoch[idx].load(std::memory_order_acquire) != global_ep) {
             unregister_local(ring, fd);
             return -1;
         }
@@ -156,6 +228,9 @@ namespace fast_task::io::detail {
     void uring_fixed_files::sweep_stale(struct io_uring* ring) noexcept {
         if (!enabled || !ring || !has_stale.load(std::memory_order_acquire))
             return;
+        auto* reg = get_fixed_reg();
+        if (!reg)
+            return;
         has_stale.store(false, std::memory_order_seq_cst);
         const int neg = -1;
         for (size_t w = 0; w < bitmap_words; ++w) {
@@ -168,7 +243,7 @@ namespace fast_task::io::detail {
                     continue;
                 const uint64_t bit = uint64_t(1) << b;
                 if ((active_bitmap[w].load(std::memory_order_relaxed) & bit) != 0) {
-                    const uint32_t global_ep = g_fd_epoch[fd].load(std::memory_order_acquire);
+                    const uint32_t global_ep = reg->fd_epoch[fd].load(std::memory_order_acquire);
                     if (local_epoch[fd] != global_ep) {
                         (void)io_uring_register_files_update(ring, fd, const_cast<int*>(&neg), 1);
                         active_bitmap[w].fetch_and(~bit, std::memory_order_release);
@@ -179,17 +254,18 @@ namespace fast_task::io::detail {
     }
 
     void uring_fixed_files::notify_fd_closed(int fd) noexcept {
-        if (fd < 0 || static_cast<uint32_t>(fd) >= MAX_SLOTS)
+        auto* reg = get_fixed_reg();
+        if (!reg || fd < 0 || static_cast<uint32_t>(fd) >= reg->capacity)
             return;
         const uint32_t idx = static_cast<uint32_t>(fd);
         const size_t word = idx >> 6;
         const uint64_t bit = uint64_t(1) << (idx & 63u);
-        g_fd_epoch[idx].fetch_add(1, std::memory_order_acq_rel);
-        if ((g_any_active_fd[word].load(std::memory_order_acquire) & bit) == 0)
+        reg->fd_epoch[idx].fetch_add(1, std::memory_order_acq_rel);
+        if ((reg->any_active_fd[word].load(std::memory_order_acquire) & bit) == 0)
             return;
-        std::lock_guard<std::mutex> lk(g_fixed_rings_mtx);
+        std::lock_guard<std::mutex> lk(reg->rings_mtx);
         bool any_active = false;
-        for (uring_fixed_files* ff = g_fixed_rings_head; ff; ff = ff->list_next) {
+        for (uring_fixed_files* ff = reg->rings_head; ff; ff = ff->list_next) {
             if (idx < ff->capacity && (ff->active_bitmap[word].load(std::memory_order_acquire) & bit) != 0) {
                 ff->stale_bitmap[word].fetch_or(bit, std::memory_order_release);
                 ff->has_stale.store(true, std::memory_order_release);
@@ -199,7 +275,7 @@ namespace fast_task::io::detail {
             }
         }
         if (!any_active)
-            g_any_active_fd[word].fetch_and(~bit, std::memory_order_release);
+            reg->any_active_fd[word].fetch_and(~bit, std::memory_order_release);
     }
 
     unsigned uring_core::needed_sqes_for(const io_request* h) noexcept {
@@ -313,7 +389,8 @@ namespace fast_task::io::detail {
         wakeup_eventfd = wakeup_fd;
         owner_pid = ::getpid();
         ring_initialized = true;
-        fixed_files.init(&ring, fixed_file_slots, wakeup_fd);
+        fixed_files.configure(fixed_file_slots, wakeup_fd);
+        prep_fn = (fixed_file_slots > 0) ? &uring_core::prep_sqe_dispatch<true> : &uring_core::prep_sqe_dispatch<false>;
         arm_wakeup();
         out_err = 0;
         return true;
@@ -412,7 +489,8 @@ namespace fast_task::io::detail {
         return true;
     }
 
-    uring_core::prep_status uring_core::prep_sqe(io_request* h) noexcept {
+    template <bool FixedFiles>
+    uring_core::prep_status uring_core::prep_sqe_impl(io_request* h) noexcept {
         if (!ring_initialized)
             return prep_status::sq_full;
 
@@ -477,7 +555,8 @@ namespace fast_task::io::detail {
             io_uring_sqe_set_data(sqes[0], h);
             break;
         case operations::close:
-            fixed_files.unregister_local(&ring, req.fd);
+            if constexpr (FixedFiles)
+                fixed_files.unregister_local(&ring, req.fd);
             io_uring_prep_close(sqes[0], req.fd);
             io_uring_sqe_set_data(sqes[0], h);
             break;
@@ -495,7 +574,6 @@ namespace fast_task::io::detail {
             break;
         case operations::sendfile:
         case operations::sendv_file:
-        case operations::sendv_file_postfix:
             pending_splice_sqe = true;
             prep_uring_splice_sqe(sqes[0], h, req);
             break;
@@ -513,20 +591,30 @@ namespace fast_task::io::detail {
         case operations::read: {
             // Set IOSQE_FIXED_FILE AFTER io_uring_prep_* because liburing <= 2.5/2.13
             // io_uring_prep_rw() zeroes sqe->flags = 0 (A-12).
-            const int slot = fixed_files.get_or_register(&ring, req.fd);
-            const int sfd = (slot >= 0) ? slot : req.fd;
-            io_uring_prep_read(sqes[0], sfd, const_cast<void*>(req.b.buf), req.b.len, req.offset);
-            if (slot >= 0)
-                sqes[0]->flags |= IOSQE_FIXED_FILE;
+            if constexpr (FixedFiles) {
+                const int slot = fixed_files.get_or_register(&ring, req.fd);
+                if (!fixed_files.enabled)
+                    prep_fn = &uring_core::prep_sqe_dispatch<false>;
+                io_uring_prep_read(sqes[0], (slot >= 0) ? slot : req.fd, const_cast<void*>(req.b.buf), req.b.len, req.offset);
+                if (slot >= 0)
+                    sqes[0]->flags |= IOSQE_FIXED_FILE;
+            } else {
+                io_uring_prep_read(sqes[0], req.fd, const_cast<void*>(req.b.buf), req.b.len, req.offset);
+            }
             io_uring_sqe_set_data(sqes[0], h);
             break;
         }
         case operations::write: {
-            const int slot = fixed_files.get_or_register(&ring, req.fd);
-            const int sfd = (slot >= 0) ? slot : req.fd;
-            io_uring_prep_write(sqes[0], sfd, req.b.buf, req.b.len, req.offset);
-            if (slot >= 0)
-                sqes[0]->flags |= IOSQE_FIXED_FILE;
+            if constexpr (FixedFiles) {
+                const int slot = fixed_files.get_or_register(&ring, req.fd);
+                if (!fixed_files.enabled)
+                    prep_fn = &uring_core::prep_sqe_dispatch<false>;
+                io_uring_prep_write(sqes[0], (slot >= 0) ? slot : req.fd, req.b.buf, req.b.len, req.offset);
+                if (slot >= 0)
+                    sqes[0]->flags |= IOSQE_FIXED_FILE;
+            } else {
+                io_uring_prep_write(sqes[0], req.fd, req.b.buf, req.b.len, req.offset);
+            }
             if (req.offset == UINT64_MAX)
                 sqes[0]->rw_flags |= RWF_APPEND;
             io_uring_sqe_set_data(sqes[0], h);
@@ -541,11 +629,16 @@ namespace fast_task::io::detail {
             io_uring_sqe_set_data(sqes[0], h);
             break;
         case operations::fsync: {
-            const int slot = fixed_files.get_or_register(&ring, req.fd);
-            const int sfd = (slot >= 0) ? slot : req.fd;
-            io_uring_prep_fsync(sqes[0], sfd, req.flags ? IORING_FSYNC_DATASYNC : 0u);
-            if (slot >= 0)
-                sqes[0]->flags |= IOSQE_FIXED_FILE;
+            if constexpr (FixedFiles) {
+                const int slot = fixed_files.get_or_register(&ring, req.fd);
+                if (!fixed_files.enabled)
+                    prep_fn = &uring_core::prep_sqe_dispatch<false>;
+                io_uring_prep_fsync(sqes[0], (slot >= 0) ? slot : req.fd, req.flags ? IORING_FSYNC_DATASYNC : 0u);
+                if (slot >= 0)
+                    sqes[0]->flags |= IOSQE_FIXED_FILE;
+            } else {
+                io_uring_prep_fsync(sqes[0], req.fd, req.flags ? IORING_FSYNC_DATASYNC : 0u);
+            }
             io_uring_sqe_set_data(sqes[0], h);
             break;
         }
@@ -556,6 +649,9 @@ namespace fast_task::io::detail {
         }
         return prep_status::ok;
     }
+
+    template uring_core::prep_status uring_core::prep_sqe_impl<false>(io_request*) noexcept;
+    template uring_core::prep_status uring_core::prep_sqe_impl<true>(io_request*) noexcept;
 
     bool uring_core::resolve_cqe_locked(raw_cqe& entry) noexcept {
         const uintptr_t ud = entry.user_data;
@@ -607,13 +703,13 @@ namespace fast_task::io::detail {
     }
 
     int uring_core::submit_ring() noexcept {
-        uring_sigpipe_guard sp(pending_splice_sqe);
+        sigpipe_guard sp(pending_splice_sqe, /*drain_unconditionally=*/true);
         pending_splice_sqe = false;
         return io_uring_submit(&ring);
     }
 
     int uring_core::submit_and_wait_one(io_uring_cqe*& cqe, __kernel_timespec* ts_ptr) noexcept {
-        uring_sigpipe_guard sp(pending_splice_sqe);
+        sigpipe_guard sp(pending_splice_sqe, /*drain_unconditionally=*/true);
         pending_splice_sqe = false;
         return io_uring_submit_and_wait_timeout(&ring, &cqe, 1, ts_ptr, nullptr);
     }

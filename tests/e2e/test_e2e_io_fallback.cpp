@@ -1804,3 +1804,180 @@ TEST(IOFallbackT3, FileCancelFollowedByCustomPoolDoesNotLeakGlobalDriverWorker) 
     }
     EXPECT_EQ(worker_pool::global().stats().active_workers, 0u);
 }
+
+namespace fast_task::io::testing {
+    FT_API void reset_backend() noexcept;
+}
+
+TEST(IOFallbackT3, PosixPollThreadPoolAndCustomBackendExtension) {
+    struct restore_guard {
+        ~restore_guard() { fast_task::io::testing::reset_backend(); }
+    } restore;
+
+    // 1. posix_poll backend: TCP loopback + async file round-trip.
+    {
+        fast_task::io::testing::reset_backend();
+        fast_task::scheduler::io::backend::posix_poll cfg{};
+        cfg.blocking_pool.fast_threads = 2;
+        cfg.blocking_pool.slow_threads = 1;
+        ASSERT_EQ(fast_task::scheduler::io::configure(cfg), fast_task::scheduler::io::configure_result::ok);
+        ASSERT_EQ(fast_task::scheduler::io::current_backend(), fast_task::scheduler::io::active_backend::posix_poll);
+
+        auto pool = worker_pool::create(make_io_pool_opts(2, false, true, true));
+        ASSERT_TRUE(wait_workers(pool, 2));
+
+        // TCP echo
+        auto listener = fn::tcp_listener::bind(fast_task::as_expected, fn::address("127.0.0.1", 0));
+        ASSERT_TRUE(listener.has_value());
+        const uint16_t port = listener->local_address().port();
+        auto make_srv = [&]() -> fast_task::task_coro<bool> {
+            auto c = co_await listener->async_accept().as_expected();
+            if (!c.has_value()) co_return false;
+            std::array<uint8_t, 8> buf{};
+            auto n = co_await c->async_recv(std::span<uint8_t>(buf));
+            if (n > 0) (void)co_await c->async_send(std::span<const uint8_t>(buf.data(), static_cast<size_t>(n)));
+            co_await c->async_close();
+            co_return n == 4;
+        };
+        auto make_cli = [&]() -> fast_task::task_coro<bool> {
+            auto c = co_await fn::tcp_socket::async_connect(fn::address("127.0.0.1", port)).as_expected();
+            if (!c.has_value()) co_return false;
+            const std::array<uint8_t, 4> ping{'p', 'o', 'l', 'l'};
+            if (co_await c->async_send(std::span<const uint8_t>(ping)) != 4) co_return false;
+            std::array<uint8_t, 4> pong{};
+            if (co_await c->async_recv(std::span<uint8_t>(pong)) != 4) co_return false;
+            co_await c->async_close();
+            co_return ping == pong;
+        };
+        auto srv = make_srv();
+        auto cli = make_cli();
+        pool.post(srv);
+        pool.post(cli);
+        EXPECT_TRUE(cli.sync_get());
+        EXPECT_TRUE(srv.sync_get());
+        listener->close();
+
+        // File round-trip routed to blocking_pool fast lane.
+        temp_file_guard tf("posix_poll_file");
+        const auto& path = tf.path;
+        auto make_file_coro = [&]() -> fast_task::task_coro<bool> {
+            auto fh = ff::file_handle::open(path, ff::open_mode::read_write, ff::on_open_action::always_new);
+            const std::string msg = "POLL_FILE_OK";
+            co_await fh.async_write_at(0, reinterpret_cast<const uint8_t*>(msg.data()), static_cast<uint32_t>(msg.size()));
+            auto rd = co_await fh.async_read_at(0, static_cast<uint32_t>(msg.size()));
+            fh.close();
+            co_return std::string(rd.begin(), rd.end()) == msg;
+        };
+        auto file_coro = make_file_coro();
+        EXPECT_TRUE(run_coro_on_pool(pool, file_coro));
+        std::filesystem::remove(path);
+        EXPECT_TRUE(wait_idle_for(pool));
+    }
+
+    // 2. Public thread_pool fallback backend.
+    {
+        fast_task::io::testing::reset_backend();
+        fast_task::scheduler::io::backend::thread_pool cfg{};
+        cfg.blocking_pool.fast_threads = 2;
+        ASSERT_EQ(fast_task::scheduler::io::configure(cfg), fast_task::scheduler::io::configure_result::ok);
+        ASSERT_EQ(fast_task::scheduler::io::current_backend(), fast_task::scheduler::io::active_backend::thread_pool);
+
+        auto pool = worker_pool::create(make_io_pool_opts(2, false, true, true));
+        ASSERT_TRUE(wait_workers(pool, 2));
+        temp_file_guard tf("tp_backend_file");
+        const auto& path = tf.path;
+        auto make_file_coro = [&]() -> fast_task::task_coro<bool> {
+            auto fh = ff::file_handle::open(path, ff::open_mode::read_write, ff::on_open_action::always_new);
+            const std::string msg = "TP_OK";
+            co_await fh.async_write_at(0, reinterpret_cast<const uint8_t*>(msg.data()), static_cast<uint32_t>(msg.size()));
+            auto rd = co_await fh.async_read_at(0, static_cast<uint32_t>(msg.size()));
+            fh.close();
+            co_return std::string(rd.begin(), rd.end()) == msg;
+        };
+        auto file_coro = make_file_coro();
+        EXPECT_TRUE(run_coro_on_pool(pool, file_coro));
+        std::filesystem::remove(path);
+        EXPECT_TRUE(wait_idle_for(pool));
+    }
+
+    // 3. Custom backend extension point: rejects bad ABI version; auto-routes unset file cap to blocking_pool.
+    {
+        fast_task::io::testing::reset_backend();
+        struct mock_ctx {
+            const fast_task::scheduler::io::custom_host_api* host = nullptr;
+            std::atomic<int> submit_calls{0};
+            std::atomic<int> shutdown_calls{0};
+            std::atomic<bool> scratch_ok{false};
+        } mctx;
+
+        fast_task::scheduler::io::custom_backend_vtable bad_vt{};
+        bad_vt.struct_size = sizeof(bad_vt);
+        bad_vt.abi_version = fast_task::abi_version() + 1;
+        bad_vt.submit = [](void*, fast_task::scheduler::io::custom_request_handle*, const fast_task::scheduler::io::custom_op_desc*) noexcept { return 0; };
+        fast_task::scheduler::io::backend::custom bad_cfg{};
+        bad_cfg.vtable = &bad_vt;
+        EXPECT_EQ(fast_task::scheduler::io::configure(bad_cfg), fast_task::scheduler::io::configure_result::invalid_config);
+
+        fast_task::scheduler::io::custom_backend_vtable vt{};
+        vt.struct_size = sizeof(vt);
+        vt.abi_version = fast_task::abi_version();
+        // Deliberately leave native_file_io unset so file ops auto-route to glob.io.blocking_pool!
+        vt.capabilities = static_cast<uint32_t>(fast_task::scheduler::io::capability::native_sockets);
+        vt.user_data = &mctx;
+        vt.init = [](void* ud, const fast_task::scheduler::io::custom_host_api* host) noexcept {
+            static_cast<mock_ctx*>(ud)->host = host;
+            return 0;
+        };
+        vt.shutdown = [](void* ud) noexcept {
+            static_cast<mock_ctx*>(ud)->shutdown_calls.fetch_add(1, std::memory_order_relaxed);
+        };
+        vt.submit = [](void* ud, fast_task::scheduler::io::custom_request_handle* req, const fast_task::scheduler::io::custom_op_desc*) noexcept {
+            auto* c = static_cast<mock_ctx*>(ud);
+            c->submit_calls.fetch_add(1, std::memory_order_relaxed);
+            int marker = 7;
+            c->host->set_scratch(req, &marker);
+            c->scratch_ok.store(c->host->get_scratch(req) == &marker, std::memory_order_relaxed);
+            c->host->complete(req, -ENOTSUP, 0);
+            return 0;
+        };
+
+        fast_task::scheduler::io::backend::custom cfg{};
+        cfg.vtable = &vt;
+        cfg.blocking_pool.fast_threads = 2;
+        ASSERT_EQ(fast_task::scheduler::io::configure(cfg), fast_task::scheduler::io::configure_result::ok);
+        ASSERT_EQ(fast_task::scheduler::io::current_backend(), fast_task::scheduler::io::active_backend::custom);
+
+        auto pool = worker_pool::create(make_io_pool_opts(2, false, true, true));
+        ASSERT_TRUE(wait_workers(pool, 2));
+
+        // File op must succeed via blocking_pool without invoking custom submit!
+        temp_file_guard tf("custom_backend_file");
+        const auto& path = tf.path;
+        auto make_file_coro = [&]() -> fast_task::task_coro<bool> {
+            auto fh = ff::file_handle::open(path, ff::open_mode::read_write, ff::on_open_action::always_new);
+            const std::string msg = "CUSTOM_FALLBACK_OK";
+            co_await fh.async_write_at(0, reinterpret_cast<const uint8_t*>(msg.data()), static_cast<uint32_t>(msg.size()));
+            auto rd = co_await fh.async_read_at(0, static_cast<uint32_t>(msg.size()));
+            fh.close();
+            co_return std::string(rd.begin(), rd.end()) == msg;
+        };
+        auto file_coro = make_file_coro();
+        EXPECT_TRUE(run_coro_on_pool(pool, file_coro));
+        std::filesystem::remove(path);
+        EXPECT_EQ(mctx.submit_calls.load(), 0);
+
+        // Socket connect hits custom submit and verifies scratch slot round-trip.
+        auto make_sock_coro = [&]() -> fast_task::task_coro<bool> {
+            auto r = co_await fn::tcp_socket::async_connect(fn::address("127.0.0.1", 1)).as_expected();
+            co_return !r.has_value();
+        };
+        auto sock_coro = make_sock_coro();
+        EXPECT_TRUE(run_coro_on_pool(pool, sock_coro));
+        EXPECT_GE(mctx.submit_calls.load(), 1);
+        EXPECT_TRUE(mctx.scratch_ok.load());
+        EXPECT_TRUE(wait_idle_for(pool));
+
+        fast_task::io::testing::reset_backend();
+        EXPECT_GE(mctx.shutdown_calls.load(), 1);
+    }
+}

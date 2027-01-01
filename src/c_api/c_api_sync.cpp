@@ -10,86 +10,76 @@ using namespace fast_task::c_api_detail;
 
 extern "C" {
 
-/* Synchronization Primitives */
-ft_mutex_t* ft_mutex_create(void) {
-    try { return new ft_mutex{}; } catch (...) { (void)translate_exception(); return nullptr; }
-}
-void ft_mutex_destroy(ft_mutex_t* mtx) { delete mtx; }
-ft_status_t ft_mutex_lock(ft_mutex_t* mtx) {
-    if (!mtx) return FT_STATUS_INVALID_ARGUMENT;
-    FT_TRY_STATUS(mtx->value.lock());
-}
-bool ft_mutex_try_lock(ft_mutex_t* mtx) { return mtx && mtx->value.try_lock(); }
-bool ft_mutex_try_lock_until(ft_mutex_t* mtx, ft_time_point_ns deadline) {
-    return mtx && mtx->value.try_lock_until(ns_to_tp(deadline));
-}
-bool ft_mutex_try_lock_for(ft_mutex_t* mtx, int64_t duration_ns) {
-    return ft_mutex_try_lock_until(mtx, ft_deadline_after_ns(duration_ns));
-}
-ft_status_t ft_mutex_unlock(ft_mutex_t* mtx) {
-    if (!mtx) return FT_STATUS_INVALID_ARGUMENT;
-    FT_TRY_STATUS(mtx->value.unlock());
-}
-bool ft_mutex_is_locked(ft_mutex_t* mtx) { return mtx && mtx->value.is_locked(); }
-bool ft_mutex_is_own(ft_mutex_t* mtx) { return mtx && mtx->value.is_own(); }
-ft_status_t ft_mutex_lifecycle_lock(ft_mutex_t* mtx, const ft_task_t* task) {
-    if (!mtx || !task) return FT_STATUS_INVALID_ARGUMENT;
-    FT_TRY_STATUS(mtx->value.lifecycle_lock(fast_task::task(task->value)));
-}
-ft_status_t ft_mutex_enter_wait(ft_mutex_t* mtx, const ft_task_t* task, ft_enter_state_t* state, bool* out_acquired) {
-    if (!mtx || !task || !state) return FT_STATUS_INVALID_ARGUMENT;
-    return ft_try_status([&]() {
-        bool r = mtx->value.enter_wait(task->value, *as_cpp_enter(state));
-        if (out_acquired) *out_acquired = r;
-    });
-}
-ft_status_t ft_mutex_enter_wait_until(ft_mutex_t* mtx, const ft_task_t* task, ft_enter_state_t* state, ft_enter_state_t* timer_state, ft_time_point_ns deadline, bool* out_acquired) {
-    if (!mtx || !task || !state || !timer_state) return FT_STATUS_INVALID_ARGUMENT;
-    return ft_try_status([&]() {
-        bool r = mtx->value.enter_wait_until(task->value, *as_cpp_enter(state), *as_cpp_enter(timer_state), ns_to_tp(deadline));
-        if (out_acquired) *out_acquired = r;
-    });
-}
+#define FT_DEFINE_ENTER_WAIT_PAIR(prefix, wrap_t)                                                                                     \
+    ft_status_t prefix##_enter_wait(wrap_t##_t* obj, const ft_task_t* task, ft_enter_state_t* state, bool* out_ok) {                 \
+        if (!obj || !task || !state) return FT_STATUS_INVALID_ARGUMENT;                                                               \
+        return ft_try_status([&]() {                                                                                                  \
+            bool r = obj->value.enter_wait(task->value, *as_cpp_enter(state));                                                        \
+            if (out_ok) *out_ok = r;                                                                                                  \
+        });                                                                                                                           \
+    }                                                                                                                                 \
+    ft_status_t prefix##_enter_wait_until(wrap_t##_t* obj, const ft_task_t* task, ft_enter_state_t* state, ft_enter_state_t* timer_state, ft_time_point_ns deadline, bool* out_ok) { \
+        if (!obj || !task || !state || !timer_state) return FT_STATUS_INVALID_ARGUMENT;                                               \
+        return ft_try_status([&]() {                                                                                                  \
+            bool r = obj->value.enter_wait_until(task->value, *as_cpp_enter(state), *as_cpp_enter(timer_state), ns_to_tp(deadline));  \
+            if (out_ok) *out_ok = r;                                                                                                  \
+        });                                                                                                                           \
+    }
 
-ft_recursive_mutex_t* ft_recursive_mutex_create(void) {
-    try { return new ft_recursive_mutex{}; } catch (...) { (void)translate_exception(); return nullptr; }
-}
-void ft_recursive_mutex_destroy(ft_recursive_mutex_t* mtx) { delete mtx; }
-ft_status_t ft_recursive_mutex_lock(ft_recursive_mutex_t* mtx) {
-    if (!mtx) return FT_STATUS_INVALID_ARGUMENT;
-    FT_TRY_STATUS(mtx->value.lock());
-}
-bool ft_recursive_mutex_try_lock(ft_recursive_mutex_t* mtx) { return mtx && mtx->value.try_lock(); }
-bool ft_recursive_mutex_try_lock_until(ft_recursive_mutex_t* mtx, ft_time_point_ns deadline) {
-    return mtx && mtx->value.try_lock_until(ns_to_tp(deadline));
-}
-bool ft_recursive_mutex_try_lock_for(ft_recursive_mutex_t* mtx, int64_t duration_ns) {
-    return ft_recursive_mutex_try_lock_until(mtx, ft_deadline_after_ns(duration_ns));
-}
-ft_status_t ft_recursive_mutex_unlock(ft_recursive_mutex_t* mtx) {
-    if (!mtx) return FT_STATUS_INVALID_ARGUMENT;
-    FT_TRY_STATUS(mtx->value.unlock());
-}
-bool ft_recursive_mutex_is_locked(ft_recursive_mutex_t* mtx) { return mtx && mtx->value.is_locked(); }
-bool ft_recursive_mutex_is_own(ft_recursive_mutex_t* mtx) { return mtx && mtx->value.is_own(); }
-ft_status_t ft_recursive_mutex_lifecycle_lock(ft_recursive_mutex_t* mtx, const ft_task_t* task) {
-    if (!mtx || !task) return FT_STATUS_INVALID_ARGUMENT;
-    FT_TRY_STATUS(mtx->value.lifecycle_lock(fast_task::task(task->value)));
-}
-ft_status_t ft_recursive_mutex_enter_wait(ft_recursive_mutex_t* mtx, const ft_task_t* task, ft_enter_state_t* state, bool* out_acquired) {
-    if (!mtx || !task || !state) return FT_STATUS_INVALID_ARGUMENT;
-    return ft_try_status([&]() {
-        bool r = mtx->value.enter_wait(task->value, *as_cpp_enter(state));
-        if (out_acquired) *out_acquired = r;
-    });
-}
-ft_status_t ft_recursive_mutex_enter_wait_until(ft_recursive_mutex_t* mtx, const ft_task_t* task, ft_enter_state_t* state, ft_enter_state_t* timer_state, ft_time_point_ns deadline, bool* out_acquired) {
-    if (!mtx || !task || !state || !timer_state) return FT_STATUS_INVALID_ARGUMENT;
-    return ft_try_status([&]() {
-        bool r = mtx->value.enter_wait_until(task->value, *as_cpp_enter(state), *as_cpp_enter(timer_state), ns_to_tp(deadline));
-        if (out_acquired) *out_acquired = r;
-    });
-}
+#define FT_DEFINE_MUTEX_LIKE(prefix)                                                                                                  \
+    prefix##_t* prefix##_create(void) {                                                                                               \
+        try { return new prefix{}; } catch (...) { (void)translate_exception(); return nullptr; }                                     \
+    }                                                                                                                                 \
+    void prefix##_destroy(prefix##_t* mtx) { delete mtx; }                                                                            \
+    ft_status_t prefix##_lock(prefix##_t* mtx) {                                                                                      \
+        if (!mtx) return FT_STATUS_INVALID_ARGUMENT;                                                                                  \
+        FT_TRY_STATUS(mtx->value.lock());                                                                                             \
+    }                                                                                                                                 \
+    bool prefix##_try_lock(prefix##_t* mtx) { return mtx && mtx->value.try_lock(); }                                                  \
+    bool prefix##_try_lock_until(prefix##_t* mtx, ft_time_point_ns deadline) {                                                        \
+        return mtx && mtx->value.try_lock_until(ns_to_tp(deadline));                                                                  \
+    }                                                                                                                                 \
+    bool prefix##_try_lock_for(prefix##_t* mtx, int64_t duration_ns) {                                                                \
+        return prefix##_try_lock_until(mtx, ft_deadline_after_ns(duration_ns));                                                       \
+    }                                                                                                                                 \
+    ft_status_t prefix##_unlock(prefix##_t* mtx) {                                                                                    \
+        if (!mtx) return FT_STATUS_INVALID_ARGUMENT;                                                                                  \
+        FT_TRY_STATUS(mtx->value.unlock());                                                                                           \
+    }                                                                                                                                 \
+    bool prefix##_is_locked(prefix##_t* mtx) { return mtx && mtx->value.is_locked(); }                                                \
+    bool prefix##_is_own(prefix##_t* mtx) { return mtx && mtx->value.is_own(); }                                                      \
+    ft_status_t prefix##_lifecycle_lock(prefix##_t* mtx, const ft_task_t* task) {                                                     \
+        if (!mtx || !task) return FT_STATUS_INVALID_ARGUMENT;                                                                         \
+        FT_TRY_STATUS(mtx->value.lifecycle_lock(fast_task::task(task->value)));                                                       \
+    }                                                                                                                                 \
+    FT_DEFINE_ENTER_WAIT_PAIR(prefix, prefix)
+
+#define FT_DEFINE_EVENT_WAIT_SET(prefix)                                                                                              \
+    ft_status_t prefix##_wait(prefix##_t* ev) {                                                                                       \
+        if (!ev) return FT_STATUS_INVALID_ARGUMENT;                                                                                   \
+        FT_TRY_STATUS(ev->value.wait());                                                                                              \
+    }                                                                                                                                 \
+    ft_status_t prefix##_wait_until(prefix##_t* ev, ft_time_point_ns deadline, bool* out_ready) {                                     \
+        if (!ev) return FT_STATUS_INVALID_ARGUMENT;                                                                                   \
+        return ft_try_status([&]() {                                                                                                  \
+            bool r = ev->value.wait_until(ns_to_tp(deadline));                                                                        \
+            if (out_ready) *out_ready = r;                                                                                            \
+        });                                                                                                                           \
+    }                                                                                                                                 \
+    ft_status_t prefix##_wait_for(prefix##_t* ev, int64_t duration_ns, bool* out_ready) {                                             \
+        return prefix##_wait_until(ev, ft_deadline_after_ns(duration_ns), out_ready);                                                 \
+    }                                                                                                                                 \
+    ft_status_t prefix##_enter_wait(prefix##_t* ev, const ft_task_t* task, ft_enter_state_t* state, bool* out_ready) {                \
+        if (!ev || !task || !state) return FT_STATUS_INVALID_ARGUMENT;                                                                \
+        return ft_try_status([&]() {                                                                                                  \
+            bool r = ev->value.enter_wait(task->value, *as_cpp_enter(state));                                                         \
+            if (out_ready) *out_ready = r;                                                                                            \
+        });                                                                                                                           \
+    }
+
+/* Synchronization Primitives */
+FT_DEFINE_MUTEX_LIKE(ft_mutex)
+FT_DEFINE_MUTEX_LIKE(ft_recursive_mutex)
 
 ft_rw_mutex_t* ft_rw_mutex_create(void) {
     try { return new ft_rw_mutex{}; } catch (...) { (void)translate_exception(); return nullptr; }
@@ -247,20 +237,7 @@ bool ft_semaphore_try_lock_for(ft_semaphore_t* sem, int64_t duration_ns) {
 void ft_semaphore_release(ft_semaphore_t* sem) { if (sem) sem->value.release(); }
 void ft_semaphore_release_all(ft_semaphore_t* sem) { if (sem) sem->value.release_all(); }
 bool ft_semaphore_is_locked(ft_semaphore_t* sem) { return sem && sem->value.is_locked(); }
-ft_status_t ft_semaphore_enter_wait(ft_semaphore_t* sem, const ft_task_t* task, ft_enter_state_t* state, bool* out_acquired) {
-    if (!sem || !task || !state) return FT_STATUS_INVALID_ARGUMENT;
-    return ft_try_status([&]() {
-        bool r = sem->value.enter_wait(task->value, *as_cpp_enter(state));
-        if (out_acquired) *out_acquired = r;
-    });
-}
-ft_status_t ft_semaphore_enter_wait_until(ft_semaphore_t* sem, const ft_task_t* task, ft_enter_state_t* state, ft_enter_state_t* timer_state, ft_time_point_ns deadline, bool* out_acquired) {
-    if (!sem || !task || !state || !timer_state) return FT_STATUS_INVALID_ARGUMENT;
-    return ft_try_status([&]() {
-        bool r = sem->value.enter_wait_until(task->value, *as_cpp_enter(state), *as_cpp_enter(timer_state), ns_to_tp(deadline));
-        if (out_acquired) *out_acquired = r;
-    });
-}
+FT_DEFINE_ENTER_WAIT_PAIR(ft_semaphore, ft_semaphore)
 
 ft_limiter_t* ft_limiter_create(void) {
     try { return new ft_limiter{}; } catch (...) { (void)translate_exception(); return nullptr; }
@@ -283,20 +260,7 @@ ft_status_t ft_limiter_unlock(ft_limiter_t* lim) {
     FT_TRY_STATUS(lim->value.unlock());
 }
 bool ft_limiter_is_locked(ft_limiter_t* lim) { return lim && lim->value.is_locked(); }
-ft_status_t ft_limiter_enter_wait(ft_limiter_t* lim, const ft_task_t* task, ft_enter_state_t* state, bool* out_acquired) {
-    if (!lim || !task || !state) return FT_STATUS_INVALID_ARGUMENT;
-    return ft_try_status([&]() {
-        bool r = lim->value.enter_wait(task->value, *as_cpp_enter(state));
-        if (out_acquired) *out_acquired = r;
-    });
-}
-ft_status_t ft_limiter_enter_wait_until(ft_limiter_t* lim, const ft_task_t* task, ft_enter_state_t* state, ft_enter_state_t* timer_state, ft_time_point_ns deadline, bool* out_acquired) {
-    if (!lim || !task || !state || !timer_state) return FT_STATUS_INVALID_ARGUMENT;
-    return ft_try_status([&]() {
-        bool r = lim->value.enter_wait_until(task->value, *as_cpp_enter(state), *as_cpp_enter(timer_state), ns_to_tp(deadline));
-        if (out_acquired) *out_acquired = r;
-    });
-}
+FT_DEFINE_ENTER_WAIT_PAIR(ft_limiter, ft_limiter)
 
 ft_latch_t* ft_latch_create(ptrdiff_t expected, ft_status_t* out_status) {
     try {
@@ -312,27 +276,7 @@ ft_latch_t* ft_latch_create(ptrdiff_t expected, ft_status_t* out_status) {
 void ft_latch_destroy(ft_latch_t* latch) { delete latch; }
 void ft_latch_count_down(ft_latch_t* latch, ptrdiff_t update) { if (latch) latch->value.count_down(update); }
 bool ft_latch_try_wait(const ft_latch_t* latch) { return latch && latch->value.try_wait(); }
-ft_status_t ft_latch_wait(ft_latch_t* latch) {
-    if (!latch) return FT_STATUS_INVALID_ARGUMENT;
-    FT_TRY_STATUS(latch->value.wait());
-}
-ft_status_t ft_latch_wait_until(ft_latch_t* latch, ft_time_point_ns deadline, bool* out_ready) {
-    if (!latch) return FT_STATUS_INVALID_ARGUMENT;
-    return ft_try_status([&]() {
-        bool r = latch->value.wait_until(ns_to_tp(deadline));
-        if (out_ready) *out_ready = r;
-    });
-}
-ft_status_t ft_latch_wait_for(ft_latch_t* latch, int64_t duration_ns, bool* out_ready) {
-    return ft_latch_wait_until(latch, ft_deadline_after_ns(duration_ns), out_ready);
-}
-ft_status_t ft_latch_enter_wait(ft_latch_t* latch, const ft_task_t* task, ft_enter_state_t* state, bool* out_ready) {
-    if (!latch || !task || !state) return FT_STATUS_INVALID_ARGUMENT;
-    return ft_try_status([&]() {
-        bool r = latch->value.enter_wait(task->value, *as_cpp_enter(state));
-        if (out_ready) *out_ready = r;
-    });
-}
+FT_DEFINE_EVENT_WAIT_SET(ft_latch)
 ft_status_t ft_latch_enter_wait_until(ft_latch_t* latch, const ft_task_t* task, ft_enter_state_t* state, ft_enter_state_t* timer_state, ft_time_point_ns deadline, bool* out_ready) {
     if (!latch || !task || !state || !timer_state) return FT_STATUS_INVALID_ARGUMENT;
     return ft_try_status([&]() {
@@ -378,27 +322,7 @@ void ft_manual_reset_event_destroy(ft_manual_reset_event_t* ev) { delete ev; }
 void ft_manual_reset_event_set(ft_manual_reset_event_t* ev) { if (ev) ev->value.set(); }
 void ft_manual_reset_event_reset(ft_manual_reset_event_t* ev) { if (ev) ev->value.reset(); }
 bool ft_manual_reset_event_is_set(const ft_manual_reset_event_t* ev) { return ev && ev->value.is_set(); }
-ft_status_t ft_manual_reset_event_wait(ft_manual_reset_event_t* ev) {
-    if (!ev) return FT_STATUS_INVALID_ARGUMENT;
-    FT_TRY_STATUS(ev->value.wait());
-}
-ft_status_t ft_manual_reset_event_wait_until(ft_manual_reset_event_t* ev, ft_time_point_ns deadline, bool* out_ready) {
-    if (!ev) return FT_STATUS_INVALID_ARGUMENT;
-    return ft_try_status([&]() {
-        bool r = ev->value.wait_until(ns_to_tp(deadline));
-        if (out_ready) *out_ready = r;
-    });
-}
-ft_status_t ft_manual_reset_event_wait_for(ft_manual_reset_event_t* ev, int64_t duration_ns, bool* out_ready) {
-    return ft_manual_reset_event_wait_until(ev, ft_deadline_after_ns(duration_ns), out_ready);
-}
-ft_status_t ft_manual_reset_event_enter_wait(ft_manual_reset_event_t* ev, const ft_task_t* task, ft_enter_state_t* state, bool* out_ready) {
-    if (!ev || !task || !state) return FT_STATUS_INVALID_ARGUMENT;
-    return ft_try_status([&]() {
-        bool r = ev->value.enter_wait(task->value, *as_cpp_enter(state));
-        if (out_ready) *out_ready = r;
-    });
-}
+FT_DEFINE_EVENT_WAIT_SET(ft_manual_reset_event)
 
 ft_auto_reset_event_t* ft_auto_reset_event_create(bool initially_set) {
     try { return new ft_auto_reset_event(initially_set); } catch (...) { (void)translate_exception(); return nullptr; }
@@ -408,27 +332,7 @@ void ft_auto_reset_event_set(ft_auto_reset_event_t* ev) { if (ev) ev->value.set(
 void ft_auto_reset_event_reset(ft_auto_reset_event_t* ev) { if (ev) ev->value.reset(); }
 bool ft_auto_reset_event_try_wait(ft_auto_reset_event_t* ev) { return ev && ev->value.try_wait(); }
 bool ft_auto_reset_event_is_set(const ft_auto_reset_event_t* ev) { return ev && ev->value.is_set(); }
-ft_status_t ft_auto_reset_event_wait(ft_auto_reset_event_t* ev) {
-    if (!ev) return FT_STATUS_INVALID_ARGUMENT;
-    FT_TRY_STATUS(ev->value.wait());
-}
-ft_status_t ft_auto_reset_event_wait_until(ft_auto_reset_event_t* ev, ft_time_point_ns deadline, bool* out_ready) {
-    if (!ev) return FT_STATUS_INVALID_ARGUMENT;
-    return ft_try_status([&]() {
-        bool r = ev->value.wait_until(ns_to_tp(deadline));
-        if (out_ready) *out_ready = r;
-    });
-}
-ft_status_t ft_auto_reset_event_wait_for(ft_auto_reset_event_t* ev, int64_t duration_ns, bool* out_ready) {
-    return ft_auto_reset_event_wait_until(ev, ft_deadline_after_ns(duration_ns), out_ready);
-}
-ft_status_t ft_auto_reset_event_enter_wait(ft_auto_reset_event_t* ev, const ft_task_t* task, ft_enter_state_t* state, bool* out_ready) {
-    if (!ev || !task || !state) return FT_STATUS_INVALID_ARGUMENT;
-    return ft_try_status([&]() {
-        bool r = ev->value.enter_wait(task->value, *as_cpp_enter(state));
-        if (out_ready) *out_ready = r;
-    });
-}
+FT_DEFINE_EVENT_WAIT_SET(ft_auto_reset_event)
 
 ft_queue_t* ft_queue_create(size_t at_execution_max) {
     try { return new ft_queue(at_execution_max); } catch (...) { (void)translate_exception(); return nullptr; }

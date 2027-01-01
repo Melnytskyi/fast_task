@@ -60,14 +60,6 @@ namespace fast_task {
         return writer_can_acquire(state) ? futex::check_result::ready : futex::check_result::park;
     }
 
-    size_t rw_mutex::wake_writers(private_values& values, size_t count) {
-        return rw_wake_group<private_values::HAS_WRITER_WAITERS, private_values::WRITER_KEY>(values.state, count);
-    }
-
-    size_t rw_mutex::wake_readers(private_values& values) {
-        return rw_wake_group<private_values::HAS_READER_WAITERS, private_values::READER_KEY>(values.state, SIZE_MAX);
-    }
-
     void rw_mutex::reader_left(private_values& values, uint64_t state) noexcept {
         if ((state & private_values::READER_COUNT_MASK) != private_values::READER_ONE)
             return;
@@ -89,16 +81,8 @@ namespace fast_task {
             return;
 
         vals.writer_owner.store(0, std::memory_order_relaxed);
-        uint64_t expected = s;
-        while (!vals.state.compare_exchange_weak(
-            expected,
-            expected & ~private_values::WRITER_LOCKED,
-            std::memory_order_release,
-            std::memory_order_relaxed
-        )) {
-        }
-
-        rw_wake_next<private_values::HAS_WRITER_WAITERS, private_values::HAS_READER_WAITERS, private_values::WRITER_KEY, private_values::READER_KEY>(vals.state, expected);
+        const uint64_t prev = vals.state.fetch_and(~private_values::WRITER_LOCKED, std::memory_order_acq_rel);
+        rw_wake_next<private_values::HAS_WRITER_WAITERS, private_values::HAS_READER_WAITERS, private_values::WRITER_KEY, private_values::READER_KEY>(vals.state, prev);
     }
 
     rw_mutex::rw_mutex() {

@@ -218,12 +218,16 @@ namespace fast_task {
         unsigned spins = 0;
         for (;;) {
             local_timing_wheel* w = n.owner_wheel.load(std::memory_order_acquire);
-            if (!w)
-                return glob.timing.wheel.cancel(n);
+            if (!w) {
+                const uint32_t st = n.state_flags.load(std::memory_order_acquire);
+                return (st & timer_node::fired_bit) != 0 ? remove_result::fired : remove_result::not_armed;
+            }
             if (w == local_timing_wheel::migrating_sentinel()) {
                 spin_backoff(spins);
                 continue;
             }
+            if (w == local_timing_wheel::global_wheel_sentinel())
+                return glob.timing.wheel.cancel(n);
             task_object* old_target = nullptr;
             remove_result res = remove_result::not_armed;
             bool retry = false;

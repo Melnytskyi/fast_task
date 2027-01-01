@@ -35,11 +35,14 @@ namespace fast_task {
             cancel_node* next = nullptr;
             void (*invoke)(cancel_node*) noexcept = nullptr;
             std::atomic<bool> running{false};
+            bool* self_destroyed_flag = nullptr;
             bool linked = false;
         };
 
         FT_API void* arm_cancel_deadline(void* cancel_state_ptr, fast_task::time_point tp) noexcept;
         FT_API void disarm_cancel_deadline(void* node) noexcept;
+
+        struct cancel_wait_until_awaiter;
 
         struct cancel_state {
             std::atomic<uint8_t> flags{0};
@@ -90,6 +93,7 @@ namespace fast_task {
 
                 for (;;) {
                     cancel_node* node = nullptr;
+                    bool self_destroyed = false;
                     {
                         fast_task::lock_guard<fast_task::native::spin_lock> guard(cb_lock);
                         node = head;
@@ -102,9 +106,16 @@ namespace fast_task {
                         node->prev = nullptr;
                         node->linked = false;
                         node->running.store(true, std::memory_order_release);
+                        node->self_destroyed_flag = &self_destroyed;
                     }
                     node->invoke(node);
-                    node->running.store(false, std::memory_order_release);
+                    {
+                        fast_task::lock_guard<fast_task::native::spin_lock> guard(cb_lock);
+                        if (!self_destroyed) {
+                            node->self_destroyed_flag = nullptr;
+                            node->running.store(false, std::memory_order_release);
+                        }
+                    }
                 }
                 return true;
             }
@@ -126,6 +137,7 @@ namespace fast_task {
 
             void unregister_node(cancel_node* node) noexcept {
                 bool was_linked = false;
+                const bool on_cancel_thread = (cancel_tid.load(std::memory_order_acquire) == std::this_thread::get_id());
                 {
                     fast_task::lock_guard<fast_task::native::spin_lock> guard(cb_lock);
                     if (node->linked) {
@@ -139,9 +151,11 @@ namespace fast_task {
                         node->next = nullptr;
                         node->linked = false;
                         was_linked = true;
+                    } else if (on_cancel_thread && node->self_destroyed_flag) {
+                        *node->self_destroyed_flag = true;
                     }
                 }
-                if (!was_linked && cancel_tid.load(std::memory_order_acquire) != std::this_thread::get_id()) {
+                if (!was_linked && !on_cancel_thread) {
                     while (node->running.load(std::memory_order_acquire))
                         std::this_thread::yield();
                 }
@@ -214,8 +228,14 @@ namespace fast_task {
         }
 
         bool enter_wait_until(const task& t, enter_state& state, enter_state& timer_state, fast_task::time_point time_point) const {
-            if (!state_ || state_->is_canceled())
+            if (!state_) {
+                t.reset_awake();
                 return true;
+            }
+            if (state_->is_canceled()) {
+                t.reset_awake();
+                return true;
+            }
             return futex::enter_wait_on_address_until(t, &state_->flags, &detail::cancel_state::check_canceled, state, timer_state, time_point) != futex::enter_result::parked;
         }
 
@@ -228,9 +248,7 @@ namespace fast_task {
             return detail::event_wait_awaiter<const cancellation_token>{{}, *this};
         }
 
-        [[nodiscard]] auto async_wait_until(fast_task::time_point time_point) const {
-            return detail::event_wait_until_awaiter<const cancellation_token>{{}, {}, *this, time_point, {}};
-        }
+        [[nodiscard]] detail::cancel_wait_until_awaiter async_wait_until(fast_task::time_point time_point) const;
 
         template <class Rep, class Period>
         [[nodiscard]] auto async_wait_for(const std::chrono::duration<Rep, Period>& duration) const {
@@ -238,6 +256,35 @@ namespace fast_task {
         }
 #endif
     };
+
+#if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)
+    namespace detail {
+        struct cancel_wait_until_awaiter {
+            event_wait_until_awaiter<const cancellation_token> inner;
+            bool is_none = false;
+
+            bool await_ready() noexcept {
+                return is_none || inner.await_ready();
+            }
+
+            template <class Promise>
+            bool await_suspend(std::coroutine_handle<Promise> h) {
+                return is_none ? false : inner.await_suspend(h);
+            }
+
+            bool await_resume() noexcept {
+                return is_none ? false : inner.await_resume();
+            }
+        };
+    }
+
+    inline detail::cancel_wait_until_awaiter cancellation_token::async_wait_until(fast_task::time_point time_point) const {
+        return detail::cancel_wait_until_awaiter{
+            {{}, {}, *this, time_point, {}},
+            state_ == nullptr
+        };
+    }
+#endif
 
     // Intrusive zero-allocation cancellation callback.
     // Automatically unregisters in destructor (waiting if currently executing on another thread).

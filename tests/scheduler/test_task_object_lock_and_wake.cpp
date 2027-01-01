@@ -171,13 +171,13 @@ TEST(TaskObjectLockAndWake, LayoutAOffsetsAndControlPacking) {
     ctrl = task_object::with_awake_check(ctrl, 0xABCDu);
     const uint32_t slot = task_object::make_pool_slot(42, 0xABCDEu);
     ctrl = task_object::with_pool_slot(ctrl, slot);
-    ctrl |= task_object::ctrl_lock_probing_bit | task_object::ctrl_pool_migrating_bit | task_object::ctrl_waiter_hint_bit;
+    ctrl |= task_object::ctrl_has_active_timer_bit | task_object::ctrl_pool_migrating_bit | task_object::ctrl_waiter_hint_bit;
 
     EXPECT_EQ(task_object::extract_status(ctrl), task_object::status_e::created);
     EXPECT_EQ(task_object::extract_awake_check(ctrl), 0xABCDu);
     EXPECT_EQ(task_object::extract_pool_index(ctrl), 42u);
     EXPECT_EQ(task_object::extract_pool_slot(ctrl), slot);
-    EXPECT_NE(ctrl & task_object::ctrl_lock_probing_bit, 0u);
+    EXPECT_NE(ctrl & task_object::ctrl_has_active_timer_bit, 0u);
     EXPECT_NE(ctrl & task_object::ctrl_pool_migrating_bit, 0u);
     EXPECT_NE(ctrl & task_object::ctrl_waiter_hint_bit, 0u);
     EXPECT_NE(ctrl & static_cast<uint64_t>(task_object::state_f::exec_accounted), 0u);
@@ -200,7 +200,7 @@ namespace {
 TEST(TaskObjectLockAndWake, WakeItemAndLockRollbackVsTimeoutAndCancel) {
     auto pool = worker_pool::create(make_pool_opts(4));
 
-    // Exercise ctrl_lock_probing_bit: contended barging mutex unlock vs short deadline & notify_cancel.
+    // Exercise rollback-on-lost-awaked-CAS: contended barging mutex unlock vs short deadline & notify_cancel.
     constexpr int kRounds = 120;
     for (int r = 0; r < kRounds; ++r) {
         fast_task::mutex mut;

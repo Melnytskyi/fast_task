@@ -4,6 +4,7 @@
 // (See accompanying file LICENSE or copy at
 // http://www.boost.org/LICENSE_1_0.txt)
 
+#include <tasks/core/pool/pool_storage.hpp>
 #include <tasks/core/runtime/runtime.hpp>
 #include <tasks/util/cpu_relax.hpp>
 #include <tasks/util/light_stack.hpp>
@@ -20,6 +21,15 @@
 #elif PLATFORM_LINUX
     #include <fstream>
     #include <iostream>
+#elif PLATFORM_APPLE || PLATFORM_BSD
+    #if PLATFORM_FREEBSD || PLATFORM_OPENBSD
+        #include <pthread_np.h>
+    #endif
+    #include <sys/sysctl.h>
+    #include <sys/types.h>
+    #if PLATFORM_FREEBSD
+        #include <sys/user.h>
+    #endif
 #endif
 
 namespace fast_task {
@@ -111,7 +121,6 @@ namespace fast_task {
         h ^= h >> 32;
         shard_hint = static_cast<size_t>(h);
         task_cache.cache.shard_hint = shard_hint;
-        timing_cache.cache.shard_hint = shard_hint;
         small_64_cache.shard_hint = shard_hint;
         exec_128_cache.shard_hint = shard_hint;
         medium_256_cache.shard_hint = shard_hint;
@@ -122,7 +131,6 @@ namespace fast_task {
             return;
         auto& local = get_alloc_loc();
         local.task_cache.release();
-        local.timing_cache.release();
         local.small_64_cache.release(glob.allocators.small_64);
         local.exec_128_cache.release(glob.allocators.exec_128);
         local.medium_256_cache.release(glob.allocators.medium_256);
@@ -132,14 +140,12 @@ namespace fast_task {
     void allocators_local_t::reset() {
         if (!try_enter_alloc_release()) {
             task_cache.cache.discard_local();
-            timing_cache.cache.discard_local();
             small_64_cache.discard_local();
             exec_128_cache.discard_local();
             medium_256_cache.discard_local();
             return;
         }
         task_cache.release();
-        timing_cache.release();
         small_64_cache.release(glob.allocators.small_64);
         exec_128_cache.release(glob.allocators.exec_128);
         medium_256_cache.release(glob.allocators.medium_256);
@@ -156,7 +162,7 @@ namespace fast_task {
     }
 
     scheduler_runtime::scheduler_runtime() {
-        auto* storage = ::new (static_cast<void*>(pools.global_storage_buffer)) global_pool_storage_type();
+        auto* storage = construct_global_pool_storage(pools.global_storage_buffer, scheduler::worker_pool_options{});
         storage->pool_index = global_pool_index;
         storage->is_global = true;
         storage->started = true;
@@ -164,6 +170,7 @@ namespace fast_task {
         storage->config.name = "global";
         storage->config.allow_driver_polling = true;
         pools.slots[global_pool_index].store(storage, std::memory_order_release);
+        pools.mark_pool_active(global_pool_index);
         driver.register_driver_pool(global_pool_index);
     }
 
@@ -181,6 +188,7 @@ namespace fast_task {
         alloc_globals_alive.store(false, std::memory_order_release);
 
         driver.unregister_driver_pool(global_pool_index);
+        pools.mark_pool_inactive(global_pool_index);
         if (auto* storage = pools.slots[global_pool_index].exchange(nullptr, std::memory_order_acq_rel))
             storage->ops.queue.destroy(*storage);
     }
@@ -278,6 +286,70 @@ namespace fast_task {
             if (line.rfind("TracerPid:", 0) == 0)
                 return std::stoi(line.substr(10)) != 0;
         return false;
+    }
+#elif PLATFORM_APPLE || PLATFORM_BSD
+    bool _set_name_thread_dbg(const std::string& name) {
+        if (name.size() > 15)
+            return false;
+    #if PLATFORM_APPLE
+        return pthread_setname_np(name.c_str()) == 0;
+    #elif PLATFORM_FREEBSD || PLATFORM_OPENBSD
+        pthread_set_name_np(pthread_self(), name.c_str());
+        return true;
+    #elif PLATFORM_NETBSD
+        return pthread_setname_np(pthread_self(), "%s", const_cast<char*>(name.c_str())) == 0;
+    #else
+        return false;
+    #endif
+    }
+
+    bool _set_name_thread_dbg(const std::string& name, unsigned long id) {
+        if (name.size() > 15)
+            return false;
+    #if PLATFORM_APPLE
+        (void)id;
+        return false; // macOS/iOS only allow naming the calling thread.
+    #elif PLATFORM_FREEBSD || PLATFORM_OPENBSD
+        pthread_set_name_np(reinterpret_cast<pthread_t>(static_cast<uintptr_t>(id)), name.c_str());
+        return true;
+    #elif PLATFORM_NETBSD
+        return pthread_setname_np(reinterpret_cast<pthread_t>(static_cast<uintptr_t>(id)), "%s", const_cast<char*>(name.c_str())) == 0;
+    #else
+        (void)id;
+        return false;
+    #endif
+    }
+
+    std::string _get_name_thread_dbg(unsigned long thread_id) {
+        char name[64]{};
+    #if PLATFORM_APPLE || PLATFORM_NETBSD
+        if (pthread_getname_np(reinterpret_cast<pthread_t>(static_cast<uintptr_t>(thread_id)), name, sizeof(name)) != 0)
+            return "";
+        return name;
+    #elif PLATFORM_FREEBSD || PLATFORM_OPENBSD
+        pthread_get_name_np(reinterpret_cast<pthread_t>(static_cast<uintptr_t>(thread_id)), name, sizeof(name));
+        return name;
+    #else
+        (void)thread_id;
+        return "";
+    #endif
+    }
+
+    unsigned long _thread_id() {
+        return static_cast<unsigned long>(reinterpret_cast<uintptr_t>(pthread_self()));
+    }
+
+    bool is_debugger_attached() {
+        struct kinfo_proc info{};
+        int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()};
+        size_t size = sizeof(info);
+        if (sysctl(mib, 4, &info, &size, nullptr, 0) != 0)
+            return false;
+    #if PLATFORM_FREEBSD
+        return (info.ki_flag & P_TRACED) != 0;
+    #else
+        return (info.kp_proc.p_flag & P_TRACED) != 0;
+    #endif
     }
 #endif
 }

@@ -145,6 +145,34 @@ namespace fast_task::net {
         }
     };
 
+    inline bool set_udp_multicast_group(udp_handle* handle, const address& multicast_group, bool join) noexcept {
+        if (!handle)
+            return false;
+        sockaddr_storage addr_storage{};
+        int addr_len = 0;
+        if (!copy_sockaddr(multicast_group, addr_storage, addr_len))
+            return false;
+        auto family = multicast_group.get_family();
+        if (family == address::family::ipv4) {
+            struct ip_mreq mreq{};
+            if (addr_storage.ss_family == AF_INET6 && IN6_IS_ADDR_V4MAPPED(&reinterpret_cast<const sockaddr_in6*>(&addr_storage)->sin6_addr)) {
+                memcpy(&mreq.imr_multiaddr, &reinterpret_cast<const sockaddr_in6*>(&addr_storage)->sin6_addr.s6_addr[12], sizeof(mreq.imr_multiaddr));
+            } else {
+                const auto* sin = reinterpret_cast<const sockaddr_in*>(&addr_storage);
+                mreq.imr_multiaddr = sin->sin_addr;
+            }
+            mreq.imr_interface.s_addr = INADDR_ANY;
+            return setsockopt(handle->get_socket(), IPPROTO_IP, join ? IP_ADD_MEMBERSHIP : IP_DROP_MEMBERSHIP, reinterpret_cast<char*>(&mreq), sizeof(mreq)) == 0;
+        } else if (family == address::family::ipv6) {
+            struct ipv6_mreq mreq{};
+            const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(&addr_storage);
+            mreq.ipv6mr_multiaddr = sin6->sin6_addr;
+            mreq.ipv6mr_interface = 0;
+            return setsockopt(handle->get_socket(), IPPROTO_IPV6, join ? IPV6_JOIN_GROUP : IPV6_LEAVE_GROUP, reinterpret_cast<char*>(&mreq), sizeof(mreq)) == 0;
+        }
+        return false;
+    }
+
     struct FT_API_LOCAL udp_recv_state : public native_state {
         address* out_sender;
         uint32_t* out_bytes;
@@ -195,7 +223,7 @@ namespace fast_task::net {
     static_assert(sizeof(udp_send_state) <= sizeof(opaque_network_state::data), "udp_send_state exceeded opaque_network_state::data");
 
     struct udp_recvv_state : public native_state {
-        static constexpr size_t inline_cap = 6;
+        static constexpr size_t inline_cap = 2;
         address* out_sender;
         uint32_t* out_bytes;
         int32_t bytes_io = 0;
@@ -228,7 +256,7 @@ namespace fast_task::net {
     static_assert(sizeof(udp_recvv_state) <= sizeof(opaque_network_state::data), "udp_recvv_state exceeded opaque_network_state::data");
 
     struct udp_sendv_state : public native_state {
-        static constexpr size_t inline_cap = 6;
+        static constexpr size_t inline_cap = 2;
         uint32_t* out_bytes;
         int32_t bytes_io = 0;
         WSABUF* bufs = nullptr;
@@ -258,7 +286,7 @@ namespace fast_task::net {
     static_assert(sizeof(udp_sendv_state) <= sizeof(opaque_network_state::data), "udp_sendv_state exceeded opaque_network_state::data");
 
     struct udp_peer_iov_state : public native_state {
-        static constexpr size_t inline_cap = 8;
+        static constexpr size_t inline_cap = 2;
         uint32_t* out_bytes;
         int32_t bytes_io = 0;
         DWORD flags = 0;

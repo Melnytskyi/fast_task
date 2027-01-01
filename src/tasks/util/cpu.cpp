@@ -37,7 +37,7 @@ static void psnip_cpu_getid(int func, int* data) {
 }
     #endif
 #elif defined(PSNIP_CPU_ARCH_ARM) || defined(PSNIP_CPU_ARCH_ARM64)
-    #if (defined(__GNUC__) && ((__GNUC__ > 2) || (__GNUC__ == 2 && __GNUC_MINOR__ >= 16)))
+    #if defined(__linux__) && (defined(__GNUC__) && ((__GNUC__ > 2) || (__GNUC__ == 2 && __GNUC_MINOR__ >= 16)))
         #define PSNIP_CPU__IMPL_GETAUXVAL
         #include <sys/auxv.h>
     #endif

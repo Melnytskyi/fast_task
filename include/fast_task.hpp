@@ -5,6 +5,7 @@
 #include "fast_task/debug.hpp"
 #include "fast_task/exceptions.hpp"
 #include "fast_task/file.hpp"
+#include "fast_task/file/stream.hpp"
 #include "fast_task/futex.hpp"
 #include "fast_task/interrupt.hpp"
 #include "fast_task/logging.hpp"

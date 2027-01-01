@@ -104,8 +104,10 @@ export namespace fast_task {
     using ::fast_task::parallel_for;
     using ::fast_task::parallel_reduce;
     using ::fast_task::task_group;
+    using ::fast_task::task_local;
     using ::fast_task::task_local_key;
     using ::fast_task::scoped_task_local;
+    using ::fast_task::scoped_task_local_ref;
     using ::fast_task::async;
     using ::fast_task::when_all;
     using ::fast_task::when_any;
@@ -207,19 +209,30 @@ export namespace fast_task::scheduler {
 
 export namespace fast_task::scheduler::io {
     using ::fast_task::scheduler::io::active_backend;
+    using ::fast_task::scheduler::io::blocking_pool_options;
+    using ::fast_task::scheduler::io::capability;
     using ::fast_task::scheduler::io::configure;
     using ::fast_task::scheduler::io::configure_result;
     using ::fast_task::scheduler::io::current_backend;
+    using ::fast_task::scheduler::io::custom_backend_vtable;
+    using ::fast_task::scheduler::io::custom_host_api;
+    using ::fast_task::scheduler::io::custom_io_op;
+    using ::fast_task::scheduler::io::custom_op_desc;
+    using ::fast_task::scheduler::io::custom_request_handle;
     using ::fast_task::scheduler::io::polling_mode;
 }
 
 export namespace fast_task::scheduler::io::backend {
     using ::fast_task::scheduler::io::backend::automatic;
+    using ::fast_task::scheduler::io::backend::custom;
     using ::fast_task::scheduler::io::backend::disabled;
     using ::fast_task::scheduler::io::backend::epoll;
     using ::fast_task::scheduler::io::backend::epoll_file_mode;
     using ::fast_task::scheduler::io::backend::io_uring;
     using ::fast_task::scheduler::io::backend::iocp;
+    using ::fast_task::scheduler::io::backend::kqueue;
+    using ::fast_task::scheduler::io::backend::posix_poll;
+    using ::fast_task::scheduler::io::backend::thread_pool;
     using ::fast_task::scheduler::io::backend::uring_mode;
 }
 
@@ -324,6 +337,7 @@ export namespace fast_task::debug {
     using ::fast_task::debug::enable_init_stack_trace;
     using ::fast_task::debug::is_debug_enabled;
     using ::fast_task::debug::collect_task_objects;
+    using ::fast_task::debug::copy_ptr;
 }
 
 export namespace fast_task::futex {

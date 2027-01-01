@@ -44,6 +44,10 @@ namespace fast_task {
             return reinterpret_cast<local_timing_wheel*>(uintptr_t(1));
         }
 
+        static local_timing_wheel* global_wheel_sentinel() noexcept {
+            return reinterpret_cast<local_timing_wheel*>(uintptr_t(2));
+        }
+
         local_timing_wheel(fast_task::time_point epoch, uint8_t slot_idx, std::atomic<uint64_t>& active_mask) noexcept;
         ~local_timing_wheel();
 

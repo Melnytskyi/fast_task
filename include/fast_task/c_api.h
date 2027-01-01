@@ -66,6 +66,7 @@ typedef enum ft_status {
     FT_STATUS_IO_ERROR = 14,
     FT_STATUS_RUNTIME_ERROR = 15,
     FT_STATUS_OUT_OF_MEMORY = 16,
+    FT_STATUS_BUFFER_TOO_SMALL = 17,
     FT_STATUS_UNKNOWN_ERROR = 255,
     FT_STATUS_MAX_ENUM = 0x7FFFFFFF
 } ft_status_t;
@@ -168,12 +169,11 @@ FT_API void ft_enter_state_release(ft_enter_state_t* state);
 
 typedef struct ft_net_state {
 #ifdef __cplusplus
-    alignas(max_align_t) unsigned char data[384];
+    alignas(max_align_t) unsigned char data[248];
 #else
-    _Alignas(max_align_t) unsigned char data[384];
+    _Alignas(max_align_t) unsigned char data[248];
 #endif
     void (*destruct)(void*);
-    uint8_t state_kind;
 } ft_net_state_t;
 
 FT_API void ft_net_state_init(ft_net_state_t* state);
@@ -477,6 +477,10 @@ typedef enum ft_io_active_backend {
     FT_IO_BACKEND_EPOLL = 2,
     FT_IO_BACKEND_IOCP = 3,
     FT_IO_BACKEND_DISABLED = 4,
+    FT_IO_BACKEND_POSIX_POLL = 5,
+    FT_IO_BACKEND_KQUEUE = 6,
+    FT_IO_BACKEND_THREAD_POOL = 7,
+    FT_IO_BACKEND_CUSTOM = 8,
     FT_IO_BACKEND_MAX_ENUM = 0x7FFFFFFF
 } ft_io_active_backend_t;
 
@@ -491,6 +495,13 @@ typedef enum ft_io_configure_result {
     FT_IO_CONFIG_MAX_ENUM = 0x7FFFFFFF
 } ft_io_configure_result_t;
 
+typedef struct ft_io_blocking_pool_options {
+    uint16_t fast_threads;
+    uint16_t slow_threads;
+    uint32_t max_fast_queue;
+    uint32_t max_slow_queue;
+} ft_io_blocking_pool_options_t;
+
 typedef struct ft_io_uring_config {
     ft_io_uring_mode_t mode;
     ft_io_polling_mode_t polling;
@@ -501,6 +512,7 @@ typedef struct ft_io_uring_config {
     bool adaptive_ring_sizing;
     bool enable_sqpoll;
     uint32_t sqpoll_idle_ms;
+    uint32_t park_spin_iters;
 } ft_io_uring_config_t;
 
 typedef struct ft_io_epoll_config {
@@ -511,6 +523,7 @@ typedef struct ft_io_epoll_config {
     uint32_t fast_fd_table_limit;
     uint8_t submit_batch_size;
     uint16_t max_events_per_wait;
+    ft_io_blocking_pool_options_t blocking_pool;
 } ft_io_epoll_config_t;
 
 typedef struct ft_io_iocp_config {
@@ -522,12 +535,131 @@ typedef struct ft_io_iocp_config {
     uint32_t shutdown_drain_timeout_ms;
 } ft_io_iocp_config_t;
 
+typedef struct ft_io_kqueue_config {
+    ft_io_polling_mode_t polling;
+    uint16_t poller_threads;
+    uint32_t fast_fd_table_limit;
+    uint8_t submit_batch_size;
+    uint16_t max_events_per_wait;
+    ft_io_blocking_pool_options_t blocking_pool;
+} ft_io_kqueue_config_t;
+
+typedef struct ft_io_posix_poll_config {
+    ft_io_polling_mode_t polling;
+    uint16_t poller_threads;
+    uint8_t submit_batch_size;
+    ft_io_blocking_pool_options_t blocking_pool;
+} ft_io_posix_poll_config_t;
+
+typedef struct ft_io_thread_pool_config {
+    uint8_t submit_batch_size;
+    ft_io_blocking_pool_options_t blocking_pool;
+} ft_io_thread_pool_config_t;
+
+typedef struct ft_io_custom_request ft_io_custom_request_t;
+
+typedef enum ft_io_custom_op {
+    FT_IO_OP_CONNECT = 0,
+    FT_IO_OP_FAST_CONNECT = 1,
+    FT_IO_OP_ACCEPT = 2,
+    FT_IO_OP_RECV = 3,
+    FT_IO_OP_SEND = 4,
+    FT_IO_OP_READV = 5,
+    FT_IO_OP_RECVMSG = 6,
+    FT_IO_OP_SENDMSG = 7,
+    FT_IO_OP_READ = 8,
+    FT_IO_OP_WRITE = 9,
+    FT_IO_OP_FSYNC = 10,
+    FT_IO_OP_CLOSE = 11,
+    FT_IO_OP_POLL_ADD = 12,
+    FT_IO_OP_SENDFILE = 13,
+    FT_IO_OP_SENDV_FILE = 14,
+    FT_IO_OP_MAX_ENUM = 0x7FFFFFFF
+} ft_io_custom_op_t;
+
+typedef enum ft_io_capability {
+    FT_IO_CAP_NONE = 0,
+    FT_IO_CAP_NATIVE_SOCKETS = 1u << 0,
+    FT_IO_CAP_NATIVE_FILE_IO = 1u << 1,
+    FT_IO_CAP_NATIVE_FSYNC = 1u << 2,
+    FT_IO_CAP_NATIVE_CLOSE = 1u << 3,
+    FT_IO_CAP_NATIVE_POLL_FD = 1u << 4,
+    FT_IO_CAP_NATIVE_SENDFILE = 1u << 5,
+    FT_IO_CAP_SENDFILE_PIPES = 1u << 6,
+    FT_IO_CAP_ALL_NATIVE = 0x7fu
+} ft_io_capability_t;
+
+typedef struct ft_io_custom_op_desc {
+    ft_io_custom_op_t op;
+    intptr_t fd;
+    void* buf;
+    const void* cbuf;
+    uint32_t len;
+    uint64_t offset;
+    int32_t flags;
+    const void* target_addr;
+    uint32_t target_len;
+    void* peer_addr;
+    uint32_t* peer_len;
+    void* msg;
+    void* iovs;
+    intptr_t file_fd;
+    intptr_t pipe_rfd;
+    intptr_t pipe_wfd;
+    void* splice_state;
+    short events;
+} ft_io_custom_op_desc_t;
+
+typedef struct ft_io_custom_host_api {
+    uint32_t struct_size;
+    void (*complete)(ft_io_custom_request_t* req, int32_t res, uint32_t flags);
+    int (*submit_blocking)(ft_io_custom_request_t* req, const ft_io_custom_op_desc_t* desc, uint8_t lane);
+    void* (*get_scratch)(ft_io_custom_request_t* req);
+    void (*set_scratch)(ft_io_custom_request_t* req, void* ptr);
+    void (*notify_op_started)(void);
+    void (*notify_op_finished)(void);
+    void (*wake_drivers)(void);
+} ft_io_custom_host_api_t;
+
+typedef struct ft_io_custom_backend_vtable {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    uint32_t capabilities;
+    void* user_data;
+    int (*init)(void* user_data, const ft_io_custom_host_api_t* host);
+    void (*shutdown)(void* user_data);
+    int (*submit)(void* user_data, ft_io_custom_request_t* req, const ft_io_custom_op_desc_t* desc);
+    int (*submit_cancel)(void* user_data, ft_io_custom_request_t* target);
+    void (*cleanup_fd)(void* user_data, intptr_t fd);
+    bool (*has_ready_work)(void* user_data);
+    bool (*poll)(void* user_data, int timeout_ms);
+    bool (*poll_one_for_cancel)(void* user_data);
+    void (*wake)(void* user_data);
+    void (*on_poller_start)(void* user_data);
+    void (*on_poller_stop)(void* user_data);
+} ft_io_custom_backend_vtable_t;
+
+typedef struct ft_io_custom_config {
+    const ft_io_custom_backend_vtable_t* vtable;
+    ft_io_polling_mode_t polling;
+    uint16_t poller_threads;
+    ft_io_blocking_pool_options_t blocking_pool;
+} ft_io_custom_config_t;
+
 FT_API void ft_io_uring_config_init(ft_io_uring_config_t* cfg);
 FT_API void ft_io_epoll_config_init(ft_io_epoll_config_t* cfg);
 FT_API void ft_io_iocp_config_init(ft_io_iocp_config_t* cfg);
+FT_API void ft_io_kqueue_config_init(ft_io_kqueue_config_t* cfg);
+FT_API void ft_io_posix_poll_config_init(ft_io_posix_poll_config_t* cfg);
+FT_API void ft_io_thread_pool_config_init(ft_io_thread_pool_config_t* cfg);
+FT_API void ft_io_custom_config_init(ft_io_custom_config_t* cfg);
 FT_API ft_io_configure_result_t ft_scheduler_io_configure_uring(const ft_io_uring_config_t* cfg);
 FT_API ft_io_configure_result_t ft_scheduler_io_configure_epoll(const ft_io_epoll_config_t* cfg);
 FT_API ft_io_configure_result_t ft_scheduler_io_configure_iocp(const ft_io_iocp_config_t* cfg);
+FT_API ft_io_configure_result_t ft_scheduler_io_configure_kqueue(const ft_io_kqueue_config_t* cfg);
+FT_API ft_io_configure_result_t ft_scheduler_io_configure_posix_poll(const ft_io_posix_poll_config_t* cfg);
+FT_API ft_io_configure_result_t ft_scheduler_io_configure_thread_pool(const ft_io_thread_pool_config_t* cfg);
+FT_API ft_io_configure_result_t ft_scheduler_io_configure_custom(const ft_io_custom_config_t* cfg);
 FT_API ft_io_configure_result_t ft_scheduler_io_configure_automatic(void);
 FT_API ft_io_configure_result_t ft_scheduler_io_configure_disabled(void);
 FT_API ft_io_active_backend_t ft_scheduler_io_current_backend(void);
@@ -884,7 +1016,6 @@ typedef struct ft_file_flags {
     bool no_buffering;
     bool write_through;
     bool at_end;
-    bool use_lock;
 } ft_file_flags_t;
 
 typedef enum ft_file_io_error {
@@ -1144,6 +1275,21 @@ FT_API unsigned int ft_native_thread_hardware_concurrency(void);
 FT_API unsigned long ft_native_this_thread_id(void);
 FT_API void ft_native_this_thread_yield(void);
 FT_API ft_status_t ft_native_this_thread_sleep_for_ms(uint64_t ms);
+
+/* -------------------------------------------------------------------------- */
+/*  Task-Local Storage                                                        */
+/* -------------------------------------------------------------------------- */
+
+typedef uint64_t ft_task_local_key_t;
+typedef void (*ft_task_local_dtor_t)(void* value);
+
+FT_API ft_task_local_key_t ft_task_local_key_create(void);
+FT_API void* ft_task_local_get_current(ft_task_local_key_t key);
+FT_API void* ft_task_local_get(const ft_task_t* task, ft_task_local_key_t key);
+FT_API ft_status_t ft_task_local_set_current(ft_task_local_key_t key, void* value, ft_task_local_dtor_t dtor);
+FT_API ft_status_t ft_task_local_set(const ft_task_t* task, ft_task_local_key_t key, void* value, ft_task_local_dtor_t dtor);
+FT_API bool ft_task_local_erase_current(ft_task_local_key_t key);
+FT_API bool ft_task_local_erase(const ft_task_t* task, ft_task_local_key_t key);
 
 /* -------------------------------------------------------------------------- */
 /*  Diagnostics / Debug                                                       */

@@ -113,6 +113,7 @@ namespace fast_task {
                 if (storage->config.name.empty())
                     storage->config.name = "pool " + std::to_string(i);
                 glob.pools.slots[i].store(storage, std::memory_order_release);
+                glob.pools.mark_pool_active(i);
                 if (storage->config.allow_driver_polling)
                     glob.driver.register_driver_pool(i);
                 return i;
@@ -130,6 +131,7 @@ namespace fast_task {
             fast_task::unique_lock guard(glob.pools.safety);
             entry.refs.fetch_or(pool_manager::slot_ref_entry::draining_bit, std::memory_order_seq_cst);
             glob.driver.unregister_driver_pool(index);
+            glob.pools.mark_pool_inactive(index);
             released = glob.pools.slots[index].exchange(nullptr, std::memory_order_seq_cst);
         }
         if (released) {
@@ -211,7 +213,6 @@ namespace fast_task {
         uint64_t cur = t.control.load(std::memory_order_acquire);
         uint32_t cur_slot = task_object::unassigned_pool_slot;
         bool was_accounted = false;
-        unsigned mig_spins = 0;
 
         for (;;) {
             if ((cur & static_cast<uint64_t>(task_object::state_f::completed)) != 0 ||
@@ -219,8 +220,7 @@ namespace fast_task {
                 task_object::extract_status(cur) == task_object::status_e::cancelling)
                 return;
             if ((cur & task_object::ctrl_pool_migrating_bit) != 0) {
-                spin_backoff(mig_spins);
-                cur = t.control.load(std::memory_order_acquire);
+                t.spin_wait_migrating(cur);
                 continue;
             }
 

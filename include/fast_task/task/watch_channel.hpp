@@ -79,11 +79,15 @@ namespace fast_task {
         watch_receiver() noexcept = default;
 
         T borrow_copy() const {
+            if (!state_)
+                throw std::logic_error("watch_receiver is empty");
             fast_task::lock_guard<typename detail::watch_state<T>::lock_t> guard(state_->lock);
             return state_->value;
         }
 
         T borrow_and_mark_seen() {
+            if (!state_)
+                throw std::logic_error("watch_receiver is empty");
             fast_task::lock_guard<typename detail::watch_state<T>::lock_t> guard(state_->lock);
             T copy = state_->value;
             seen_version_ = state_->version.load(std::memory_order_acquire) >> detail::watch_version_shift;
@@ -231,31 +235,16 @@ namespace fast_task {
         }
 
         bool send(const T& value) {
-            if (!state_)
-                return false;
-            uint64_t prev = 0;
-            {
-                fast_task::lock_guard<typename detail::watch_state<T>::lock_t> guard(state_->lock);
-                prev = state_->version.load(std::memory_order_acquire);
-                if ((prev & detail::watch_closed_bit) != 0)
-                    return false;
-                state_->value = value;
-                while (!state_->version.compare_exchange_weak(
-                    prev,
-                    (prev + detail::watch_version_inc) & ~detail::watch_waiter_bit,
-                    std::memory_order_seq_cst,
-                    std::memory_order_acquire
-                )) {
-                    if ((prev & detail::watch_closed_bit) != 0)
-                        return false;
-                }
-            }
-            if ((prev & detail::watch_waiter_bit) != 0)
-                futex::wake_on_address(&state_->version, SIZE_MAX);
-            return true;
+            return send_impl(value);
         }
 
         bool send(T&& value) {
+            return send_impl(std::move(value));
+        }
+
+    private:
+        template <class V>
+        bool send_impl(V&& value) {
             if (!state_)
                 return false;
             uint64_t prev = 0;
@@ -264,7 +253,7 @@ namespace fast_task {
                 prev = state_->version.load(std::memory_order_acquire);
                 if ((prev & detail::watch_closed_bit) != 0)
                     return false;
-                state_->value = std::move(value);
+                state_->value = std::forward<V>(value);
                 while (!state_->version.compare_exchange_weak(
                     prev,
                     (prev + detail::watch_version_inc) & ~detail::watch_waiter_bit,
@@ -280,7 +269,11 @@ namespace fast_task {
             return true;
         }
 
+    public:
+
         T borrow_copy() const {
+            if (!state_)
+                throw std::logic_error("watch_channel is moved-from");
             fast_task::lock_guard<typename detail::watch_state<T>::lock_t> guard(state_->lock);
             return state_->value;
         }

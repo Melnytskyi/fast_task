@@ -22,10 +22,11 @@ namespace fast_task::io::detail {
     struct FT_API_LOCAL uring_fixed_files {
         static constexpr uint32_t MAX_SLOTS = 32768u;
         static constexpr uint32_t DEFAULT_SLOTS = 1024u;
-        static constexpr size_t GLOBAL_BITMAP_WORDS = MAX_SLOTS / 64u;
 
+        uint32_t configured_slots = 0;
         uint32_t capacity = 0;
         size_t bitmap_words = 0;
+        bool init_attempted = false;
         bool enabled = false;
         std::atomic<bool> has_stale{false};
         std::unique_ptr<uint32_t[]> local_epoch;
@@ -38,6 +39,8 @@ namespace fast_task::io::detail {
 
         ~uring_fixed_files() noexcept;
 
+        // Configures lazy sparse registration (does NOT issue io_uring_register_files_sparse yet).
+        void configure(uint32_t slot_count, int owner_wakeup_fd = -1) noexcept;
         void init(struct io_uring* ring, uint32_t slot_count, int owner_wakeup_fd = -1) noexcept;
         void teardown(struct io_uring* ring) noexcept;
 

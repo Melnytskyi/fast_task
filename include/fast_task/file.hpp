@@ -6,9 +6,11 @@
 
 #ifndef FAST_TASK_INCLUDE_FILE
 #define FAST_TASK_INCLUDE_FILE
+#include "clock.hpp"
 #include "shared.hpp"
-#include "task.hpp"
+#include "task/enter_state.hpp"
 #include "task/future.hpp"
+#include "task/task.hpp"
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -79,10 +81,9 @@ namespace fast_task::file {
         bool posix_semantics : 1 = false; //used in windows
         bool random_access : 1 = false;   //hint to cache manager
         bool sequential_scan : 1 = false; //hint to cache manager
-        bool no_buffering : 1 = false;    //hint to cache manager, ignored with use_lock set to false, affect seek and read write operations, like disc page size aligned operations
-        bool write_through : 1 = false;   //hint to cache manager, ignored with use_lock set to false
+        bool no_buffering : 1 = false;    //hint to cache manager, affects seek and read/write alignment (e.g. disk page size)
+        bool write_through : 1 = false;   //hint to cache manager
         bool at_end : 1 = false;
-        bool use_lock : 1 = false;
     };
 
     enum class io_errors : uint8_t {
@@ -96,9 +97,8 @@ namespace fast_task::file {
     };
 
     struct alignas(std::max_align_t) FT_API opaque_file_state {
-        std::byte data[256];
+        std::byte data[248]{};
         void (*destruct)(void*) = nullptr;
-        uint8_t state_kind = 0;
 
         template <class T, class... Args>
         T* use(Args&&... args) {
@@ -107,12 +107,10 @@ namespace fast_task::file {
             release();
             T* ptr = new (data) T(std::forward<Args>(args)...);
             destruct = [](void* self) { std::launder(reinterpret_cast<T*>(self))->~T(); };
-            state_kind = 1;
             return ptr;
         }
 
         void release() noexcept {
-            state_kind = 0;
             if (destruct) {
                 auto fn = destruct;
                 destruct = nullptr;
@@ -279,6 +277,7 @@ namespace fast_task::file {
 
     namespace detail {
         struct file_handle_access;
+        struct vec_read_starter;
     }
 
     // Async/sync file handle supporting:
@@ -288,7 +287,11 @@ namespace fast_task::file {
     //  - C++17 futures (fut_*) and low-level zero-alloc enter_* for foreign coroutines
     class FT_API file_handle {
         friend struct detail::file_handle_access;
+        friend struct detail::vec_read_starter;
         class file_manager* handle;
+
+        bool enter_read_until(const task& t, opaque_file_state& state, uint64_t offset, bool use_cursor, uint8_t* data, uint32_t size, bool require_all, uint32_t& out_bytes, fast_task::time_point deadline);
+        bool enter_write_until(const task& t, opaque_file_state& state, uint64_t offset, bool use_cursor, bool append, const uint8_t* data, uint32_t size, fast_task::time_point deadline);
 
     public:
         static file_handle open(const std::filesystem::path& path, open_mode open, on_open_action action, file_flags flags = {}, share_mode share = {}, pointer_mode pointer_mode = pointer_mode::combined);
@@ -499,8 +502,8 @@ namespace fast_task::file {
         }
 
         inline auto async_read(uint8_t* data, uint32_t size) {
-            return make_lazy_read([this, data, size](const task& t, opaque_file_state& s, uint32_t& out) {
-                return enter_read(t, s, data, size, out);
+            return make_lazy_read([this, data, size](const task& t, opaque_file_state& s, uint32_t& out, fast_task::time_point dl) {
+                return enter_read_until(t, s, 0, true, data, size, false, out, dl);
             });
         }
 
@@ -509,8 +512,8 @@ namespace fast_task::file {
         }
 
         inline auto async_read_at(uint64_t offset, uint8_t* data, uint32_t size) {
-            return make_lazy_read([this, offset, data, size](const task& t, opaque_file_state& s, uint32_t& out) {
-                return enter_read_at(t, s, offset, data, size, out);
+            return make_lazy_read([this, offset, data, size](const task& t, opaque_file_state& s, uint32_t& out, fast_task::time_point dl) {
+                return enter_read_until(t, s, offset, false, data, size, false, out, dl);
             });
         }
 
@@ -519,8 +522,8 @@ namespace fast_task::file {
         }
 
         inline auto async_read_fixed(uint8_t* data, uint32_t size) {
-            return make_lazy_read([this, data, size](const task& t, opaque_file_state& s, uint32_t& out) {
-                return enter_read_fixed(t, s, data, size, out);
+            return make_lazy_read([this, data, size](const task& t, opaque_file_state& s, uint32_t& out, fast_task::time_point dl) {
+                return enter_read_until(t, s, 0, true, data, size, true, out, dl);
             });
         }
 
@@ -529,8 +532,8 @@ namespace fast_task::file {
         }
 
         inline auto async_read_fixed_at(uint64_t offset, uint8_t* data, uint32_t size) {
-            return make_lazy_read([this, offset, data, size](const task& t, opaque_file_state& s, uint32_t& out) {
-                return enter_read_fixed_at(t, s, offset, data, size, out);
+            return make_lazy_read([this, offset, data, size](const task& t, opaque_file_state& s, uint32_t& out, fast_task::time_point dl) {
+                return enter_read_until(t, s, offset, false, data, size, true, out, dl);
             });
         }
 
@@ -559,8 +562,8 @@ namespace fast_task::file {
         }
 
         inline auto async_write(const uint8_t* data, uint32_t size) {
-            return make_lazy_void([this, data, size](const task& t, opaque_file_state& s) {
-                return enter_write(t, s, data, size);
+            return make_lazy_void([this, data, size](const task& t, opaque_file_state& s, fast_task::time_point dl) {
+                return enter_write_until(t, s, 0, true, false, data, size, dl);
             });
         }
 
@@ -569,8 +572,8 @@ namespace fast_task::file {
         }
 
         inline auto async_write_at(uint64_t offset, const uint8_t* data, uint32_t size) {
-            return make_lazy_void([this, offset, data, size](const task& t, opaque_file_state& s) {
-                return enter_write_at(t, s, offset, data, size);
+            return make_lazy_void([this, offset, data, size](const task& t, opaque_file_state& s, fast_task::time_point dl) {
+                return enter_write_until(t, s, offset, false, false, data, size, dl);
             });
         }
 
@@ -579,8 +582,8 @@ namespace fast_task::file {
         }
 
         inline auto async_append(const uint8_t* data, uint32_t size) {
-            return make_lazy_void([this, data, size](const task& t, opaque_file_state& s) {
-                return enter_append(t, s, data, size);
+            return make_lazy_void([this, data, size](const task& t, opaque_file_state& s, fast_task::time_point dl) {
+                return enter_write_until(t, s, 0, false, true, data, size, dl);
             });
         }
 
@@ -592,18 +595,12 @@ namespace fast_task::file {
 
 #if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)
     namespace detail {
-        inline bool vec_read_starter::start(const task& t, opaque_file_state& st) {
+        inline bool vec_read_starter::start(const task& t, opaque_file_state& st, fast_task::time_point dl) {
             buf.resize(req_size);
-            return has_offset
-                ? (fixed ? fh->enter_read_fixed_at(t, st, offset, buf.data(), req_size, bytes)
-                         : fh->enter_read_at(t, st, offset, buf.data(), req_size, bytes))
-                : (fixed ? fh->enter_read_fixed(t, st, buf.data(), req_size, bytes)
-                         : fh->enter_read(t, st, buf.data(), req_size, bytes));
+            return fh->enter_read_until(t, st, offset, !has_offset, buf.data(), req_size, fixed, bytes, dl);
         }
     }
 #endif
 }
-
-#include "file/stream.hpp"
 
 #endif

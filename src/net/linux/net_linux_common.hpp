@@ -47,6 +47,52 @@ namespace fast_task::net {
 
     constexpr int ARES_ERR_BIT = 0x40000000;
 
+#ifndef MSG_NOSIGNAL
+    #define MSG_NOSIGNAL 0
+#endif
+
+    inline int create_posix_socket(int domain, int type, int protocol) noexcept {
+#if defined(SOCK_CLOEXEC) && defined(SOCK_NONBLOCK) && !defined(__APPLE__)
+        return ::socket(domain, type | SOCK_CLOEXEC | SOCK_NONBLOCK, protocol);
+#else
+        const int fd = ::socket(domain, type, protocol);
+        if (fd >= 0) {
+            const int fl = ::fcntl(fd, F_GETFL, 0);
+            if (fl >= 0)
+                (void)::fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+            const int fdfl = ::fcntl(fd, F_GETFD, 0);
+            if (fdfl >= 0)
+                (void)::fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC);
+    #if defined(SO_NOSIGPIPE)
+            int one = 1;
+            (void)::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    #endif
+        }
+        return fd;
+#endif
+    }
+
+    inline int accept_posix_nonblock(int fd) noexcept {
+#if defined(SOCK_CLOEXEC) && defined(SOCK_NONBLOCK) && !defined(__APPLE__)
+        return ::accept4(fd, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
+#else
+        const int cfd = ::accept(fd, nullptr, nullptr);
+        if (cfd >= 0) {
+            const int fl = ::fcntl(cfd, F_GETFL, 0);
+            if (fl >= 0)
+                (void)::fcntl(cfd, F_SETFL, fl | O_NONBLOCK);
+            const int fdfl = ::fcntl(cfd, F_GETFD, 0);
+            if (fdfl >= 0)
+                (void)::fcntl(cfd, F_SETFD, fdfl | FD_CLOEXEC);
+    #if defined(SO_NOSIGPIPE)
+            int one = 1;
+            (void)::setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    #endif
+        }
+        return cfd;
+#endif
+    }
+
     inline bool copy_sockaddr_for_socket(const address& addr, bool is_ipv6_socket, sockaddr_storage& out, socklen_t& out_len) noexcept {
         std::memset(&out, 0, sizeof(out));
         const size_t sz = addr.data_size();
@@ -111,17 +157,26 @@ namespace fast_task::net {
         io::detail::cancel_linux_io_request(raw);
     }
 
+    union FT_API_LOCAL sockaddr_compact {
+        sockaddr_in6 v6;
+        sockaddr_in v4;
+    };
+
+    inline bool copy_sockaddr_compact(const address& addr, bool is_ipv6_socket, sockaddr_compact& out, socklen_t& out_len) noexcept {
+        sockaddr_storage tmp{};
+        if (!copy_sockaddr_for_socket(addr, is_ipv6_socket, tmp, out_len) || out_len > sizeof(out))
+            return false;
+        std::memset(&out, 0, sizeof(out));
+        std::memcpy(&out, &tmp, static_cast<size_t>(out_len));
+        return true;
+    }
+
     inline bool set_socket_timeout(int sock, int optname, uint32_t timeout_ms) {
         timeval tv;
         tv.tv_sec = timeout_ms / 1000;
         tv.tv_usec = (timeout_ms % 1000) * 1000;
         return setsockopt(sock, SOL_SOCKET, optname, &tv, sizeof(tv)) != -1;
     }
-
-    struct sync_waiter_scope : detail::sync_waiter_scope_impl<native_waiter> {
-        explicit sync_waiter_scope(native_waiter* w) noexcept
-            : detail::sync_waiter_scope_impl<native_waiter>(tl_sync_waiter, w) {}
-    };
 
     template <class EnterFn>
     inline void wait_sync_net_op(EnterFn&& enter_fn) {
@@ -139,6 +194,63 @@ namespace fast_task::net {
     inline void free_iovecs(struct iovec*& ptr, uint8_t& tier) noexcept {
         detail::free_tier_array<struct iovec>(ptr, tier);
     }
+
+    template <class SpanT>
+    inline size_t fill_iovecs(struct iovec* out, std::span<SpanT> spans) noexcept {
+        size_t cnt = 0;
+        for (const auto& s : spans) {
+            if (!s.empty()) {
+                out[cnt].iov_base = const_cast<uint8_t*>(s.data());
+                out[cnt].iov_len = s.size();
+                ++cnt;
+            }
+        }
+        return cnt;
+    }
+
+    // Pooled msghdr + compact sockaddr + 2 inline iovecs (120 B, fits exec_128_allocator).
+    // Keeps opaque_network_state at 256 B while avoiding malloc for async sendmsg/recvmsg.
+    struct FT_API_LOCAL net_msg_payload {
+        static constexpr size_t inline_cap = 2;
+        struct msghdr msg{};
+        sockaddr_compact addr{};
+        uint8_t iov_tier = 0;
+        struct iovec inline_iovs[inline_cap]{};
+
+        static net_msg_payload* create() {
+            static_assert(sizeof(net_msg_payload) <= exec_128_allocator::block_size - sizeof(uint16_t),
+                          "net_msg_payload exceeds exec_128_allocator");
+            return pool_new_small<net_msg_payload>();
+        }
+
+        static void destroy(net_msg_payload*& p) noexcept {
+            if (!p)
+                return;
+            if (p->iov_tier != 0 && p->msg.msg_iov) {
+                struct iovec* iovs = p->msg.msg_iov;
+                free_iovecs(iovs, p->iov_tier);
+                p->msg.msg_iov = nullptr;
+            }
+            net_msg_payload* self = p;
+            p = nullptr;
+            pool_delete_small(self);
+        }
+
+        void set_single_iov(const void* buf, size_t len) noexcept {
+            inline_iovs[0].iov_base = const_cast<void*>(buf);
+            inline_iovs[0].iov_len = len;
+            msg.msg_iov = inline_iovs;
+            msg.msg_iovlen = 1;
+            iov_tier = 0;
+        }
+
+        template <class SpanT>
+        void set_iovs(std::span<SpanT> spans) {
+            struct iovec* buf = alloc_iovecs(spans.size(), inline_cap, inline_iovs, iov_tier);
+            msg.msg_iov = buf;
+            msg.msg_iovlen = fill_iovecs(buf, spans);
+        }
+    };
 
     template <class SyscallFn, class OnSuccessFn, class OnErrorFn>
     inline bool try_speculative_sock_io(SyscallFn&& call, OnSuccessFn&& on_ok, OnErrorFn&& on_err) noexcept {
@@ -195,13 +307,12 @@ namespace fast_task::net {
     inline void store_sync_net_error(opaque_network_state& state, int err) noexcept {
         state.release();
         new (state.data) sync_net_header{err};
-        state.state_kind = 2;
+        state.destruct = &detail::sync_net_state_noop_dtor;
     }
 
-    static_assert(sizeof(native_state) <= 168, "native_state exceeded 168 bytes");
+    static_assert(sizeof(native_state) <= 152, "native_state exceeded 152 bytes");
 
-    inline bool arm_linux_net_deadline(native_state& ns, uint32_t timeout_ms = 0) noexcept {
-        const auto awaiter_dl = fast_task::consume_next_io_deadline();
+    inline bool arm_linux_net_deadline(native_state& ns, fast_task::time_point awaiter_dl, uint32_t timeout_ms = 0) noexcept {
         fast_task::time_point effective_dl = awaiter_dl;
         bool is_awaiter = (awaiter_dl != fast_task::time_point::max());
         if (timeout_ms > 0) {
@@ -223,6 +334,34 @@ namespace fast_task::net {
             return false;
         }
         return true;
+    }
+
+    template <class HandlePtr, class PrepFn>
+    inline bool enter_close_fd(HandlePtr& handle, const task& t, opaque_network_state& state, io::io_callback mgr, PrepFn&& prep_fd, fast_task::time_point dl = fast_task::time_point::max()) {
+        if (!handle)
+            return true;
+        int fd = handle->detach_socket();
+        if (fd == INVALID_SOCKET)
+            return true;
+        prep_fd(fd);
+        auto& ns = *state.use<native_state>(mgr);
+        if (!arm_linux_net_deadline(ns, dl, 0)) {
+            io::cleanup_fd(fd);
+            ::close(fd);
+            return true;
+        }
+        ns.awaiting_task = t;
+        try {
+            io::post_op(&ns, {.op = io::io_op::close, .fd = fd});
+        } catch (...) {
+            fast_task::io_deadline_node::disarm(ns.deadline);
+            if (!ns.is_in_flight()) {
+                io::cleanup_fd(fd);
+                ::close(fd);
+            }
+            throw;
+        }
+        return false;
     }
 
     inline void disarm_linux_net_deadline(native_state& ns) noexcept {
@@ -300,18 +439,36 @@ namespace fast_task::net {
         if (setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &cfg, sizeof(cfg)) == -1)
             return false;
         if (config.enable_keep_alive) {
+    #if defined(TCP_KEEPIDLE)
             int kcfg = static_cast<int>(std::max<uint32_t>(1, config.keep_alive_settings.idle_ms / 1000));
             if (setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &kcfg, sizeof(kcfg)) == -1)
                 return false;
-            kcfg = static_cast<int>(std::max<uint32_t>(1, config.keep_alive_settings.interval_ms / 1000));
-            if (setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &kcfg, sizeof(kcfg)) == -1)
+    #elif defined(TCP_KEEPALIVE)
+            int kcfg = static_cast<int>(std::max<uint32_t>(1, config.keep_alive_settings.idle_ms / 1000));
+            if (setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &kcfg, sizeof(kcfg)) == -1)
                 return false;
-            kcfg = config.keep_alive_settings.retry_count == 0 ? 3 : config.keep_alive_settings.retry_count;
-            if (setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &kcfg, sizeof(kcfg)) == -1)
-                return false;
-            kcfg = static_cast<int>(config.keep_alive_settings.user_timeout_ms);
-            if (setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &kcfg, sizeof(kcfg)) == -1)
-                return false;
+    #endif
+    #if defined(TCP_KEEPINTVL)
+            {
+                int kcfg = static_cast<int>(std::max<uint32_t>(1, config.keep_alive_settings.interval_ms / 1000));
+                if (setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &kcfg, sizeof(kcfg)) == -1)
+                    return false;
+            }
+    #endif
+    #if defined(TCP_KEEPCNT)
+            {
+                int kcfg = config.keep_alive_settings.retry_count == 0 ? 3 : config.keep_alive_settings.retry_count;
+                if (setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &kcfg, sizeof(kcfg)) == -1)
+                    return false;
+            }
+    #endif
+    #if defined(TCP_USER_TIMEOUT)
+            {
+                int kcfg = static_cast<int>(config.keep_alive_settings.user_timeout_ms);
+                if (setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &kcfg, sizeof(kcfg)) == -1)
+                    return false;
+            }
+    #endif
         }
         return true;
     }

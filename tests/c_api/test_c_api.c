@@ -514,6 +514,7 @@ int main(void) {
     ft_io_uring_config_t ucfg;
     ft_io_uring_config_init(&ucfg);
     FT_CHECK(ucfg.worker_entries == 512);
+    FT_CHECK(ucfg.park_spin_iters == 64);
     ft_io_epoll_config_t ecfg;
     ft_io_epoll_config_init(&ecfg);
     FT_CHECK(ecfg.fast_fd_table_limit == 4096);
@@ -522,7 +523,59 @@ int main(void) {
     FT_CHECK(icfg.dequeue_batch_size == 64);
     FT_CHECK(ft_scheduler_io_configure_disabled() == FT_IO_CONFIG_ALREADY_IN_USE);
     FT_CHECK(ft_scheduler_io_current_backend() != FT_IO_BACKEND_DISABLED);
+
+    /* Verify C API sets ft_last_error_message() on failed as_expected connect/accept. */
+    FT_CHECK(ft_tcp_socket_connect(NULL, NULL, &st) == NULL && st == FT_STATUS_INVALID_ARGUMENT);
+    FT_CHECK(ft_last_error_message()[0] != '\0');
+    FT_CHECK(ft_tcp_listener_bind(NULL, NULL, &st) == NULL && st == FT_STATUS_INVALID_ARGUMENT);
+    FT_CHECK(ft_last_error_message()[0] != '\0');
+    FT_CHECK(ft_udp_socket_bind(NULL, NULL, &st) == NULL && st == FT_STATUS_INVALID_ARGUMENT);
+    FT_CHECK(ft_last_error_message()[0] != '\0');
 #endif
+
+    /* Task-local storage C API (set + get + erase). */
+    ft_task_local_key_t k1 = ft_task_local_key_create();
+    ft_task_local_key_t k2 = ft_task_local_key_create();
+    FT_CHECK(k1 != 0 && k2 != 0 && k1 != k2);
+    ft_task_t* tls_task = ft_task_create_simple(current_pool_check_fn, &simple_hits);
+    FT_CHECK(tls_task != NULL);
+    int tls_marker = 123;
+    FT_CHECK(ft_task_local_set(tls_task, k1, &tls_marker, NULL) == FT_STATUS_OK);
+    FT_CHECK(ft_task_local_get(tls_task, k1) == &tls_marker);
+    FT_CHECK(ft_task_local_erase(tls_task, k1));
+    FT_CHECK(ft_task_local_get(tls_task, k1) == NULL);
+    FT_CHECK(ft_scheduler_start(tls_task) == FT_STATUS_OK);
+    FT_CHECK(ft_task_await(tls_task) == FT_STATUS_OK);
+    ft_task_release(tls_task);
+
+    /* Soundness checks: invalid enums, null+nonzero buffers, null initial_state. */
+    ft_worker_context_options_t bad_ctx_opts;
+    memset(&bad_ctx_opts, 0, sizeof(bad_ctx_opts));
+    bad_ctx_opts.policy = (ft_preemption_policy_t)99;
+    FT_CHECK(ft_worker_context_create(&bad_ctx_opts) == NULL);
+
+    ft_io_uring_config_t bad_uring;
+    ft_io_uring_config_init(&bad_uring);
+    bad_uring.mode = (ft_io_uring_mode_t)99;
+    FT_CHECK(ft_scheduler_io_configure_uring(&bad_uring) == FT_IO_CONFIG_INVALID_CONFIG);
+
+    ft_io_posix_poll_config_t bad_poll;
+    ft_io_posix_poll_config_init(&bad_poll);
+    bad_poll.submit_batch_size = 0;
+    FT_CHECK(ft_scheduler_io_configure_posix_poll(&bad_poll) == FT_IO_CONFIG_INVALID_CONFIG);
+
+    ft_io_thread_pool_config_t bad_tp;
+    ft_io_thread_pool_config_init(&bad_tp);
+    bad_tp.submit_batch_size = 99;
+    FT_CHECK(ft_scheduler_io_configure_thread_pool(&bad_tp) == FT_IO_CONFIG_INVALID_CONFIG);
+
+    ft_io_custom_config_t bad_custom;
+    ft_io_custom_config_init(&bad_custom);
+    FT_CHECK(ft_scheduler_io_configure_custom(&bad_custom) == FT_IO_CONFIG_INVALID_CONFIG);
+
+    ft_task_vtable_t dummy_vt;
+    memset(&dummy_vt, 0, sizeof(dummy_vt));
+    FT_CHECK(ft_task_create_inplace(&dummy_vt, NULL, 16, false, true, NULL) == NULL);
 
     ft_worker_pool_destroy(ft_worker_pool_global());
     ft_scheduler_clean_up();

@@ -51,7 +51,7 @@ namespace fast_task {
             alignas(T) std::byte storage_[sizeof(T)];
             std::exception_ptr ex_;
         };
-        bool consumed_ = false;
+        std::atomic<bool> consumed_{false};
 
         T* val_ptr() noexcept {
             return std::launder(reinterpret_cast<T*>(storage_));
@@ -93,7 +93,7 @@ namespace fast_task {
 
         ~oneshot() noexcept {
             const uint8_t st = state_.load(std::memory_order_acquire) & STATUS_MASK;
-            if (st == OS_VALUE && !consumed_) {
+            if (st == OS_VALUE && !consumed_.load(std::memory_order_relaxed)) {
                 std::destroy_at(val_ptr());
             } else if (st == OS_ERROR) {
                 std::destroy_at(&ex_);
@@ -139,12 +139,13 @@ namespace fast_task {
                 return std::nullopt;
             if (st == OS_ERROR)
                 std::rethrow_exception(ex_);
-            if (st == OS_CLOSED || consumed_)
+            if (st == OS_CLOSED || consumed_.exchange(true, std::memory_order_acq_rel))
                 return std::nullopt;
-            consumed_ = true;
-            std::optional<T> res(std::move(*val_ptr()));
-            std::destroy_at(val_ptr());
-            return res;
+            struct destroy_guard {
+                T* p;
+                ~destroy_guard() noexcept { std::destroy_at(p); }
+            } dg{val_ptr()};
+            return std::optional<T>(std::move(*val_ptr()));
         }
 
         void wait() {

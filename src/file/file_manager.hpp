@@ -60,12 +60,11 @@ namespace fast_task::file {
         void blocking_write_at(uint64_t offset, const uint8_t* data, uint32_t size, bool adv_cursor);
         future_ptr<uint32_t> fut_read_borrowed_impl(uint64_t offset, uint8_t* data, uint32_t size, bool require_all, bool adv_cursor);
         future_ptr<void> fut_write_impl(uint64_t offset, const uint8_t* data, uint32_t size, bool adv_cursor);
-        bool enter_read_impl(const task& t, opaque_file_state& state, uint64_t offset, uint8_t* data, uint32_t size, bool require_all, uint32_t& out_bytes, bool adv_cursor, void* waiter = nullptr);
-        bool enter_write_impl(const task& t, opaque_file_state& state, uint64_t offset, const uint8_t* data, uint32_t size, bool adv_cursor, void* waiter = nullptr);
+        bool enter_read_impl(const task& t, opaque_file_state& state, uint64_t offset, uint8_t* data, uint32_t size, bool require_all, uint32_t& out_bytes, bool adv_cursor, void* waiter = nullptr, fast_task::time_point dl = fast_task::time_point::max());
+        bool enter_write_impl(const task& t, opaque_file_state& state, uint64_t offset, const uint8_t* data, uint32_t size, bool adv_cursor, void* waiter = nullptr, fast_task::time_point dl = fast_task::time_point::max());
 
     public:
         file_manager() = default;
-        std::optional<mutex> mimic_non_async;
 
         static file_manager* open(const std::filesystem::path& path, open_mode open, on_open_action action, share_mode share, file_flags flags, pointer_mode pmode, std::string* err_out = nullptr);
         void close_and_release() noexcept;
@@ -92,11 +91,11 @@ namespace fast_task::file {
         future_ptr<void> fut_write_at(uint64_t offset, const uint8_t* data, uint32_t size);
         future_ptr<void> fut_append(const uint8_t* data, uint32_t size);
 
-        bool enter_read(const task& t, opaque_file_state& state, uint8_t* data, uint32_t size, bool require_all, uint32_t& out_bytes);
-        bool enter_read_at(const task& t, opaque_file_state& state, uint64_t offset, uint8_t* data, uint32_t size, bool require_all, uint32_t& out_bytes);
-        bool enter_write(const task& t, opaque_file_state& state, const uint8_t* data, uint32_t size);
-        bool enter_write_at(const task& t, opaque_file_state& state, uint64_t offset, const uint8_t* data, uint32_t size);
-        bool enter_append(const task& t, opaque_file_state& state, const uint8_t* data, uint32_t size);
+        bool enter_read(const task& t, opaque_file_state& state, uint8_t* data, uint32_t size, bool require_all, uint32_t& out_bytes, fast_task::time_point dl = fast_task::time_point::max());
+        bool enter_read_at(const task& t, opaque_file_state& state, uint64_t offset, uint8_t* data, uint32_t size, bool require_all, uint32_t& out_bytes, fast_task::time_point dl = fast_task::time_point::max());
+        bool enter_write(const task& t, opaque_file_state& state, const uint8_t* data, uint32_t size, fast_task::time_point dl = fast_task::time_point::max());
+        bool enter_write_at(const task& t, opaque_file_state& state, uint64_t offset, const uint8_t* data, uint32_t size, fast_task::time_point dl = fast_task::time_point::max());
+        bool enter_append(const task& t, opaque_file_state& state, const uint8_t* data, uint32_t size, fast_task::time_point dl = fast_task::time_point::max());
 
         bool seek_pos(int64_t offset, pointer_offset off_mode, pointer ptr);
         bool seek_pos(int64_t offset, pointer_offset off_mode);

@@ -10,9 +10,11 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <thread>
 
 #include "net_address_internal.hpp"
+#include <fast_task/net.hpp>
 #include <fast_task/task.hpp>
 #include <tasks/core/execution/context_switch.hpp>
 #include <tasks/core/execution/executors_local.hpp>
@@ -23,6 +25,8 @@
 #include <tasks/util/hashed_timing_wheel.hpp>
 
 namespace fast_task::net::detail {
+    FT_API_LOCAL void sync_net_state_noop_dtor(void*) noexcept;
+
     struct FT_API_LOCAL small_64_pooled {
         static void* operator new(size_t size) {
             if (size <= small_64_allocator::block_size - sizeof(uint16_t))

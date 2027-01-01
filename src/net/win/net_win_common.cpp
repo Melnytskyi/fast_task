@@ -54,7 +54,7 @@ namespace fast_task::net {
     }
 
     tcp_error opaque_network_state::get_error() const noexcept {
-        if (state_kind == 0)
+        if (!destruct)
             return tcp_error::none;
         const auto& state = *std::launder(reinterpret_cast<const native_state*>(data));
         if (state.error == 0 || state.error == WSA_IO_PENDING || state.error == ERROR_IO_PENDING || state.error == WSAEWOULDBLOCK)
@@ -73,7 +73,7 @@ namespace fast_task::net {
     }
 
     std::error_code opaque_network_state::get_error_code() const noexcept {
-        if (state_kind == 0)
+        if (!destruct)
             return {};
         const auto& state = *std::launder(reinterpret_cast<const native_state*>(data));
         if (state.error == 0 || state.error == WSA_IO_PENDING || state.error == ERROR_IO_PENDING || state.error == WSAEWOULDBLOCK)
@@ -151,16 +151,14 @@ namespace fast_task::net {
     }
 
     namespace detail {
-        void set_next_net_deadline(fast_task::time_point tp) noexcept {
-            fast_task::set_next_io_deadline(tp);
-        }
+        static volatile uint8_t g_sync_net_state_tag = 0;
 
-        void clear_next_net_deadline() noexcept {
-            fast_task::clear_next_io_deadline();
+        FT_API_LOCAL void sync_net_state_noop_dtor(void*) noexcept {
+            (void)g_sync_net_state_tag;
         }
 
         bool net_state_timed_out(const opaque_network_state& state) noexcept {
-            if (state.state_kind != 1)
+            if (!state.destruct)
                 return false;
             return std::launder(reinterpret_cast<const native_state*>(state.data))->awaiter_timed_out;
         }

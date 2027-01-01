@@ -11,18 +11,6 @@
 #include <tasks/core/runtime/runtime.hpp>
 
 namespace fast_task {
-    void* tl_timing_alloc_cache::allocate() {
-        return cache.allocate(glob.allocators.timing_alloc);
-    }
-
-    void tl_timing_alloc_cache::deallocate(void* p) {
-        cache.deallocate(glob.allocators.timing_alloc, p);
-    }
-
-    void tl_timing_alloc_cache::release() {
-        cache.release(glob.allocators.timing_alloc);
-    }
-
     hashed_timing_wheel::hashed_timing_wheel()
         : epoch_(fast_task::clock::now()) {
         accepting_.store(true, std::memory_order_release);
@@ -113,8 +101,8 @@ namespace fast_task {
                 n->payload.task_target = nullptr;
                 n->payload.cb_ctx = nullptr;
                 const uint32_t st = n->state_flags.load(std::memory_order_relaxed);
-                n->state_flags.store(st & ~timer_node::armed_bit, std::memory_order_release);
                 n->owner_wheel.store(nullptr, std::memory_order_release);
+                n->state_flags.store(st & ~timer_node::armed_bit, std::memory_order_release);
                 if (old_target)
                     task_object::free(old_target);
             }

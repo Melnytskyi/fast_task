@@ -59,7 +59,7 @@ namespace fast_task::net {
         });
     }
 
-    bool udp_peer::enter_recv(const task& t, opaque_network_state& state, uint32_t& bytes_read, std::span<uint8_t> data) {
+    bool udp_peer::enter_recv(const task& t, opaque_network_state& state, uint32_t& bytes_read, std::span<uint8_t> data, fast_task::time_point dl) {
         if (!handle || handle->get_socket() == INVALID_SOCKET) {
             bytes_read = 0;
             state.use<native_state>(nullptr)->error = WSAENOTSOCK;
@@ -71,7 +71,7 @@ namespace fast_task::net {
             return true;
         }
         auto& ns = *state.use<udp_recv_state>(handle.get(), nullptr, &bytes_read, data.data(), static_cast<uint32_t>(data.size()));
-        if (!arm_win_net_deadline(ns, 0)) {
+        if (!arm_win_net_deadline(ns, dl, 0)) {
             bytes_read = 0;
             return true;
         }
@@ -94,7 +94,7 @@ namespace fast_task::net {
         return false;
     }
 
-    bool udp_peer::enter_send(const task& t, opaque_network_state& state, uint32_t& bytes_sent, std::span<const uint8_t> data) {
+    bool udp_peer::enter_send(const task& t, opaque_network_state& state, uint32_t& bytes_sent, std::span<const uint8_t> data, fast_task::time_point dl) {
         if (!handle || handle->get_socket() == INVALID_SOCKET) {
             bytes_sent = 0;
             state.use<native_state>(nullptr)->error = WSAENOTSOCK;
@@ -106,7 +106,7 @@ namespace fast_task::net {
             return true;
         }
         auto& ns = *state.use<udp_send_state>(handle.get(), &bytes_sent, data.data(), static_cast<uint32_t>(data.size()));
-        if (!arm_win_net_deadline(ns, 0)) {
+        if (!arm_win_net_deadline(ns, dl, 0)) {
             bytes_sent = 0;
             return true;
         }
@@ -129,7 +129,7 @@ namespace fast_task::net {
         return false;
     }
 
-    bool udp_peer::enter_recvv(const task& t, opaque_network_state& state, uint32_t& bytes_read, std::span<std::span<uint8_t>> buffers) {
+    bool udp_peer::enter_recvv(const task& t, opaque_network_state& state, uint32_t& bytes_read, std::span<std::span<uint8_t>> buffers, fast_task::time_point dl) {
         if (!handle || handle->get_socket() == INVALID_SOCKET) {
             bytes_read = 0;
             state.use<native_state>(nullptr)->error = WSAENOTSOCK;
@@ -150,7 +150,7 @@ namespace fast_task::net {
                 count++;
             }
         }
-        if (!arm_win_net_deadline(ns, 0)) {
+        if (!arm_win_net_deadline(ns, dl, 0)) {
             free_wsabufs(ns.bufs, ns.alloc_tier);
             bytes_read = 0;
             return true;
@@ -175,7 +175,7 @@ namespace fast_task::net {
         return false;
     }
 
-    bool udp_peer::enter_sendv(const task& t, opaque_network_state& state, uint32_t& bytes_sent, std::span<const std::span<const uint8_t>> data) {
+    bool udp_peer::enter_sendv(const task& t, opaque_network_state& state, uint32_t& bytes_sent, std::span<const std::span<const uint8_t>> data, fast_task::time_point dl) {
         if (!handle || handle->get_socket() == INVALID_SOCKET) {
             bytes_sent = 0;
             state.use<native_state>(nullptr)->error = WSAENOTSOCK;
@@ -196,7 +196,7 @@ namespace fast_task::net {
                 count++;
             }
         }
-        if (!arm_win_net_deadline(ns, 0)) {
+        if (!arm_win_net_deadline(ns, dl, 0)) {
             free_wsabufs(ns.bufs, ns.alloc_tier);
             bytes_sent = 0;
             return true;
@@ -221,7 +221,7 @@ namespace fast_task::net {
         return false;
     }
 
-    bool udp_peer::enter_close([[maybe_unused]] const task& t, [[maybe_unused]] opaque_network_state& state) {
+    bool udp_peer::enter_close([[maybe_unused]] const task& t, [[maybe_unused]] opaque_network_state& state, fast_task::time_point) {
         if (!handle || handle->get_socket() == INVALID_SOCKET)
             return true;
         handle->close_socket();

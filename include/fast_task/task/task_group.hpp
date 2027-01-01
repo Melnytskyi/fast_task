@@ -36,25 +36,44 @@ namespace fast_task {
                 }
                 for (auto& t : to_finish)
                     t.notify_cancel();
-                if (!to_finish.empty() && std::uncaught_exceptions() == 0)
-                    task::await_multiple(to_finish, true);
+                if (!to_finish.empty())
+                    task::await_multiple(to_finish, false);
             } catch (...) {
             }
         }
 
         template <class Fn>
         void run(Fn&& fn, task_priority priority = task_priority::normal) {
-            task t = task::run(std::forward<Fn>(fn), nullptr, priority);
-            fast_task::lock_guard<mutex> guard(mut_);
-            tasks_.push_back(std::move(t));
+            task t = task::create(std::forward<Fn>(fn), nullptr, priority);
+            {
+                fast_task::lock_guard<mutex> guard(mut_);
+                tasks_.push_back(t);
+            }
+            try {
+                scheduler::start(t);
+            } catch (...) {
+                fast_task::lock_guard<mutex> guard(mut_);
+                if (!tasks_.empty() && tasks_.back() == t)
+                    tasks_.pop_back();
+                throw;
+            }
         }
 
         template <class Fn>
         void run(scheduler::worker_pool& pool, Fn&& fn, task_priority priority = task_priority::normal) {
             task t = task::create(std::forward<Fn>(fn), nullptr, priority);
-            pool.post(t);
-            fast_task::lock_guard<mutex> guard(mut_);
-            tasks_.push_back(std::move(t));
+            {
+                fast_task::lock_guard<mutex> guard(mut_);
+                tasks_.push_back(t);
+            }
+            try {
+                pool.post(t);
+            } catch (...) {
+                fast_task::lock_guard<mutex> guard(mut_);
+                if (!tasks_.empty() && tasks_.back() == t)
+                    tasks_.pop_back();
+                throw;
+            }
         }
 
         void add(task t) {

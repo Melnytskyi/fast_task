@@ -98,7 +98,7 @@ namespace fast_task::net {
         if (!copy_sockaddr_for_socket(ip_port, use_ipv6, bind_addr, bind_len))
             return polyfill::unexpected(std::error_code(EAFNOSUPPORT, std::system_category()));
 
-        int sock = ::socket(use_ipv6 ? AF_INET6 : AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, IPPROTO_TCP);
+        int sock = create_posix_socket(use_ipv6 ? AF_INET6 : AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (sock == INVALID_SOCKET)
             return polyfill::unexpected(std::error_code(errno, std::system_category()));
         auto mgr = std::make_unique<manager>(sock, use_ipv6);
@@ -136,33 +136,11 @@ namespace fast_task::net {
         return to_address(&addr);
     }
 
-    bool tcp_listener::enter_close(const task& t, opaque_network_state& state) {
-        if (!handle)
-            return true;
-        int fd = handle->detach_socket();
-        if (fd == INVALID_SOCKET)
-            return true;
-        auto& ns = *state.use<native_state>(common_net_completion_mgr());
-        if (!arm_linux_net_deadline(ns, 0)) {
-            io::cleanup_fd(fd);
-            ::close(fd);
-            return true;
-        }
-        ns.awaiting_task = t;
-        try {
-            io::post_op(&ns, {.op = io::io_op::close, .fd = fd});
-        } catch (...) {
-            fast_task::io_deadline_node::disarm(ns.deadline);
-            if (!ns.is_in_flight()) {
-                io::cleanup_fd(fd);
-                ::close(fd);
-            }
-            throw;
-        }
-        return false;
+    bool tcp_listener::enter_close(const task& t, opaque_network_state& state, fast_task::time_point deadline) {
+        return enter_close_fd(handle, t, state, common_net_completion_mgr(), [](int) {}, deadline);
     }
 
-    bool tcp_listener::enter_accept(const task& t, opaque_network_state& state, std::optional<tcp_socket>& res) {
+    bool tcp_listener::enter_accept(const task& t, opaque_network_state& state, std::optional<tcp_socket>& res, fast_task::time_point dl) {
         const int fd = handle ? handle->get_socket() : INVALID_SOCKET;
         if (fd == INVALID_SOCKET) {
             res = std::nullopt;
@@ -173,7 +151,7 @@ namespace fast_task::net {
         const uint32_t recv_to = handle->recv_timeout_ms();
         const uint32_t send_to = handle->send_timeout_ms();
         if (try_speculative_sock_io(
-                [&] { return ::accept4(fd, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK); },
+                [&] { return accept_posix_nonblock(fd); },
                 [&](int nfd) {
                     try {
                         tcp_socket new_sock;
@@ -224,13 +202,13 @@ namespace fast_task::net {
                     *s->out_socket = std::nullopt;
             }
         };
-        if (!arm_linux_net_deadline(ns, 0)) {
+        if (!arm_linux_net_deadline(ns, dl, 0)) {
             res = std::nullopt;
             return true;
         }
         ns.awaiting_task = t;
         try {
-            io::post_op(&ns, {.op = io::io_op::accept, .fd = fd, .flags = SOCK_CLOEXEC | SOCK_NONBLOCK});
+            io::post_op(&ns, {.op = io::io_op::accept, .fd = fd, .flags = 0});
         } catch (...) {
             fast_task::io_deadline_node::disarm(ns.deadline);
             throw;

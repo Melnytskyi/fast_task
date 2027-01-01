@@ -8,13 +8,17 @@
 #define SRC_TASKS_IO_PLATFORM
 
 // Canonical platform and backend feature macros for src/tasks/io/**.
-// Prefer FT_OS_WINDOWS / FT_OS_LINUX / FT_HAS_IO_URING over
-// ad-hoc _WIN32 / FT_ENABLE_IO_URING checks inside the I/O subsystem.
+// Prefer FT_OS_WINDOWS / FT_OS_LINUX / FT_OS_MACOS / FT_OS_BSD / FT_OS_POSIX /
+// FT_HAS_IO_URING / FT_HAS_KQUEUE over ad-hoc checks inside the I/O subsystem.
 
 #if defined(_WIN32)
     #define FT_OS_WINDOWS 1
     #define FT_OS_LINUX 0
+    #define FT_OS_MACOS 0
+    #define FT_OS_BSD 0
+    #define FT_OS_POSIX 0
     #define FT_HAS_IO_URING 0
+    #define FT_HAS_KQUEUE 0
 
     #ifndef WIN32_LEAN_AND_MEAN
         #define WIN32_LEAN_AND_MEAN
@@ -22,9 +26,12 @@
     #ifndef NOMINMAX
         #define NOMINMAX
     #endif
-#else
+#elif defined(__linux__)
     #define FT_OS_WINDOWS 0
     #define FT_OS_LINUX 1
+    #define FT_OS_MACOS 0
+    #define FT_OS_BSD 0
+    #define FT_OS_POSIX 1
     #ifndef FT_ENABLE_IO_URING
         #define FT_ENABLE_IO_URING 1
     #endif
@@ -33,12 +40,43 @@
     #else
         #define FT_HAS_IO_URING 0
     #endif
+    #define FT_HAS_KQUEUE 0
+
+    #include <unistd.h>
+#elif defined(__APPLE__)
+    #define FT_OS_WINDOWS 0
+    #define FT_OS_LINUX 0
+    #define FT_OS_MACOS 1
+    #define FT_OS_BSD 0
+    #define FT_OS_POSIX 1
+    #define FT_HAS_IO_URING 0
+    #define FT_HAS_KQUEUE 1
+
+    #include <unistd.h>
+#elif defined(__FreeBSD__) || defined(__FreeBSD_kernel__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__)
+    #define FT_OS_WINDOWS 0
+    #define FT_OS_LINUX 0
+    #define FT_OS_MACOS 0
+    #define FT_OS_BSD 1
+    #define FT_OS_POSIX 1
+    #define FT_HAS_IO_URING 0
+    #define FT_HAS_KQUEUE 1
+
+    #include <unistd.h>
+#else
+    #define FT_OS_WINDOWS 0
+    #define FT_OS_LINUX 0
+    #define FT_OS_MACOS 0
+    #define FT_OS_BSD 0
+    #define FT_OS_POSIX 1
+    #define FT_HAS_IO_URING 0
+    #define FT_HAS_KQUEUE 0
 
     #include <unistd.h>
 #endif
 
 namespace fast_task::io::detail {
-#if FT_OS_LINUX
+#if FT_OS_POSIX
     // Minimal RAII file-descriptor owner for factory error/throw cleanup (A-14).
     class unique_fd {
         int fd_ = -1;

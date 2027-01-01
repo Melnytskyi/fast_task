@@ -35,7 +35,6 @@ namespace fast_task {
             wait_node* next_waiter = nullptr;
             wait_node* prev_waiter = nullptr;
 
-            wait_node* tail_waiter = nullptr;
             void* wait_address;
             std::atomic<node_type> type{node_type::wait};
             std::atomic<bool> in_bucket{false};
@@ -47,7 +46,6 @@ namespace fast_task {
             std::atomic_uint32_t native_wake;
             task waiter;
             task_object* waiter_obj = nullptr;
-            size_t owner_task_id = 0;
 
             union {
                 void* next_wait_addr;

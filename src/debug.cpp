@@ -6,6 +6,7 @@
 
 #include <fast_task/debug.hpp>
 #include <fast_task/file.hpp>
+#include <fast_task/file/stream.hpp>
 #include <fast_task/futex.hpp>
 #include <fast_task/native/mutex.hpp>
 
@@ -186,7 +187,7 @@ namespace fast_task::debug {
                 info.created_by_id = created_by_id;
                 info.created_by_is_native = created_by_is_native;
                 if (trace)
-                    info.init_call_stack = new raw_stack_trace(*trace);
+                    info.init_call_stack = copy_ptr<raw_stack_trace>::make(*trace);
             }
         }
 
@@ -203,7 +204,7 @@ namespace fast_task::debug {
                 info.created_by_id = created_by_id;
                 info.created_by_is_native = created_by_is_native;
                 if (trace)
-                    info.init_call_stack = new raw_stack_trace(*trace);
+                    info.init_call_stack = copy_ptr<raw_stack_trace>::make(*trace);
             }
         }
 
@@ -245,7 +246,8 @@ namespace fast_task::debug {
                     info.writer_is_native = false;
                 }
 
-                info.reader_tasks_ids = array<uintptr_t>(mutd->debug_reader_count());
+                // Note: rw_mutex tracks only reader count, not individual reader task IDs.
+                info.reader_tasks_ids = array<uintptr_t>(0);
 
                 rw_waiter_collect coll{{}, {}, &reg};
                 futex::iterate_waiters(&mutd->values.state, collect_rw_waiter, &coll);
@@ -258,7 +260,7 @@ namespace fast_task::debug {
                 info.created_by_id = created_by_id;
                 info.created_by_is_native = created_by_is_native;
                 if (trace)
-                    info.init_call_stack = new raw_stack_trace(*trace);
+                    info.init_call_stack = copy_ptr<raw_stack_trace>::make(*trace);
             }
         }
 
@@ -286,7 +288,7 @@ namespace fast_task::debug {
                         info.created_by_id = created_by_id;
                         info.created_by_is_native = created_by_is_native;
                         if (trace)
-                            info.init_call_stack = new raw_stack_trace(*trace);
+                            info.init_call_stack = copy_ptr<raw_stack_trace>::make(*trace);
                     } else {
                         info.task_id = FT_DEBUG_OPTIONAL;
                         info.created_by_id = FT_DEBUG_OPTIONAL;
@@ -380,7 +382,7 @@ namespace fast_task::debug {
                 info.created_by_id = created_by_id;
                 info.created_by_is_native = created_by_is_native;
                 if (trace)
-                    info.init_call_stack = new raw_stack_trace(*trace);
+                    info.init_call_stack = copy_ptr<raw_stack_trace>::make(*trace);
             }
         }
 
@@ -397,7 +399,7 @@ namespace fast_task::debug {
                 info.created_by_id = created_by_id;
                 info.created_by_is_native = created_by_is_native;
                 if (trace)
-                    info.init_call_stack = new raw_stack_trace(*trace);
+                    info.init_call_stack = copy_ptr<raw_stack_trace>::make(*trace);
             }
         }
 
@@ -416,7 +418,7 @@ namespace fast_task::debug {
                 info.created_by_id = created_by_id;
                 info.created_by_is_native = created_by_is_native;
                 if (trace)
-                    info.init_call_stack = new raw_stack_trace(*trace);
+                    info.init_call_stack = copy_ptr<raw_stack_trace>::make(*trace);
             }
         }
 
@@ -435,7 +437,7 @@ namespace fast_task::debug {
                 info.created_by_id = created_by_id;
                 info.created_by_is_native = created_by_is_native;
                 if (trace)
-                    info.init_call_stack = new raw_stack_trace(*trace);
+                    info.init_call_stack = copy_ptr<raw_stack_trace>::make(*trace);
             }
         }
 
@@ -452,7 +454,7 @@ namespace fast_task::debug {
                 info.created_by_id = created_by_id;
                 info.created_by_is_native = created_by_is_native;
                 if (trace)
-                    info.init_call_stack = new raw_stack_trace(*trace);
+                    info.init_call_stack = copy_ptr<raw_stack_trace>::make(*trace);
             }
         }
 
@@ -495,15 +497,13 @@ namespace fast_task::debug {
     }
 
     std::optional<raw_stack_trace> request_task_init_stack_trace(const task& task) {
-        if (task)
-            return dbg_registry().get([&task](auto& reg) -> std::optional<raw_stack_trace> {
-                if (auto it = reg.task_instances.find(task.get_id()); it != reg.task_instances.end())
-                    return it->second.init_trace;
-                else
-                    return std::nullopt;
-            });
-        else
+        if (!task || g_dbg_registry_dead.load(std::memory_order_acquire))
             return std::nullopt;
+        return dbg_registry().get([&task](auto& reg) -> std::optional<raw_stack_trace> {
+            if (auto it = reg.task_instances.find(task.get_id()); it != reg.task_instances.end())
+                return it->second.init_trace;
+            return std::nullopt;
+        });
     }
 
     raw_stack_trace::entry::lazy_resolve& resolve(raw_stack_trace::entry& en) {
@@ -709,12 +709,6 @@ namespace fast_task::debug {
 } // namespace fast_task::debug
 #endif // FT_DEBUG_API_ENABLED
 namespace fast_task::debug {
-    namespace {
-        raw_stack_trace* clone_stack_trace(const raw_stack_trace* src) {
-            return src ? new raw_stack_trace(*src) : nullptr;
-        }
-    }
-
     raw_stack_trace::entry::entry(const entry& other) : entry_ptr(other.entry_ptr), dat(nullptr) {
         std::lock_guard<std::mutex> lock(stack_entry_resolve_mutex());
         if (other.dat)
@@ -750,557 +744,29 @@ namespace fast_task::debug {
         dat = nullptr;
     }
 
-    raw_task_info::raw_task_info() = default;
-
-    raw_task_info::raw_task_info(const raw_task_info& other)
-        : task_id(other.task_id),
-          status(other.status),
-          is_restartable(other.is_restartable),
-          is_on_scheduler(other.is_on_scheduler),
-          time_end(other.time_end),
-          awaked(other.awaked),
-          pool_assigned(other.pool_assigned),
-          is_sbo(other.is_sbo),
-          spin_lock_locked(other.spin_lock_locked),
-          cancellation_requested(other.cancellation_requested),
-          invalid_switch_caught(other.invalid_switch_caught),
-          completed(other.completed),
-          stored_exception(other.stored_exception),
-          counter(other.counter),
-          waiting_tasks_ids(other.waiting_tasks_ids),
-          tls_info(other.tls_info),
-          call_stack(other.call_stack),
-          counter_interrupt(other.counter_interrupt),
-          counter_context_switch(other.counter_context_switch),
-          priority(other.priority),
-          awake_check(other.awake_check),
-          pool_slot(other.pool_slot),
-          created_by_id(other.created_by_id),
-          created_by_is_native(other.created_by_is_native),
-          current_available_quantum_ns(other.current_available_quantum_ns),
-          interrupt_data(other.interrupt_data),
-          on_start_override(other.on_start_override),
-          vtable(other.vtable),
-          init_call_stack(clone_stack_trace(other.init_call_stack)) {}
-
-    raw_task_info::raw_task_info(raw_task_info&& other) noexcept
-        : task_id(other.task_id),
-          status(other.status),
-          is_restartable(other.is_restartable),
-          is_on_scheduler(other.is_on_scheduler),
-          time_end(other.time_end),
-          awaked(other.awaked),
-          pool_assigned(other.pool_assigned),
-          is_sbo(other.is_sbo),
-          spin_lock_locked(other.spin_lock_locked),
-          cancellation_requested(other.cancellation_requested),
-          invalid_switch_caught(other.invalid_switch_caught),
-          completed(other.completed),
-          stored_exception(other.stored_exception),
-          counter(other.counter),
-          waiting_tasks_ids(std::move(other.waiting_tasks_ids)),
-          tls_info(other.tls_info),
-          call_stack(std::move(other.call_stack)),
-          counter_interrupt(other.counter_interrupt),
-          counter_context_switch(other.counter_context_switch),
-          priority(other.priority),
-          awake_check(other.awake_check),
-          pool_slot(other.pool_slot),
-          created_by_id(other.created_by_id),
-          created_by_is_native(other.created_by_is_native),
-          current_available_quantum_ns(other.current_available_quantum_ns),
-          interrupt_data(other.interrupt_data),
-          on_start_override(other.on_start_override),
-          vtable(other.vtable),
-          init_call_stack(other.init_call_stack) {
-        other.init_call_stack = nullptr;
-    }
-
-    raw_task_info& raw_task_info::operator=(const raw_task_info& other) {
-        if (this != &other) {
-            raw_task_info tmp(other);
-            *this = std::move(tmp);
-        }
-        return *this;
-    }
-
-    raw_task_info& raw_task_info::operator=(raw_task_info&& other) noexcept {
-        if (this != &other) {
-            delete init_call_stack;
-            task_id = other.task_id;
-            status = other.status;
-            is_restartable = other.is_restartable;
-            is_on_scheduler = other.is_on_scheduler;
-            time_end = other.time_end;
-            awaked = other.awaked;
-            pool_assigned = other.pool_assigned;
-            is_sbo = other.is_sbo;
-            spin_lock_locked = other.spin_lock_locked;
-            cancellation_requested = other.cancellation_requested;
-            invalid_switch_caught = other.invalid_switch_caught;
-            completed = other.completed;
-            stored_exception = other.stored_exception;
-            counter = other.counter;
-            waiting_tasks_ids = std::move(other.waiting_tasks_ids);
-            tls_info = other.tls_info;
-            call_stack = std::move(other.call_stack);
-            counter_interrupt = other.counter_interrupt;
-            counter_context_switch = other.counter_context_switch;
-            priority = other.priority;
-            awake_check = other.awake_check;
-            pool_slot = other.pool_slot;
-            created_by_id = other.created_by_id;
-            created_by_is_native = other.created_by_is_native;
-            current_available_quantum_ns = other.current_available_quantum_ns;
-            interrupt_data = other.interrupt_data;
-            on_start_override = other.on_start_override;
-            vtable = other.vtable;
-            init_call_stack = other.init_call_stack;
-            other.init_call_stack = nullptr;
-        }
-        return *this;
-    }
-
-    raw_task_info::~raw_task_info() {
-        delete init_call_stack;
-        init_call_stack = nullptr;
-    }
-
-    raw_mutex_info::raw_mutex_info() = default;
-
-    raw_mutex_info::raw_mutex_info(const raw_mutex_info& other)
-        : mutex_id(other.mutex_id),
-          owner_id(other.owner_id),
-          owner_is_native(other.owner_is_native),
-          waiting_tasks_ids(other.waiting_tasks_ids),
-          init_call_stack(clone_stack_trace(other.init_call_stack)),
-          created_by_id(other.created_by_id),
-          created_by_is_native(other.created_by_is_native) {}
-
-    raw_mutex_info::raw_mutex_info(raw_mutex_info&& other) noexcept
-        : mutex_id(other.mutex_id),
-          owner_id(other.owner_id),
-          owner_is_native(other.owner_is_native),
-          waiting_tasks_ids(std::move(other.waiting_tasks_ids)),
-          init_call_stack(other.init_call_stack),
-          created_by_id(other.created_by_id),
-          created_by_is_native(other.created_by_is_native) {
-        other.init_call_stack = nullptr;
-    }
-
-    raw_mutex_info& raw_mutex_info::operator=(const raw_mutex_info& other) {
-        if (this != &other) {
-            raw_mutex_info tmp(other);
-            *this = std::move(tmp);
-        }
-        return *this;
-    }
-
-    raw_mutex_info& raw_mutex_info::operator=(raw_mutex_info&& other) noexcept {
-        if (this != &other) {
-            delete init_call_stack;
-            mutex_id = other.mutex_id;
-            owner_id = other.owner_id;
-            owner_is_native = other.owner_is_native;
-            waiting_tasks_ids = std::move(other.waiting_tasks_ids);
-            init_call_stack = other.init_call_stack;
-            created_by_id = other.created_by_id;
-            created_by_is_native = other.created_by_is_native;
-            other.init_call_stack = nullptr;
-        }
-        return *this;
-    }
-
-    raw_mutex_info::~raw_mutex_info() {
-        delete init_call_stack;
-        init_call_stack = nullptr;
-    }
-
-    raw_recursive_mutex_info::raw_recursive_mutex_info() = default;
-
-    raw_recursive_mutex_info::raw_recursive_mutex_info(const raw_recursive_mutex_info& other)
-        : mutex_id(other.mutex_id),
-          internal_mutex_id(other.internal_mutex_id),
-          recursion_count(other.recursion_count),
-          init_call_stack(clone_stack_trace(other.init_call_stack)),
-          created_by_id(other.created_by_id),
-          created_by_is_native(other.created_by_is_native) {}
-
-    raw_recursive_mutex_info::raw_recursive_mutex_info(raw_recursive_mutex_info&& other) noexcept
-        : mutex_id(other.mutex_id),
-          internal_mutex_id(other.internal_mutex_id),
-          recursion_count(other.recursion_count),
-          init_call_stack(other.init_call_stack),
-          created_by_id(other.created_by_id),
-          created_by_is_native(other.created_by_is_native) {
-        other.init_call_stack = nullptr;
-    }
-
-    raw_recursive_mutex_info& raw_recursive_mutex_info::operator=(const raw_recursive_mutex_info& other) {
-        if (this != &other) {
-            raw_recursive_mutex_info tmp(other);
-            *this = std::move(tmp);
-        }
-        return *this;
-    }
-
-    raw_recursive_mutex_info& raw_recursive_mutex_info::operator=(raw_recursive_mutex_info&& other) noexcept {
-        if (this != &other) {
-            delete init_call_stack;
-            mutex_id = other.mutex_id;
-            internal_mutex_id = other.internal_mutex_id;
-            recursion_count = other.recursion_count;
-            init_call_stack = other.init_call_stack;
-            created_by_id = other.created_by_id;
-            created_by_is_native = other.created_by_is_native;
-            other.init_call_stack = nullptr;
-        }
-        return *this;
-    }
-
-    raw_recursive_mutex_info::~raw_recursive_mutex_info() {
-        delete init_call_stack;
-        init_call_stack = nullptr;
-    }
-
-    raw_rw_mutex_info::raw_rw_mutex_info() = default;
-
-    raw_rw_mutex_info::raw_rw_mutex_info(const raw_rw_mutex_info& other)
-        : mutex_id(other.mutex_id),
-          writer_id(other.writer_id),
-          writer_is_native(other.writer_is_native),
-          reader_tasks_ids(other.reader_tasks_ids),
-          wait_tasks_ids(other.wait_tasks_ids),
-          wait_tasks_keys(other.wait_tasks_keys),
-          init_call_stack(clone_stack_trace(other.init_call_stack)),
-          created_by_id(other.created_by_id),
-          created_by_is_native(other.created_by_is_native) {}
-
-    raw_rw_mutex_info::raw_rw_mutex_info(raw_rw_mutex_info&& other) noexcept
-        : mutex_id(other.mutex_id),
-          writer_id(other.writer_id),
-          writer_is_native(other.writer_is_native),
-          reader_tasks_ids(std::move(other.reader_tasks_ids)),
-          wait_tasks_ids(std::move(other.wait_tasks_ids)),
-          wait_tasks_keys(std::move(other.wait_tasks_keys)),
-          init_call_stack(other.init_call_stack),
-          created_by_id(other.created_by_id),
-          created_by_is_native(other.created_by_is_native) {
-        other.init_call_stack = nullptr;
-    }
-
-    raw_rw_mutex_info& raw_rw_mutex_info::operator=(const raw_rw_mutex_info& other) {
-        if (this != &other) {
-            raw_rw_mutex_info tmp(other);
-            *this = std::move(tmp);
-        }
-        return *this;
-    }
-
-    raw_rw_mutex_info& raw_rw_mutex_info::operator=(raw_rw_mutex_info&& other) noexcept {
-        if (this != &other) {
-            delete init_call_stack;
-            mutex_id = other.mutex_id;
-            writer_id = other.writer_id;
-            writer_is_native = other.writer_is_native;
-            reader_tasks_ids = std::move(other.reader_tasks_ids);
-            wait_tasks_ids = std::move(other.wait_tasks_ids);
-            wait_tasks_keys = std::move(other.wait_tasks_keys);
-            init_call_stack = other.init_call_stack;
-            created_by_id = other.created_by_id;
-            created_by_is_native = other.created_by_is_native;
-            other.init_call_stack = nullptr;
-        }
-        return *this;
-    }
-
-    raw_rw_mutex_info::~raw_rw_mutex_info() {
-        delete init_call_stack;
-        init_call_stack = nullptr;
-    }
-
-    raw_condition_info::raw_condition_info() = default;
-
-    raw_condition_info::raw_condition_info(const raw_condition_info& other)
-        : condition_id(other.condition_id),
-          waiting_tasks_ids(other.waiting_tasks_ids),
-          init_call_stack(clone_stack_trace(other.init_call_stack)),
-          created_by_id(other.created_by_id),
-          created_by_is_native(other.created_by_is_native) {}
-
-    raw_condition_info::raw_condition_info(raw_condition_info&& other) noexcept
-        : condition_id(other.condition_id),
-          waiting_tasks_ids(std::move(other.waiting_tasks_ids)),
-          init_call_stack(other.init_call_stack),
-          created_by_id(other.created_by_id),
-          created_by_is_native(other.created_by_is_native) {
-        other.init_call_stack = nullptr;
-    }
-
-    raw_condition_info& raw_condition_info::operator=(const raw_condition_info& other) {
-        if (this != &other) {
-            raw_condition_info tmp(other);
-            *this = std::move(tmp);
-        }
-        return *this;
-    }
-
-    raw_condition_info& raw_condition_info::operator=(raw_condition_info&& other) noexcept {
-        if (this != &other) {
-            delete init_call_stack;
-            condition_id = other.condition_id;
-            waiting_tasks_ids = std::move(other.waiting_tasks_ids);
-            init_call_stack = other.init_call_stack;
-            created_by_id = other.created_by_id;
-            created_by_is_native = other.created_by_is_native;
-            other.init_call_stack = nullptr;
-        }
-        return *this;
-    }
-
-    raw_condition_info::~raw_condition_info() {
-        delete init_call_stack;
-        init_call_stack = nullptr;
-    }
-
-    raw_semaphore_info::raw_semaphore_info() = default;
-
-    raw_semaphore_info::raw_semaphore_info(const raw_semaphore_info& other)
-        : semaphore_id(other.semaphore_id),
-          waiting_tasks_ids(other.waiting_tasks_ids),
-          allow_threshold(other.allow_threshold),
-          max_threshold(other.max_threshold),
-          init_call_stack(clone_stack_trace(other.init_call_stack)),
-          created_by_id(other.created_by_id),
-          created_by_is_native(other.created_by_is_native) {}
-
-    raw_semaphore_info::raw_semaphore_info(raw_semaphore_info&& other) noexcept
-        : semaphore_id(other.semaphore_id),
-          waiting_tasks_ids(std::move(other.waiting_tasks_ids)),
-          allow_threshold(other.allow_threshold),
-          max_threshold(other.max_threshold),
-          init_call_stack(other.init_call_stack),
-          created_by_id(other.created_by_id),
-          created_by_is_native(other.created_by_is_native) {
-        other.init_call_stack = nullptr;
-    }
-
-    raw_semaphore_info& raw_semaphore_info::operator=(const raw_semaphore_info& other) {
-        if (this != &other) {
-            raw_semaphore_info tmp(other);
-            *this = std::move(tmp);
-        }
-        return *this;
-    }
-
-    raw_semaphore_info& raw_semaphore_info::operator=(raw_semaphore_info&& other) noexcept {
-        if (this != &other) {
-            delete init_call_stack;
-            semaphore_id = other.semaphore_id;
-            waiting_tasks_ids = std::move(other.waiting_tasks_ids);
-            allow_threshold = other.allow_threshold;
-            max_threshold = other.max_threshold;
-            init_call_stack = other.init_call_stack;
-            created_by_id = other.created_by_id;
-            created_by_is_native = other.created_by_is_native;
-            other.init_call_stack = nullptr;
-        }
-        return *this;
-    }
-
-    raw_semaphore_info::~raw_semaphore_info() {
-        delete init_call_stack;
-        init_call_stack = nullptr;
-    }
-
-    raw_limiter_info::raw_limiter_info() = default;
-
-    raw_limiter_info::raw_limiter_info(const raw_limiter_info& other)
-        : limiter_id(other.limiter_id),
-          waiting_tasks_ids(other.waiting_tasks_ids),
-          allow_threshold(other.allow_threshold),
-          max_threshold(other.max_threshold),
-          locked(other.locked),
-          init_call_stack(clone_stack_trace(other.init_call_stack)),
-          created_by_id(other.created_by_id),
-          created_by_is_native(other.created_by_is_native) {}
-
-    raw_limiter_info::raw_limiter_info(raw_limiter_info&& other) noexcept
-        : limiter_id(other.limiter_id),
-          waiting_tasks_ids(std::move(other.waiting_tasks_ids)),
-          allow_threshold(other.allow_threshold),
-          max_threshold(other.max_threshold),
-          locked(other.locked),
-          init_call_stack(other.init_call_stack),
-          created_by_id(other.created_by_id),
-          created_by_is_native(other.created_by_is_native) {
-        other.init_call_stack = nullptr;
-    }
-
-    raw_limiter_info& raw_limiter_info::operator=(const raw_limiter_info& other) {
-        if (this != &other) {
-            raw_limiter_info tmp(other);
-            *this = std::move(tmp);
-        }
-        return *this;
-    }
-
-    raw_limiter_info& raw_limiter_info::operator=(raw_limiter_info&& other) noexcept {
-        if (this != &other) {
-            delete init_call_stack;
-            limiter_id = other.limiter_id;
-            waiting_tasks_ids = std::move(other.waiting_tasks_ids);
-            allow_threshold = other.allow_threshold;
-            max_threshold = other.max_threshold;
-            locked = other.locked;
-            init_call_stack = other.init_call_stack;
-            created_by_id = other.created_by_id;
-            created_by_is_native = other.created_by_is_native;
-            other.init_call_stack = nullptr;
-        }
-        return *this;
-    }
-
-    raw_limiter_info::~raw_limiter_info() {
-        delete init_call_stack;
-        init_call_stack = nullptr;
-    }
-
-    raw_queue_info::raw_queue_info() = default;
-
-    raw_queue_info::raw_queue_info(const raw_queue_info& other)
-        : queue_id(other.queue_id),
-          internal_condition_id(other.internal_condition_id),
-          waiting_tasks_ids(other.waiting_tasks_ids),
-          current_in_run(other.current_in_run),
-          max_on_execution(other.max_on_execution),
-          enabled(other.enabled),
-          init_call_stack(clone_stack_trace(other.init_call_stack)),
-          created_by_id(other.created_by_id),
-          created_by_is_native(other.created_by_is_native) {}
-
-    raw_queue_info::raw_queue_info(raw_queue_info&& other) noexcept
-        : queue_id(other.queue_id),
-          internal_condition_id(other.internal_condition_id),
-          waiting_tasks_ids(std::move(other.waiting_tasks_ids)),
-          current_in_run(other.current_in_run),
-          max_on_execution(other.max_on_execution),
-          enabled(other.enabled),
-          init_call_stack(other.init_call_stack),
-          created_by_id(other.created_by_id),
-          created_by_is_native(other.created_by_is_native) {
-        other.init_call_stack = nullptr;
-    }
-
-    raw_queue_info& raw_queue_info::operator=(const raw_queue_info& other) {
-        if (this != &other) {
-            raw_queue_info tmp(other);
-            *this = std::move(tmp);
-        }
-        return *this;
-    }
-
-    raw_queue_info& raw_queue_info::operator=(raw_queue_info&& other) noexcept {
-        if (this != &other) {
-            delete init_call_stack;
-            queue_id = other.queue_id;
-            internal_condition_id = other.internal_condition_id;
-            waiting_tasks_ids = std::move(other.waiting_tasks_ids);
-            current_in_run = other.current_in_run;
-            max_on_execution = other.max_on_execution;
-            enabled = other.enabled;
-            init_call_stack = other.init_call_stack;
-            created_by_id = other.created_by_id;
-            created_by_is_native = other.created_by_is_native;
-            other.init_call_stack = nullptr;
-        }
-        return *this;
-    }
-
-    raw_queue_info::~raw_queue_info() {
-        delete init_call_stack;
-        init_call_stack = nullptr;
-    }
-
-    raw_deadline_timer_info::raw_deadline_timer_info() = default;
-
-    raw_deadline_timer_info::raw_deadline_timer_info(const raw_deadline_timer_info& other)
-        : timer_id(other.timer_id),
-          internal_mutex_id(other.internal_mutex_id),
-          timestamp(other.timestamp),
-          canceled_tasks(other.canceled_tasks),
-          scheduled_tasks(other.scheduled_tasks),
-          shutdown(other.shutdown),
-          init_call_stack(clone_stack_trace(other.init_call_stack)),
-          created_by_id(other.created_by_id),
-          created_by_is_native(other.created_by_is_native) {}
-
-    raw_deadline_timer_info::raw_deadline_timer_info(raw_deadline_timer_info&& other) noexcept
-        : timer_id(other.timer_id),
-          internal_mutex_id(other.internal_mutex_id),
-          timestamp(other.timestamp),
-          canceled_tasks(std::move(other.canceled_tasks)),
-          scheduled_tasks(std::move(other.scheduled_tasks)),
-          shutdown(other.shutdown),
-          init_call_stack(other.init_call_stack),
-          created_by_id(other.created_by_id),
-          created_by_is_native(other.created_by_is_native) {
-        other.init_call_stack = nullptr;
-    }
-
-    raw_deadline_timer_info& raw_deadline_timer_info::operator=(const raw_deadline_timer_info& other) {
-        if (this != &other) {
-            raw_deadline_timer_info tmp(other);
-            *this = std::move(tmp);
-        }
-        return *this;
-    }
-
-    raw_deadline_timer_info& raw_deadline_timer_info::operator=(raw_deadline_timer_info&& other) noexcept {
-        if (this != &other) {
-            delete init_call_stack;
-            timer_id = other.timer_id;
-            internal_mutex_id = other.internal_mutex_id;
-            timestamp = other.timestamp;
-            canceled_tasks = std::move(other.canceled_tasks);
-            scheduled_tasks = std::move(other.scheduled_tasks);
-            shutdown = other.shutdown;
-            init_call_stack = other.init_call_stack;
-            created_by_id = other.created_by_id;
-            created_by_is_native = other.created_by_is_native;
-            other.init_call_stack = nullptr;
-        }
-        return *this;
-    }
-
-    raw_deadline_timer_info::~raw_deadline_timer_info() {
-        delete init_call_stack;
-        init_call_stack = nullptr;
-    }
-
     namespace {
         void dump_stack_(file::task_fstream& ii, raw_stack_trace& trace, size_t t_count) {
             std::string space(t_count, '\t');
-            ii << space << "Trace: " << std::endl;
+            ii << space << "Trace: " << '\n';
             space += '\t';
             for (auto& it : trace.entries)
-                ii << space << it.symbol() << ':' << it.line() << '.' << it.column() << (it.is_inline() ? " (inline)" : "") << std::endl;
+                ii << space << it.symbol() << ':' << it.line() << '.' << it.column() << (it.is_inline() ? " (inline)" : "") << '\n';
         }
 
         void dump_await_(file::task_fstream& ii, array<awake_item>& items, size_t t_count) {
             std::string space(t_count, '\t');
-            ii << space << "Await items: " << std::endl;
+            ii << space << "Await items: " << '\n';
             space += '\t';
             for (auto& it : items)
                 if (it.native_awake)
-                    ii << space << "native thread" << std::endl;
+                    ii << space << "native thread" << '\n';
                 else
-                    ii << space << "id-" << it.id << ", awake_check-" << it.awake_check << std::endl;
+                    ii << space << "id-" << it.id << ", awake_check-" << it.awake_check << '\n';
         }
 
         void dump_rw_await_(file::task_fstream& ii, array<awake_item>& items, array<uint8_t>& keys, size_t t_count) {
             std::string space(t_count, '\t');
-            ii << space << "Await items: " << std::endl;
+            ii << space << "Await items: " << '\n';
             space += '\t';
             auto key_it = keys.begin();
             auto key_end = keys.end();
@@ -1309,16 +775,16 @@ namespace fast_task::debug {
                 if (key_it != key_end)
                     ++key_it;
                 if (it.native_awake)
-                    ii << space << role << " (native thread)" << std::endl;
+                    ii << space << role << " (native thread)" << '\n';
                 else
-                    ii << space << role << ", id-" << it.id << ", awake_check-" << it.awake_check << std::endl;
+                    ii << space << role << ", id-" << it.id << ", awake_check-" << it.awake_check << '\n';
             }
         }
 
         void dump_task_ids_(file::task_fstream& ii, array<uintptr_t>& items, size_t t_count) {
             std::string space(t_count + 1, '\t');
             for (auto& id : items)
-                ii << space << id << std::endl;
+                ii << space << id << '\n';
         }
     } // namespace
 
@@ -1326,172 +792,174 @@ namespace fast_task::debug {
         auto dump = dump_program_state();
         file::task_fstream ii(path, std::ios_base::trunc | std::ios_base::out);
 
-        ii << "Program dump: " << std::endl;
-        ii << "\tStart: " << std::chrono::system_clock::time_point(std::chrono::system_clock::duration(dump.start_timestamp)) << std::endl;
-        ii << "\tEnd: " << std::chrono::system_clock::time_point(std::chrono::system_clock::duration(dump.end_timestamp)) << std::endl;
+        ii << "Program dump: " << '\n';
+        ii << "\tStart: " << std::chrono::system_clock::time_point(std::chrono::system_clock::duration(dump.start_timestamp)) << '\n';
+        ii << "\tEnd: " << std::chrono::system_clock::time_point(std::chrono::system_clock::duration(dump.end_timestamp)) << '\n';
         for (auto& it : dump.condition_variables) {
-            ii << "\tCondition variable: " << it.condition_id << std::endl;
-            ii << "\t\tCreated by: " << it.created_by_id << (it.created_by_is_native ? " thread" : " task") << std::endl;
+            ii << "\tCondition variable: " << it.condition_id << '\n';
+            ii << "\t\tCreated by: " << it.created_by_id << (it.created_by_is_native ? " thread" : " task") << '\n';
             if (it.init_call_stack)
                 dump_stack_(ii, *it.init_call_stack, 2);
             dump_await_(ii, it.waiting_tasks_ids, 2);
         }
         for (auto& it : dump.deadlines) {
-            ii << "\tDeadline: " << it.timer_id << std::endl;
-            ii << "\t\tCreated by: " << it.created_by_id << (it.created_by_is_native ? " thread" : " task") << std::endl;
+            ii << "\tDeadline: " << it.timer_id << '\n';
+            ii << "\t\tCreated by: " << it.created_by_id << (it.created_by_is_native ? " thread" : " task") << '\n';
             if (it.init_call_stack)
                 dump_stack_(ii, *it.init_call_stack, 2);
-            ii << "\t\tScheduled tasks: " << std::endl;
+            ii << "\t\tScheduled tasks: " << '\n';
             dump_task_ids_(ii, it.scheduled_tasks, 2);
-            ii << "\t\tCanceled tasks: " << std::endl;
+            ii << "\t\tCanceled tasks: " << '\n';
             dump_task_ids_(ii, it.canceled_tasks, 2);
-            ii << "\t\tInternal mutex: " << it.internal_mutex_id << std::endl;
-            ii << "\t\tShutdown: " << it.shutdown << std::endl;
-            ii << "\t\tTimeout: " << std::chrono::system_clock::time_point(std::chrono::system_clock::duration(it.timestamp)) << std::endl;
+            ii << "\t\tInternal mutex: " << it.internal_mutex_id << '\n';
+            ii << "\t\tShutdown: " << it.shutdown << '\n';
+            ii << "\t\tTimeout: " << std::chrono::system_clock::time_point(std::chrono::system_clock::duration(it.timestamp)) << '\n';
         }
         for (auto& it : dump.limiters) {
-            ii << "\tLimiter: " << it.limiter_id << std::endl;
-            ii << "\t\tCreated by: " << it.created_by_id << (it.created_by_is_native ? " thread" : " task") << std::endl;
+            ii << "\tLimiter: " << it.limiter_id << '\n';
+            ii << "\t\tCreated by: " << it.created_by_id << (it.created_by_is_native ? " thread" : " task") << '\n';
             if (it.init_call_stack)
                 dump_stack_(ii, *it.init_call_stack, 2);
             dump_await_(ii, it.waiting_tasks_ids, 2);
-            ii << "\t\tAllow threshold: " << it.allow_threshold << std::endl;
-            ii << "\t\tMax threshold: " << it.max_threshold << std::endl;
-            ii << "\t\tIs locked: " << it.locked << std::endl;
+            ii << "\t\tAllow threshold: " << it.allow_threshold << '\n';
+            ii << "\t\tMax threshold: " << it.max_threshold << '\n';
+            ii << "\t\tIs locked: " << it.locked << '\n';
         }
         for (auto& it : dump.mutexes) {
-            ii << "\tMutex: " << it.mutex_id << std::endl;
-            ii << "\t\tCreated by: " << it.created_by_id << (it.created_by_is_native ? " thread" : " task") << std::endl;
+            ii << "\tMutex: " << it.mutex_id << '\n';
+            ii << "\t\tCreated by: " << it.created_by_id << (it.created_by_is_native ? " thread" : " task") << '\n';
             if (it.init_call_stack)
                 dump_stack_(ii, *it.init_call_stack, 2);
             dump_await_(ii, it.waiting_tasks_ids, 2);
-            ii << "\t\tOwner: " << (it.owner_id != FT_DEBUG_OPTIONAL ? std::to_string(it.owner_id) : "none") << std::endl;
+            ii << "\t\tOwner: " << (it.owner_id != FT_DEBUG_OPTIONAL ? std::to_string(it.owner_id) : "none");
             if (it.owner_id != FT_DEBUG_OPTIONAL)
-                ii << (it.owner_is_native ? " thread" : " task") << std::endl;
+                ii << (it.owner_is_native ? " thread" : " task");
+            ii << '\n';
         }
         for (auto& it : dump.queues) {
-            ii << "\tQueue " << it.queue_id << std::endl;
-            ii << "\t\tCreated by: " << it.created_by_id << (it.created_by_is_native ? " thread" : " task") << std::endl;
+            ii << "\tQueue " << it.queue_id << '\n';
+            ii << "\t\tCreated by: " << it.created_by_id << (it.created_by_is_native ? " thread" : " task") << '\n';
             if (it.init_call_stack)
                 dump_stack_(ii, *it.init_call_stack, 2);
-            ii << "\t\tInternal condition variable: " << it.internal_condition_id << std::endl;
-            ii << "\t\tMax on execution: " << it.max_on_execution << std::endl;
-            ii << "\t\tCurrent in run: " << it.current_in_run << std::endl;
-            ii << "\t\tIs enabled: " << it.enabled << std::endl;
-            ii << "\t\tWaiting tasks: " << std::endl;
+            ii << "\t\tInternal condition variable: " << it.internal_condition_id << '\n';
+            ii << "\t\tMax on execution: " << it.max_on_execution << '\n';
+            ii << "\t\tCurrent in run: " << it.current_in_run << '\n';
+            ii << "\t\tIs enabled: " << it.enabled << '\n';
+            ii << "\t\tWaiting tasks: " << '\n';
             dump_task_ids_(ii, it.waiting_tasks_ids, 2);
         }
         for (auto& it : dump.rec_mutexes) {
-            ii << "\tRecursive mutex: " << it.mutex_id << std::endl;
-            ii << "\t\tCreated by: " << it.created_by_id << (it.created_by_is_native ? " thread" : " task") << std::endl;
+            ii << "\tRecursive mutex: " << it.mutex_id << '\n';
+            ii << "\t\tCreated by: " << it.created_by_id << (it.created_by_is_native ? " thread" : " task") << '\n';
             if (it.init_call_stack)
                 dump_stack_(ii, *it.init_call_stack, 2);
-            ii << "\t\tInternal mutex: " << it.internal_mutex_id << std::endl;
-            ii << "\t\tRecursion count: " << it.recursion_count << std::endl;
+            ii << "\t\tInternal mutex: " << it.internal_mutex_id << '\n';
+            ii << "\t\tRecursion count: " << it.recursion_count << '\n';
         }
         for (auto& it : dump.rw_mutexes) {
-            ii << "\tRW Mutex: " << it.mutex_id << std::endl;
-            ii << "\t\tCreated by: " << it.created_by_id << (it.created_by_is_native ? " thread" : " task") << std::endl;
+            ii << "\tRW Mutex: " << it.mutex_id << '\n';
+            ii << "\t\tCreated by: " << it.created_by_id << (it.created_by_is_native ? " thread" : " task") << '\n';
             if (it.init_call_stack)
                 dump_stack_(ii, *it.init_call_stack, 2);
             ii << "\t\tWriter: " << (it.writer_id != FT_DEBUG_OPTIONAL ? std::to_string(it.writer_id) : "none");
             if (it.writer_id != FT_DEBUG_OPTIONAL)
-                ii << (it.writer_is_native ? " thread" : " task") << std::endl;
-            ii << "\t\tReader tasks: " << std::endl;
+                ii << (it.writer_is_native ? " thread" : " task");
+            ii << '\n';
+            ii << "\t\tReader tasks: " << '\n';
             dump_task_ids_(ii, it.reader_tasks_ids, 2);
             dump_rw_await_(ii, it.wait_tasks_ids, it.wait_tasks_keys, 2);
         }
         for (auto& it : dump.semaphores) {
-            ii << "\tSemaphore: " << it.semaphore_id << std::endl;
-            ii << "\t\tCreated by: " << it.created_by_id << (it.created_by_is_native ? " thread" : " task") << std::endl;
+            ii << "\tSemaphore: " << it.semaphore_id << '\n';
+            ii << "\t\tCreated by: " << it.created_by_id << (it.created_by_is_native ? " thread" : " task") << '\n';
             if (it.init_call_stack)
                 dump_stack_(ii, *it.init_call_stack, 2);
             dump_await_(ii, it.waiting_tasks_ids, 2);
-            ii << "\t\tAllow threshold: " << it.allow_threshold << std::endl;
-            ii << "\t\tMax threshold: " << it.max_threshold << std::endl;
+            ii << "\t\tAllow threshold: " << it.allow_threshold << '\n';
+            ii << "\t\tMax threshold: " << it.max_threshold << '\n';
         }
         [[maybe_unused]] auto hi_current = fast_task::clock::now();
         for (auto& it : dump.tasks) {
-            ii << "\tTask: " << it.task_id << std::endl;
-            ii << "\t\tCreated by: " << it.created_by_id << (it.created_by_is_native ? " thread" : " task") << std::endl;
+            ii << "\tTask: " << it.task_id << '\n';
+            ii << "\t\tCreated by: " << it.created_by_id << (it.created_by_is_native ? " thread" : " task") << '\n';
             if (it.init_call_stack)
                 dump_stack_(ii, *it.init_call_stack, 2);
 
-            ii << "\t\tCall stack" << std::endl;
+            ii << "\t\tCall stack" << '\n';
             dump_stack_(ii, it.call_stack, 2);
             switch (it.status) {
             case raw_task_info::status_e::created:
-                ii << "\t\tStatus: created" << std::endl;
+                ii << "\t\tStatus: created" << '\n';
                 break;
             case raw_task_info::status_e::scheduled:
-                ii << "\t\tStatus: scheduled" << std::endl;
+                ii << "\t\tStatus: scheduled" << '\n';
                 break;
             case raw_task_info::status_e::running:
-                ii << "\t\tStatus: running" << std::endl;
+                ii << "\t\tStatus: running" << '\n';
                 break;
             case raw_task_info::status_e::suspending:
-                ii << "\t\tStatus: suspending" << std::endl;
+                ii << "\t\tStatus: suspending" << '\n';
                 break;
             case raw_task_info::status_e::suspended:
-                ii << "\t\tStatus: suspended" << std::endl;
+                ii << "\t\tStatus: suspended" << '\n';
                 break;
             case raw_task_info::status_e::ended:
-                ii << "\t\tStatus: ended" << std::endl;
+                ii << "\t\tStatus: ended" << '\n';
                 break;
             default:
-                ii << "\t\tStatus: ???" << std::endl;
+                ii << "\t\tStatus: ???" << '\n';
                 break;
             }
-            ii << "\t\tFLAGS:" << std::endl;
-            ii << "\t\t\tRestartable: " << it.is_restartable << std::endl;
-            ii << "\t\t\tUse scheduler stack: " << it.is_on_scheduler << std::endl;
-            ii << "\t\t\tTime end Flag: " << it.time_end << std::endl;
-            ii << "\t\t\tAwaked: " << it.awaked << std::endl;
-            ii << "\t\t\tPool assigned: " << it.pool_assigned << std::endl;
-            ii << "\t\t\tUsed SBO: " << it.is_sbo << std::endl;
-            ii << "\t\t\tTask locked: " << it.spin_lock_locked << std::endl;
-            ii << "\t\t\tCancel requested: " << it.cancellation_requested << std::endl;
-            ii << "\t\t\tInvalid switch caught: " << it.invalid_switch_caught << std::endl;
-            ii << "\t\t\tIs completed: " << it.completed << std::endl;
-            ii << "\t\t\tException is stored: " << it.stored_exception << std::endl;
+            ii << "\t\tFLAGS:" << '\n';
+            ii << "\t\t\tRestartable: " << it.is_restartable << '\n';
+            ii << "\t\t\tUse scheduler stack: " << it.is_on_scheduler << '\n';
+            ii << "\t\t\tTime end Flag: " << it.time_end << '\n';
+            ii << "\t\t\tAwaked: " << it.awaked << '\n';
+            ii << "\t\t\tPool assigned: " << it.pool_assigned << '\n';
+            ii << "\t\t\tUsed SBO: " << it.is_sbo << '\n';
+            ii << "\t\t\tTask locked: " << it.spin_lock_locked << '\n';
+            ii << "\t\t\tCancel requested: " << it.cancellation_requested << '\n';
+            ii << "\t\t\tInvalid switch caught: " << it.invalid_switch_caught << '\n';
+            ii << "\t\t\tIs completed: " << it.completed << '\n';
+            ii << "\t\t\tException is stored: " << it.stored_exception << '\n';
             dump_await_(ii, it.waiting_tasks_ids, 2);
 
-            ii << "\t\tTLS: unsupported" << std::endl;
-            ii << "\t\tUsage counter: " << it.counter << std::endl;
+            ii << "\t\tTLS: unsupported" << '\n';
+            ii << "\t\tUsage counter: " << it.counter << '\n';
 
             switch (it.priority) {
             case task_priority::background:
-                ii << "\t\tPriority: background" << std::endl;
+                ii << "\t\tPriority: background" << '\n';
                 break;
             case task_priority::low:
-                ii << "\t\tPriority: low" << std::endl;
+                ii << "\t\tPriority: low" << '\n';
                 break;
             case task_priority::lower:
-                ii << "\t\tPriority: lower" << std::endl;
+                ii << "\t\tPriority: lower" << '\n';
                 break;
             case task_priority::normal:
-                ii << "\t\tPriority: normal" << std::endl;
+                ii << "\t\tPriority: normal" << '\n';
                 break;
             case task_priority::higher:
-                ii << "\t\tPriority: higher" << std::endl;
+                ii << "\t\tPriority: higher" << '\n';
                 break;
             case task_priority::high:
-                ii << "\t\tPriority: high" << std::endl;
+                ii << "\t\tPriority: high" << '\n';
                 break;
             case task_priority::semi_realtime:
-                ii << "\t\tPriority: semi realtime" << std::endl;
+                ii << "\t\tPriority: semi realtime" << '\n';
                 break;
             default:
-                ii << "\t\tPriority: ???" << std::endl;
+                ii << "\t\tPriority: ???" << '\n';
                 break;
             }
-            ii << "\t\tCounter interrupt: " << it.counter_interrupt << std::endl;
-            ii << "\t\tCounter context switch: " << it.counter_context_switch << std::endl;
-            ii << "\t\tAwake check: " << it.awake_check << std::endl;
-            ii << "\t\tPool slot: " << static_cast<unsigned>(it.pool_slot) << std::endl;
-            ii << "\t\tPreempt available quantum ns: " << it.current_available_quantum_ns << std::endl;
-            ii << "\t\tInterrupt data: " << it.interrupt_data << std::endl;
-            ii << "\t\tStart overridden: " << (it.on_start_override ? "true" : "false") << std::endl;
+            ii << "\t\tCounter interrupt: " << it.counter_interrupt << '\n';
+            ii << "\t\tCounter context switch: " << it.counter_context_switch << '\n';
+            ii << "\t\tAwake check: " << it.awake_check << '\n';
+            ii << "\t\tPool slot: " << static_cast<unsigned>(it.pool_slot) << '\n';
+            ii << "\t\tPreempt available quantum ns: " << it.current_available_quantum_ns << '\n';
+            ii << "\t\tInterrupt data: " << it.interrupt_data << '\n';
+            ii << "\t\tStart overridden: " << (it.on_start_override ? "true" : "false") << '\n';
             //TODO SHOW VTABLE
         }
     }

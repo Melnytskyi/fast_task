@@ -5,6 +5,7 @@
 // http://www.boost.org/LICENSE_1_0.txt)
 
 #include <fast_task/file.hpp>
+#include <fast_task/file/stream.hpp>
 #include <helpers.hpp>
 
 #include <filesystem>

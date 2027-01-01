@@ -170,23 +170,20 @@ namespace fast_task::file {
         finish(ntstatus_to_io_error(st));
     }
 
-    bool file_enter_state::start(const task& t) {
+    bool file_enter_state::start(const task& t, fast_task::time_point dl) {
         if (buffer_size == 0) {
-            clear_next_io_deadline();
             error = io_errors::no_error;
             if (out_bytes)
                 *out_bytes = 0;
             return true;
         }
         if (pending_state && !pending_state->begin_op()) {
-            clear_next_io_deadline();
             error = io_errors::operation_canceled;
             if (out_bytes)
                 *out_bytes = 0;
             return true;
         }
         if (pending_state && !io::ensure_handle_registered(handle, pending_state, pending_state->iocp_epoch)) {
-            clear_next_io_deadline();
             pending_state->end_op();
             error = io_errors::operation_canceled;
             if (out_bytes)
@@ -197,7 +194,6 @@ namespace fast_task::file {
         has_pending_op = (pending_state != nullptr);
         awaiting_task = t;
         in_flight.store(true, std::memory_order_release);
-        const auto dl = consume_next_io_deadline();
         if (dl != fast_task::time_point::max()) {
             awaiter_deadline = io_deadline_node::arm_at(dl, this, &cancel_file_op_win);
             if (awaiter_deadline == io_deadline_node::already_expired_sentinel()) {
@@ -276,20 +272,20 @@ namespace fast_task::file {
     static_assert(alignof(file_enter_state) <= alignof(opaque_file_state), "file_enter_state alignment exceeds opaque_file_state");
 
     io_errors opaque_file_state::get_error() const noexcept {
-        if (state_kind == 0)
+        if (!destruct)
             return io_errors::no_error;
         return std::launder(reinterpret_cast<const file_enter_state*>(data))->error;
     }
 
     uint32_t opaque_file_state::get_bytes() const noexcept {
-        if (state_kind == 0)
+        if (!destruct)
             return 0;
         return std::launder(reinterpret_cast<const file_enter_state*>(data))->fullifed_bytes;
     }
 
     namespace detail {
         bool file_state_timed_out(const opaque_file_state& state) noexcept {
-            if (state.state_kind != 1)
+            if (!state.destruct)
                 return false;
             return std::launder(reinterpret_cast<const file_enter_state*>(state.data))->awaiter_timed_out;
         }

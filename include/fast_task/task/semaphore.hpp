@@ -120,6 +120,9 @@ namespace fast_task {
 
         void unchecked_unlock();
         void check_deadlock(size_t lock_id);
+        bool try_record_holder(size_t tid);
+        void prepare_enter_wait(const task& t);
+        static bool enter_lock_cb(void* addr, const task& t, futex::node_data, void* user_data) noexcept;
         static ptrdiff_t state_to_limiter_offset(const limiter* self = nullptr) noexcept;
         static limiter* from_state_addr(void* addr) noexcept;
         static void rollback_unlock(void* state_addr, size_t task_id) noexcept;

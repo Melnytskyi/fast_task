@@ -278,18 +278,38 @@ namespace fast_task::c_api_detail {
     }
 
     template <typename WrapT>
-    std::unique_ptr<fast_task::task_vtable> make_wrapped_cpp_vtable(const ft_task_vtable_t* vtable) {
-        auto cpp_vt = std::make_unique<fast_task::task_vtable>();
-        cpp_vt->on_await = vtable->on_await ? &c_vtable_on_await_thunk<WrapT> : nullptr;
-        cpp_vt->on_cancel = vtable->on_cancel ? &c_vtable_on_cancel_thunk<WrapT> : nullptr;
-        cpp_vt->on_start = vtable->on_start ? &c_vtable_on_start_thunk<WrapT> : nullptr;
-        cpp_vt->on_exception = &c_vtable_on_exception_thunk<WrapT>;
+    constexpr fast_task::task_vtable make_static_c_vtable(uint8_t mask) noexcept {
+        fast_task::task_vtable vt{};
+        vt.on_await = (mask & 1u) ? &c_vtable_on_await_thunk<WrapT> : nullptr;
+        vt.on_cancel = (mask & 2u) ? &c_vtable_on_cancel_thunk<WrapT> : nullptr;
+        vt.on_start = (mask & 4u) ? &c_vtable_on_start_thunk<WrapT> : nullptr;
+        vt.on_exception = (mask & 8u) ? &c_vtable_on_exception_thunk<WrapT> : nullptr;
         if constexpr (std::is_same_v<WrapT, c_vtable_wrap_sbo>)
-            cpp_vt->on_destruct = &c_vtable_sbo_destruct_thunk;
+            vt.on_destruct = &c_vtable_sbo_destruct_thunk;
         else
-            cpp_vt->on_destruct = &c_vtable_heap_destruct_thunk;
-        cpp_vt->heap_allocated = false;
-        return cpp_vt;
+            vt.on_destruct = &c_vtable_heap_destruct_thunk;
+        vt.heap_allocated = false;
+        return vt;
+    }
+
+    template <typename WrapT>
+    const fast_task::task_vtable* select_static_c_vtable(const ft_task_vtable_t* vtable) noexcept {
+        static constexpr fast_task::task_vtable table[16] = {
+            make_static_c_vtable<WrapT>(0),  make_static_c_vtable<WrapT>(1),
+            make_static_c_vtable<WrapT>(2),  make_static_c_vtable<WrapT>(3),
+            make_static_c_vtable<WrapT>(4),  make_static_c_vtable<WrapT>(5),
+            make_static_c_vtable<WrapT>(6),  make_static_c_vtable<WrapT>(7),
+            make_static_c_vtable<WrapT>(8),  make_static_c_vtable<WrapT>(9),
+            make_static_c_vtable<WrapT>(10), make_static_c_vtable<WrapT>(11),
+            make_static_c_vtable<WrapT>(12), make_static_c_vtable<WrapT>(13),
+            make_static_c_vtable<WrapT>(14), make_static_c_vtable<WrapT>(15),
+        };
+        const uint8_t mask =
+            (vtable->on_await ? 1u : 0u) |
+            (vtable->on_cancel ? 2u : 0u) |
+            (vtable->on_start ? 4u : 0u) |
+            (vtable->on_exception ? 8u : 0u);
+        return &table[mask];
     }
 
     fast_task::task make_c_task_impl(
@@ -466,25 +486,13 @@ ft_task_t* ft_task_create_empty(bool is_on_scheduler) {
 }
 
 ft_task_t* ft_task_create_with_vtable(const ft_task_vtable_t* vtable, void* state, bool is_restartable, bool is_on_scheduler) {
-    if (!vtable)
+    if (!vtable) {
+        set_last_error("Invalid vtable");
         return nullptr;
+    }
     try {
-        if (vtable->on_exception) {
-            auto cpp_vt = make_wrapped_cpp_vtable<c_vtable_wrap_sbo>(vtable);
-            auto [t, _] = fast_task::task::create_inplace<c_vtable_wrap_sbo>(cpp_vt.get(), is_restartable, is_on_scheduler, state, *vtable);
-            cpp_vt->heap_allocated = true;
-            cpp_vt.release();
-            return new ft_task{std::move(t)};
-        }
-        auto cpp_vt = std::make_unique<fast_task::task_vtable>();
-        cpp_vt->on_await = vtable->on_await;
-        cpp_vt->on_cancel = vtable->on_cancel;
-        cpp_vt->on_start = vtable->on_start;
-        cpp_vt->on_destruct = vtable->on_destruct;
-        cpp_vt->heap_allocated = false;
-        fast_task::task t(state, cpp_vt.get(), is_restartable, is_on_scheduler);
-        cpp_vt->heap_allocated = true;
-        cpp_vt.release();
+        const auto* cpp_vt = select_static_c_vtable<c_vtable_wrap_sbo>(vtable);
+        auto [t, _] = fast_task::task::create_inplace<c_vtable_wrap_sbo>(cpp_vt, is_restartable, is_on_scheduler, state, *vtable);
         return new ft_task{std::move(t)};
     } catch (...) {
         (void)translate_exception();
@@ -500,42 +508,21 @@ ft_task_t* ft_task_create_inplace(
     bool is_on_scheduler,
     void** out_state_ptr
 ) {
-    if (!vtable || state_size > FT_TASK_SBO_SIZE) {
-        set_last_error(!vtable ? "Invalid vtable" : "Inplace task state exceeds FT_TASK_SBO_SIZE");
+    if (!vtable || state_size > FT_TASK_SBO_SIZE || (!initial_state && state_size > 0)) {
+        set_last_error(!vtable ? "Invalid vtable" : (!initial_state && state_size > 0 ? "initial_state is NULL with non-zero state_size" : "Inplace task state exceeds FT_TASK_SBO_SIZE"));
         return nullptr;
     }
     try {
-        if (vtable->on_exception) {
-            auto cpp_vt = make_wrapped_cpp_vtable<c_vtable_inplace_heap>(vtable);
-            auto wrap = std::make_unique<c_vtable_inplace_heap>();
-            wrap->c_vt = *vtable;
-            if (initial_state && state_size > 0)
-                std::memcpy(wrap->bytes, initial_state, state_size);
-            void* raw_state = wrap->bytes;
-            fast_task::task t(wrap.get(), cpp_vt.get(), is_restartable, is_on_scheduler);
-            wrap.release();
-            cpp_vt->heap_allocated = true;
-            cpp_vt.release();
-            if (out_state_ptr)
-                *out_state_ptr = raw_state;
-            return new ft_task{std::move(t)};
-        }
-        struct raw_sbo_buf {
-            alignas(std::max_align_t) unsigned char bytes[FT_TASK_SBO_SIZE];
-        };
-        auto cpp_vt = std::make_unique<fast_task::task_vtable>();
-        cpp_vt->on_await = vtable->on_await;
-        cpp_vt->on_cancel = vtable->on_cancel;
-        cpp_vt->on_start = vtable->on_start;
-        cpp_vt->on_destruct = vtable->on_destruct;
-        cpp_vt->heap_allocated = false;
-        auto [t, ptr] = fast_task::task::create_inplace<raw_sbo_buf>(cpp_vt.get(), is_restartable, is_on_scheduler);
-        cpp_vt->heap_allocated = true;
-        cpp_vt.release();
+        const auto* cpp_vt = select_static_c_vtable<c_vtable_inplace_heap>(vtable);
+        auto wrap = std::make_unique<c_vtable_inplace_heap>();
+        wrap->c_vt = *vtable;
         if (initial_state && state_size > 0)
-            std::memcpy(ptr->bytes, initial_state, state_size);
+            std::memcpy(wrap->bytes, initial_state, state_size);
+        void* raw_state = wrap->bytes;
+        fast_task::task t(wrap.get(), cpp_vt, is_restartable, is_on_scheduler);
+        wrap.release();
         if (out_state_ptr)
-            *out_state_ptr = ptr->bytes;
+            *out_state_ptr = raw_state;
         return new ft_task{std::move(t)};
     } catch (...) {
         (void)translate_exception();
@@ -987,7 +974,12 @@ ft_worker_context_t* ft_worker_context_create(const ft_worker_context_options_t*
     try {
         fast_task::scheduler::worker_context_options opts{};
         if (options) {
-            opts.policy = static_cast<fast_task::scheduler::preemption_policy>(options->policy);
+            const int raw_policy = static_cast<int>(options->policy);
+            if (raw_policy < static_cast<int>(FT_PREEMPT_ALLOW) || raw_policy > static_cast<int>(FT_PREEMPT_COOPERATIVE_ONLY)) {
+                set_last_error("Invalid preemption_policy");
+                return nullptr;
+            }
+            opts.policy = static_cast<fast_task::scheduler::preemption_policy>(raw_policy);
             opts.allow_driver_polling = options->allow_driver_polling;
             opts.prevent_thread_naming = options->prevent_thread_naming;
         }
@@ -1193,7 +1185,8 @@ void ft_runtime_stats_free(ft_runtime_stats_t* stats) {
     X(submit_batch_size)             \
     X(adaptive_ring_sizing)          \
     X(enable_sqpoll)                 \
-    X(sqpoll_idle_ms)
+    X(sqpoll_idle_ms)                \
+    X(park_spin_iters)
 
 #define FT_IO_EPOLL_SCALAR_FIELDS(X) \
     X(poller_threads)                \
@@ -1240,9 +1233,16 @@ void ft_io_iocp_config_init(ft_io_iocp_config_t* cfg) {
 
 ft_io_configure_result_t ft_scheduler_io_configure_uring(const ft_io_uring_config_t* cfg) {
     if (!cfg) return FT_IO_CONFIG_INVALID_CONFIG;
+    const int raw_mode = static_cast<int>(cfg->mode);
+    const int raw_poll = static_cast<int>(cfg->polling);
+    if (raw_mode < static_cast<int>(FT_IO_URING_PER_WORKER_WITH_SHARED_FALLBACK) ||
+        raw_mode > static_cast<int>(FT_IO_URING_SHARED_ONLY) ||
+        raw_poll < static_cast<int>(FT_IO_POLLING_WORKERS) ||
+        raw_poll > static_cast<int>(FT_IO_POLLING_DEDICATED_THREADS))
+        return FT_IO_CONFIG_INVALID_CONFIG;
     fast_task::scheduler::io::backend::io_uring cpp{};
-    cpp.mode = static_cast<fast_task::scheduler::io::backend::uring_mode>(cfg->mode);
-    cpp.polling = static_cast<fast_task::scheduler::io::polling_mode>(cfg->polling);
+    cpp.mode = static_cast<fast_task::scheduler::io::backend::uring_mode>(raw_mode);
+    cpp.polling = static_cast<fast_task::scheduler::io::polling_mode>(raw_poll);
 #define FT_COPY(f) cpp.f = cfg->f;
     FT_IO_URING_SCALAR_FIELDS(FT_COPY)
 #undef FT_COPY
@@ -1251,9 +1251,16 @@ ft_io_configure_result_t ft_scheduler_io_configure_uring(const ft_io_uring_confi
 
 ft_io_configure_result_t ft_scheduler_io_configure_epoll(const ft_io_epoll_config_t* cfg) {
     if (!cfg) return FT_IO_CONFIG_INVALID_CONFIG;
+    const int raw_poll = static_cast<int>(cfg->polling);
+    const int raw_file = static_cast<int>(cfg->file_mode);
+    if (raw_poll < static_cast<int>(FT_IO_POLLING_WORKERS) ||
+        raw_poll > static_cast<int>(FT_IO_POLLING_DEDICATED_THREADS) ||
+        raw_file < static_cast<int>(FT_IO_EPOLL_FILE_DEDICATED_POOL) ||
+        raw_file > static_cast<int>(FT_IO_EPOLL_FILE_INLINE_ON_WORKER))
+        return FT_IO_CONFIG_INVALID_CONFIG;
     fast_task::scheduler::io::backend::epoll cpp{};
-    cpp.polling = static_cast<fast_task::scheduler::io::polling_mode>(cfg->polling);
-    cpp.file_mode = static_cast<fast_task::scheduler::io::backend::epoll_file_mode>(cfg->file_mode);
+    cpp.polling = static_cast<fast_task::scheduler::io::polling_mode>(raw_poll);
+    cpp.file_mode = static_cast<fast_task::scheduler::io::backend::epoll_file_mode>(raw_file);
 #define FT_COPY(f) cpp.f = cfg->f;
     FT_IO_EPOLL_SCALAR_FIELDS(FT_COPY)
 #undef FT_COPY
@@ -1262,8 +1269,12 @@ ft_io_configure_result_t ft_scheduler_io_configure_epoll(const ft_io_epoll_confi
 
 ft_io_configure_result_t ft_scheduler_io_configure_iocp(const ft_io_iocp_config_t* cfg) {
     if (!cfg) return FT_IO_CONFIG_INVALID_CONFIG;
+    const int raw_poll = static_cast<int>(cfg->polling);
+    if (raw_poll < static_cast<int>(FT_IO_POLLING_WORKERS) ||
+        raw_poll > static_cast<int>(FT_IO_POLLING_DEDICATED_THREADS))
+        return FT_IO_CONFIG_INVALID_CONFIG;
     fast_task::scheduler::io::backend::iocp cpp{};
-    cpp.polling = static_cast<fast_task::scheduler::io::polling_mode>(cfg->polling);
+    cpp.polling = static_cast<fast_task::scheduler::io::polling_mode>(raw_poll);
 #define FT_COPY(f) cpp.f = cfg->f;
     FT_IO_IOCP_SCALAR_FIELDS(FT_COPY)
 #undef FT_COPY
@@ -1284,10 +1295,128 @@ ft_io_configure_result_t ft_scheduler_io_configure_disabled(void) {
         fast_task::scheduler::io::configure(fast_task::scheduler::io::backend::disabled{}));
 }
 
+void ft_io_kqueue_config_init(ft_io_kqueue_config_t* cfg) {
+    if (!cfg) return;
+    fast_task::scheduler::io::backend::kqueue def{};
+    cfg->polling = static_cast<ft_io_polling_mode_t>(def.polling);
+    cfg->poller_threads = def.poller_threads;
+    cfg->fast_fd_table_limit = def.fast_fd_table_limit;
+    cfg->submit_batch_size = def.submit_batch_size;
+    cfg->max_events_per_wait = def.max_events_per_wait;
+    cfg->blocking_pool = {def.blocking_pool.fast_threads, def.blocking_pool.slow_threads,
+                          def.blocking_pool.max_fast_queue, def.blocking_pool.max_slow_queue};
+}
+
+void ft_io_posix_poll_config_init(ft_io_posix_poll_config_t* cfg) {
+    if (!cfg) return;
+    fast_task::scheduler::io::backend::posix_poll def{};
+    cfg->polling = static_cast<ft_io_polling_mode_t>(def.polling);
+    cfg->poller_threads = def.poller_threads;
+    cfg->submit_batch_size = def.submit_batch_size;
+    cfg->blocking_pool = {def.blocking_pool.fast_threads, def.blocking_pool.slow_threads,
+                          def.blocking_pool.max_fast_queue, def.blocking_pool.max_slow_queue};
+}
+
+void ft_io_thread_pool_config_init(ft_io_thread_pool_config_t* cfg) {
+    if (!cfg) return;
+    fast_task::scheduler::io::backend::thread_pool def{};
+    cfg->submit_batch_size = def.submit_batch_size;
+    cfg->blocking_pool = {def.blocking_pool.fast_threads, def.blocking_pool.slow_threads,
+                          def.blocking_pool.max_fast_queue, def.blocking_pool.max_slow_queue};
+}
+
+void ft_io_custom_config_init(ft_io_custom_config_t* cfg) {
+    if (!cfg) return;
+    cfg->vtable = nullptr;
+    cfg->polling = FT_IO_POLLING_WORKERS;
+    cfg->poller_threads = 1;
+    cfg->blocking_pool = {0, 0, 0, 0};
+}
+
+ft_io_configure_result_t ft_scheduler_io_configure_kqueue(const ft_io_kqueue_config_t* cfg) {
+    if (!cfg) return FT_IO_CONFIG_INVALID_CONFIG;
+    const int raw_poll = static_cast<int>(cfg->polling);
+    if (raw_poll < static_cast<int>(FT_IO_POLLING_WORKERS) ||
+        raw_poll > static_cast<int>(FT_IO_POLLING_DEDICATED_THREADS))
+        return FT_IO_CONFIG_INVALID_CONFIG;
+    fast_task::scheduler::io::backend::kqueue cpp{};
+    cpp.polling = static_cast<fast_task::scheduler::io::polling_mode>(raw_poll);
+    cpp.poller_threads = cfg->poller_threads;
+    cpp.fast_fd_table_limit = cfg->fast_fd_table_limit;
+    cpp.submit_batch_size = cfg->submit_batch_size;
+    cpp.max_events_per_wait = cfg->max_events_per_wait;
+    cpp.blocking_pool = {cfg->blocking_pool.fast_threads, cfg->blocking_pool.slow_threads,
+                         cfg->blocking_pool.max_fast_queue, cfg->blocking_pool.max_slow_queue};
+    return static_cast<ft_io_configure_result_t>(fast_task::scheduler::io::configure(cpp));
+}
+
+ft_io_configure_result_t ft_scheduler_io_configure_posix_poll(const ft_io_posix_poll_config_t* cfg) {
+    if (!cfg) return FT_IO_CONFIG_INVALID_CONFIG;
+    const int raw_poll = static_cast<int>(cfg->polling);
+    if (raw_poll < static_cast<int>(FT_IO_POLLING_WORKERS) ||
+        raw_poll > static_cast<int>(FT_IO_POLLING_DEDICATED_THREADS))
+        return FT_IO_CONFIG_INVALID_CONFIG;
+    fast_task::scheduler::io::backend::posix_poll cpp{};
+    cpp.polling = static_cast<fast_task::scheduler::io::polling_mode>(raw_poll);
+    cpp.poller_threads = cfg->poller_threads;
+    cpp.submit_batch_size = cfg->submit_batch_size;
+    cpp.blocking_pool = {cfg->blocking_pool.fast_threads, cfg->blocking_pool.slow_threads,
+                         cfg->blocking_pool.max_fast_queue, cfg->blocking_pool.max_slow_queue};
+    return static_cast<ft_io_configure_result_t>(fast_task::scheduler::io::configure(cpp));
+}
+
+ft_io_configure_result_t ft_scheduler_io_configure_thread_pool(const ft_io_thread_pool_config_t* cfg) {
+    if (!cfg) return FT_IO_CONFIG_INVALID_CONFIG;
+    fast_task::scheduler::io::backend::thread_pool cpp{};
+    cpp.submit_batch_size = cfg->submit_batch_size;
+    cpp.blocking_pool = {cfg->blocking_pool.fast_threads, cfg->blocking_pool.slow_threads,
+                         cfg->blocking_pool.max_fast_queue, cfg->blocking_pool.max_slow_queue};
+    return static_cast<ft_io_configure_result_t>(fast_task::scheduler::io::configure(cpp));
+}
+
+ft_io_configure_result_t ft_scheduler_io_configure_custom(const ft_io_custom_config_t* cfg) {
+    if (!cfg || !cfg->vtable) return FT_IO_CONFIG_INVALID_CONFIG;
+    const int raw_poll = static_cast<int>(cfg->polling);
+    if (raw_poll < static_cast<int>(FT_IO_POLLING_WORKERS) ||
+        raw_poll > static_cast<int>(FT_IO_POLLING_DEDICATED_THREADS))
+        return FT_IO_CONFIG_INVALID_CONFIG;
+    fast_task::scheduler::io::backend::custom cpp{};
+    cpp.vtable = reinterpret_cast<const fast_task::scheduler::io::custom_backend_vtable*>(cfg->vtable);
+    cpp.polling = static_cast<fast_task::scheduler::io::polling_mode>(raw_poll);
+    cpp.poller_threads = cfg->poller_threads;
+    cpp.blocking_pool = {cfg->blocking_pool.fast_threads, cfg->blocking_pool.slow_threads,
+                         cfg->blocking_pool.max_fast_queue, cfg->blocking_pool.max_slow_queue};
+    return static_cast<ft_io_configure_result_t>(fast_task::scheduler::io::configure(cpp));
+}
+
 ft_io_active_backend_t ft_scheduler_io_current_backend(void) {
     return static_cast<ft_io_active_backend_t>(fast_task::scheduler::io::current_backend());
 }
 
+
+/* Task-Local Storage */
+ft_task_local_key_t ft_task_local_key_create(void) {
+    return fast_task::detail::alloc_task_local_id();
+}
+void* ft_task_local_get_current(ft_task_local_key_t key) {
+    return fast_task::detail::task_local_get_current(key, false);
+}
+void* ft_task_local_get(const ft_task_t* task, ft_task_local_key_t key) {
+    return task ? fast_task::detail::task_local_get(task->value, key, false) : nullptr;
+}
+ft_status_t ft_task_local_set_current(ft_task_local_key_t key, void* value, ft_task_local_dtor_t dtor) {
+    FT_TRY_STATUS(fast_task::detail::task_local_set_current(key, value, dtor, false));
+}
+ft_status_t ft_task_local_set(const ft_task_t* task, ft_task_local_key_t key, void* value, ft_task_local_dtor_t dtor) {
+    if (!task) return FT_STATUS_INVALID_ARGUMENT;
+    FT_TRY_STATUS(fast_task::detail::task_local_set(task->value, key, value, dtor, false));
+}
+bool ft_task_local_erase_current(ft_task_local_key_t key) {
+    return fast_task::detail::task_local_erase_current(key);
+}
+bool ft_task_local_erase(const ft_task_t* task, ft_task_local_key_t key) {
+    return task && fast_task::detail::task_local_erase(task->value, key);
+}
 
 /* Diagnostics / Debug */
 ft_status_t ft_debug_save_program_state_dump(const char* path) {

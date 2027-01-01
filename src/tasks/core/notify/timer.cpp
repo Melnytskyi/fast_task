@@ -39,7 +39,7 @@ namespace fast_task {
 
     namespace {
         timer_node* alloc_pool_timer_node() {
-            void* raw = get_alloc_loc().timing_cache.allocate();
+            void* raw = alloc_pool_64();
             uint16_t saved_offset = 0;
             std::memcpy(&saved_offset, static_cast<const char*>(raw) + offsetof(timer_node, arena_offset_pages), sizeof(saved_offset));
             auto* n = ::new (raw) timer_node{};
@@ -56,7 +56,7 @@ namespace fast_task {
             n->~timer_node();
             if (alloc_globals_alive.load(std::memory_order_acquire)) {
                 std::memcpy(static_cast<char*>(raw) + offsetof(timer_node, arena_offset_pages), &saved_offset, sizeof(saved_offset));
-                get_alloc_loc().timing_cache.deallocate(raw);
+                free_pool_64(raw);
             }
         }
 
@@ -71,6 +71,7 @@ namespace fast_task {
                 static_cast<uint8_t>(is_cold ? 1u : 0u)
             };
             (void)arm_timer_node(*n, tick, payload, false);
+            td.control.fetch_or(task_object::ctrl_has_active_timer_bit, std::memory_order_seq_cst);
             if (auto* prev = static_cast<timer_node*>(td.active_timer_node.exchange(n, std::memory_order_seq_cst)))
                 free_pool_timer_node(prev);
             if (td.get_cancellation_requested() || td.get_completed())
@@ -78,23 +79,30 @@ namespace fast_task {
         }
     }
 
-    bool arm_timer_node_no_notify(timer_node& node, uint64_t tick, const timer_payload& payload, bool replacing) noexcept {
+    bool arm_timer_node_no_notify(timer_node& node, uint64_t tick, const timer_payload& payload, bool replacing, bool* armed_local) noexcept {
         if (replacing)
             (void)cancel_timer_node(node);
         executors_local* loc = get_loc();
         if (loc && loc->is_serving_timers) {
             if (!loc->local_timers)
                 loc->local_timers = glob.timing.locals.acquire(glob.timing.wheel.epoch());
-            if (loc->local_timers && loc->local_timers->try_arm(node, tick, payload))
+            if (loc->local_timers && loc->local_timers->try_arm(node, tick, payload)) {
+                if (armed_local)
+                    *armed_local = true;
                 return true;
+            }
         }
+        if (armed_local)
+            *armed_local = false;
         return glob.timing.wheel.arm(node, tick, payload);
     }
 
     bool arm_timer_node(timer_node& node, uint64_t tick, const timer_payload& payload, bool replacing) noexcept {
-        if (!arm_timer_node_no_notify(node, tick, payload, replacing))
+        bool armed_local = false;
+        if (!arm_timer_node_no_notify(node, tick, payload, replacing, &armed_local))
             return false;
-        notify_driver_of_timer(tick);
+        if (!armed_local || glob.driver.parked.load(std::memory_order_acquire))
+            notify_driver_of_timer(tick);
         return true;
     }
 
@@ -183,6 +191,8 @@ namespace fast_task {
     }
 
     void cancel_and_free_task_timer(task_object& td) noexcept {
+        if ((td.control.load(std::memory_order_acquire) & task_object::ctrl_has_active_timer_bit) == 0)
+            return;
         if (auto* n = static_cast<timer_node*>(td.active_timer_node.exchange(nullptr, std::memory_order_seq_cst)))
             free_pool_timer_node(n);
     }
@@ -231,24 +241,6 @@ namespace fast_task {
 
     static_assert(sizeof(io_deadline_node) <= exec_128_allocator::block_size - sizeof(uint16_t),
                   "io_deadline_node must fit in exec_128_allocator");
-
-    namespace {
-        thread_local fast_task::time_point tl_pending_io_deadline = fast_task::time_point::max();
-    }
-
-    void set_next_io_deadline(fast_task::time_point tp) noexcept {
-        tl_pending_io_deadline = tp;
-    }
-
-    void clear_next_io_deadline() noexcept {
-        tl_pending_io_deadline = fast_task::time_point::max();
-    }
-
-    fast_task::time_point consume_next_io_deadline() noexcept {
-        const auto tp = tl_pending_io_deadline;
-        tl_pending_io_deadline = fast_task::time_point::max();
-        return tp;
-    }
 
     void io_deadline_node::release_ref(io_deadline_node* d) noexcept {
         if (d && d->refs.fetch_sub(1, std::memory_order_acq_rel) == 1)
@@ -381,14 +373,10 @@ namespace fast_task {
             for (;;) {
                 if (task_object::extract_awake_check(cur) != tmng.check_id)
                     return;
-                const bool already_awaked = (cur & static_cast<uint64_t>(task_object::state_f::awaked)) != 0;
-                const bool probing = (cur & task_object::ctrl_lock_probing_bit) != 0;
-                if (already_awaked && !probing)
+                if ((cur & static_cast<uint64_t>(task_object::state_f::awaked)) != 0)
                     return;
                 const uint64_t next = cur | static_cast<uint64_t>(task_object::state_f::time_end);
                 if (data.control.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                    if (probing)
-                        return;
                     is_cold = tmng.get_is_cold();
                     break;
                 }

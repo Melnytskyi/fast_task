@@ -139,14 +139,14 @@ namespace fast_task::net {
         return to_address(&addr);
     }
 
-    bool tcp_listener::enter_close([[maybe_unused]] const task& t, [[maybe_unused]] opaque_network_state& state) {
+    bool tcp_listener::enter_close([[maybe_unused]] const task& t, [[maybe_unused]] opaque_network_state& state, fast_task::time_point) {
         if (!handle || handle->get_socket() == INVALID_SOCKET)
             return true;
         handle->close_socket();
         return true;
     }
 
-    bool tcp_listener::enter_accept(const task& t, opaque_network_state& state, std::optional<tcp_socket>& res) {
+    bool tcp_listener::enter_accept(const task& t, opaque_network_state& state, std::optional<tcp_socket>& res, fast_task::time_point dl) {
         if (!handle || handle->get_socket() == INVALID_SOCKET) {
             res = std::nullopt;
             state.use<native_state>(nullptr)->error = WSAENOTSOCK;
@@ -164,7 +164,6 @@ namespace fast_task::net {
             return true;
         }
         auto& ns = *state.use<accept_state>(&net_iocp_callback, handle->get_socket());
-        ns.awaiting_task = t;
         ns.accept_socket = accept_guard.release();
         const SOCKET accept_sock = ns.accept_socket;
         ns.out_socket = &res;
@@ -197,39 +196,22 @@ namespace fast_task::net {
             }
         };
 
-        if (!arm_win_net_deadline(ns, 0)) {
-            closesocket(accept_sock);
-            ns.accept_socket = INVALID_SOCKET;
-            res = std::nullopt;
-            return true;
-        }
-        ns.error = WSA_IO_PENDING;
-        ns.arm_cancel(reinterpret_cast<HANDLE>(handle->get_socket()));
-        io::on_win_op_started();
-
         DWORD bytes_received = 0;
-        if (!_AcceptEx(handle->get_socket(), accept_sock, ns.addr_buf, 0, accept_addr_buf_len, accept_addr_buf_len, &bytes_received, &ns.overlapped)) {
-            int err = ::WSAGetLastError();
-            if (err != ERROR_IO_PENDING && err != WSA_IO_PENDING) {
-                ns.disarm_cancel();
-                fast_task::io_deadline_node::disarm(ns.deadline);
-                io::on_win_op_finished();
+        return submit_win_sock_op(
+            ns,
+            handle->get_socket(),
+            handle->skips_iocp_on_success(),
+            dl,
+            0,
+            t,
+            [&] { return _AcceptEx(handle->get_socket(), accept_sock, ns.addr_buf, 0, accept_addr_buf_len, accept_addr_buf_len, &bytes_received, &ns.overlapped) == TRUE; },
+            [&] { ns.on_complete(static_cast<void*>(&ns)); },
+            [&](int) {
                 closesocket(accept_sock);
                 ns.accept_socket = INVALID_SOCKET;
                 res = std::nullopt;
-                ns.error = err;
-                return true;
             }
-            return false;
-        }
-        if (!handle->skips_iocp_on_success())
-            return false;
-        ns.disarm_cancel();
-        fast_task::io_deadline_node::disarm(ns.deadline);
-        io::on_win_op_finished();
-        ns.error = 0;
-        ns.on_complete(static_cast<void*>(&ns));
-        return true;
+        );
     }
 }
 

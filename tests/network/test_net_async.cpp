@@ -1038,3 +1038,43 @@ TEST_F(NetAsyncTest, AwaiterWithTimeoutAndAsExpectedModifiers) {
         listener.close();
     });
 }
+
+TEST_F(NetAsyncTest, ExplicitDeadlineResetsAfterEarlyErrorAndSupportsResolveTimeout) {
+    using namespace std::chrono_literals;
+    run_task([] {
+        // 1. Failed async_resolve with an already-expired deadline returns std::nullopt
+        //    and does not leak any pending deadline into subsequent socket ops.
+        auto early = []() -> ft::task_coro<bool> {
+            auto r = co_await address::async_resolve("localhost", "80")
+                         .with_deadline(fast_task::clock::now() - 1ms);
+            co_return !r.has_value();
+        }();
+        ft::scheduler::start(early.get_task());
+        EXPECT_TRUE(early.sync_get());
+
+        // 2. Subsequent loopback TCP connect/recv/close works normally with no leaked deadline.
+        tcp_configuration cfg{};
+        cfg.disable_delay = true;
+        auto listener = tcp_listener::bind(address("127.0.0.1", 0), cfg);
+        const uint16_t port = listener.local_address().port();
+        auto srv = [](tcp_listener& l) -> ft::task_coro<bool> {
+            auto conn = co_await l.async_accept();
+            const uint8_t b = 0x5A;
+            int32_t n = co_await conn.async_send(std::span<const uint8_t>(&b, 1));
+            co_await conn.async_close();
+            co_return n == 1;
+        }(listener);
+        auto cli = [](uint16_t p, tcp_configuration c) -> ft::task_coro<bool> {
+            auto s = co_await tcp_socket::async_connect(address("127.0.0.1", p), c);
+            uint8_t b = 0;
+            int32_t n = co_await s.async_recv(std::span<uint8_t>(&b, 1));
+            co_await s.async_close();
+            co_return n == 1 && b == 0x5A;
+        }(port, cfg);
+        ft::scheduler::start(srv.get_task());
+        ft::scheduler::start(cli.get_task());
+        EXPECT_TRUE(srv.sync_get());
+        EXPECT_TRUE(cli.sync_get());
+        listener.close();
+    });
+}

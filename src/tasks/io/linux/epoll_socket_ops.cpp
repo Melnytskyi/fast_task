@@ -6,65 +6,29 @@
 
 #ifndef _WIN32
 
+#include <tasks/io/io_platform.hpp>
 #include <algorithm>
 #include <cerrno>
 #include <climits>
-#include <csignal>
 #include <fcntl.h>
 #include <poll.h>
-#include <sys/epoll.h>
-#include <sys/sendfile.h>
+#if FT_OS_LINUX
+    #include <sys/epoll.h>
+    #include <sys/sendfile.h>
+#endif
 #include <sys/socket.h>
-#include <time.h>
 #include <unistd.h>
 
+#include <tasks/io/linux/splice_common.hpp>
 #include <tasks/io/linux/linux_state.hpp>
 
+#ifndef MSG_NOSIGNAL
+    #define MSG_NOSIGNAL 0
+#endif
+
 namespace fast_task::io::detail {
-    namespace {
-        constexpr uint32_t MAX_SPLICE_CHUNK = 65536u;
 
-        inline int32_t saturate_splice_total(uint64_t total) noexcept {
-            return total > static_cast<uint64_t>(INT32_MAX) ? INT32_MAX : static_cast<int32_t>(total);
-        }
-
-        struct sigpipe_guard {
-            sigset_t old_mask{};
-            sigset_t pipe_mask{};
-            bool blocked_here = false;
-            bool saw_epipe = false;
-
-            sigpipe_guard() noexcept {
-                sigemptyset(&pipe_mask);
-                sigaddset(&pipe_mask, SIGPIPE);
-                if (::pthread_sigmask(SIG_BLOCK, &pipe_mask, &old_mask) == 0)
-                    blocked_here = (sigismember(&old_mask, SIGPIPE) == 0);
-            }
-
-            void mark_epipe() noexcept {
-                saw_epipe = true;
-            }
-
-            ~sigpipe_guard() noexcept {
-                if (!blocked_here)
-                    return;
-                const int saved_errno = errno;
-                if (saw_epipe) {
-                    struct timespec ts{0, 0};
-                    int rc;
-                    do {
-                        rc = ::sigtimedwait(&pipe_mask, nullptr, &ts);
-                    } while (rc < 0 && errno == EINTR);
-                }
-                ::pthread_sigmask(SIG_SETMASK, &old_mask, nullptr);
-                errno = saved_errno;
-            }
-
-            sigpipe_guard(const sigpipe_guard&) = delete;
-            sigpipe_guard& operator=(const sigpipe_guard&) = delete;
-        };
-    }
-
+#if FT_OS_LINUX
     uint32_t poll_mask_to_epoll(short mask) noexcept {
         uint32_t ev = 0;
         if (mask & POLLIN)
@@ -73,8 +37,10 @@ namespace fast_task::io::detail {
             ev |= EPOLLOUT;
         if (mask & POLLPRI)
             ev |= EPOLLPRI;
+    #ifdef POLLRDHUP
         if (mask & POLLRDHUP)
             ev |= EPOLLRDHUP;
+    #endif
         return ev;
     }
 
@@ -86,14 +52,25 @@ namespace fast_task::io::detail {
             res |= POLLOUT;
         if (ev & EPOLLPRI)
             res |= POLLPRI;
+    #ifdef POLLRDHUP
         if (ev & EPOLLRDHUP)
             res |= POLLRDHUP;
+    #endif
         if (ev & EPOLLERR)
             res |= POLLERR;
         if (ev & EPOLLHUP)
             res |= POLLHUP;
         return res;
     }
+#else
+    uint32_t poll_mask_to_epoll(short mask) noexcept {
+        return static_cast<uint32_t>(static_cast<unsigned short>(mask));
+    }
+
+    int32_t epoll_to_poll_mask(uint32_t ev) noexcept {
+        return static_cast<int32_t>(ev);
+    }
+#endif
 
     namespace {
         template <typename Fn>
@@ -256,20 +233,23 @@ namespace fast_task::io::detail {
                 out_res = -EBADF;
                 return op_status::done;
             }
-            if (req.opcode == operations::sendv_file && req.send_file_v.prefix_len > 0) {
-                const op_status ps = send_all_nonblock(fd, req.send_file_v.prefix, req.send_file_v.prefix_len, req.splice_total, out_res);
+            auto& sf = *req.send_file_v;
+            const uint8_t postfix_stage = static_cast<uint8_t>(splice_stage_t::postfix);
+            if (req.opcode == operations::sendv_file && sf.splice_stage != postfix_stage && sf.prefix_len > 0) {
+                const op_status ps = send_all_nonblock(fd, sf.prefix, sf.prefix_len, req.splice_total, out_res);
                 if (ps != op_status::wait_poll)
                     return ps;
             }
             // If this request migrated from io_uring mid-splice with bytes buffered in the pipe,
             // drain the pipe into the socket before reading further from file_fd (A-03).
-            if (req.send_file_v.pipe_buffered > 0 && req.splice_fds.pipe_rfd >= 0) {
-                sigpipe_guard sp_guard;
-                while (req.send_file_v.pipe_buffered > 0) {
-                    const ssize_t n = ::splice(req.splice_fds.pipe_rfd, nullptr, fd, nullptr, req.send_file_v.pipe_buffered, SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
+#if FT_OS_LINUX
+            if (sf.pipe_buffered > 0 && req.splice_fds.pipe_rfd >= 0) {
+                sigpipe_guard sp_guard(/*active=*/true, /*drain_unconditionally=*/false);
+                while (sf.pipe_buffered > 0) {
+                    const ssize_t n = ::splice(req.splice_fds.pipe_rfd, nullptr, fd, nullptr, sf.pipe_buffered, SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
                     if (n > 0) {
-                        const uint32_t drained = std::min(static_cast<uint32_t>(n), req.send_file_v.pipe_buffered);
-                        req.send_file_v.pipe_buffered -= drained;
+                        const uint32_t drained = std::min(static_cast<uint32_t>(n), sf.pipe_buffered);
+                        sf.pipe_buffered -= drained;
                         req.splice_total += drained;
                     } else if (n == 0) {
                         out_res = -EPIPE;
@@ -287,15 +267,17 @@ namespace fast_task::io::detail {
                     }
                 }
             }
-            if (req.opcode != operations::sendv_file_postfix) {
+#endif
+            if (sf.splice_stage != postfix_stage) {
                 int chunks = 0;
-                sigpipe_guard sp_guard;
+                sigpipe_guard sp_guard(/*active=*/true, /*drain_unconditionally=*/false);
                 while (req.splice_fds.len > 0 && chunks < 4) {
                     ++chunks;
-                    off_t off = static_cast<off_t>(req.offset);
                     const size_t chunk = (req.splice_fds.len == UINT32_MAX)
                                              ? MAX_SPLICE_CHUNK
                                              : std::min<size_t>(req.splice_fds.len, MAX_SPLICE_CHUNK);
+#if FT_OS_LINUX
+                    off_t off = static_cast<off_t>(req.offset);
                     const ssize_t n = ::sendfile(fd, req.splice_fds.file_fd, &off, chunk);
                     if (n > 0) {
                         req.offset = static_cast<uint64_t>(off);
@@ -327,14 +309,18 @@ namespace fast_task::io::detail {
                             return op_status::done;
                         }
                     }
+#else
+                    const op_status fb = sendfile_pread_fallback(req, chunk, out_res);
+                    if (fb != op_status::wait_poll)
+                        return fb;
+#endif
                 }
                 if (req.splice_fds.len > 0)
                     return op_status::wait_write;
             }
-            if ((req.opcode == operations::sendv_file || req.opcode == operations::sendv_file_postfix) &&
-                req.send_file_v.postfix_len > 0) {
-                req.opcode = operations::sendv_file_postfix;
-                const op_status ps = send_all_nonblock(fd, req.send_file_v.postfix, req.send_file_v.postfix_len, req.splice_total, out_res);
+            if (req.opcode == operations::sendv_file && sf.postfix_len > 0) {
+                sf.splice_stage = postfix_stage;
+                const op_status ps = send_all_nonblock(fd, sf.postfix, sf.postfix_len, req.splice_total, out_res);
                 if (ps != op_status::wait_poll)
                     return ps;
             }
@@ -384,7 +370,24 @@ namespace fast_task::io::detail {
 
         case operations::accept:
             return exec_nonblock_io(fd, op_status::wait_read, out_res, [&] {
+#if defined(SOCK_NONBLOCK) && defined(SOCK_CLOEXEC) && !defined(__APPLE__)
                 return static_cast<ssize_t>(::accept4(fd, req.addr_recv.addr, req.addr_recv.len, req.flags | SOCK_CLOEXEC | SOCK_NONBLOCK));
+#else
+                const int cfd = ::accept(fd, req.addr_recv.addr, req.addr_recv.len);
+                if (cfd >= 0) {
+                    const int fl = ::fcntl(cfd, F_GETFL, 0);
+                    if (fl >= 0)
+                        (void)::fcntl(cfd, F_SETFL, fl | O_NONBLOCK);
+                    const int fdfl = ::fcntl(cfd, F_GETFD, 0);
+                    if (fdfl >= 0)
+                        (void)::fcntl(cfd, F_SETFD, fdfl | FD_CLOEXEC);
+    #if defined(SO_NOSIGPIPE)
+                    int one = 1;
+                    (void)::setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    #endif
+                }
+                return static_cast<ssize_t>(cfd);
+#endif
             });
 
         case operations::recvmsg:
@@ -399,7 +402,6 @@ namespace fast_task::io::detail {
 
         case operations::sendfile:
         case operations::sendv_file:
-        case operations::sendv_file_postfix:
             return exec_sendfile_op(req, out_res);
 
         case operations::poll_add:

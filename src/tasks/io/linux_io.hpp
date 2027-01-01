@@ -25,6 +25,15 @@ namespace fast_task::io {
         struct linux_io_engine;
     }
 
+    struct FT_API_LOCAL send_file_v_args {
+        const void* prefix = nullptr;
+        uint32_t prefix_len = 0;
+        uint32_t pipe_buffered = 0;
+        const void* postfix = nullptr;
+        uint32_t postfix_len = 0;
+        uint8_t splice_stage = 0;
+    };
+
     class FT_API_LOCAL io_request {
         friend struct detail::linux_io_access;
 
@@ -32,7 +41,7 @@ namespace fast_task::io {
         static constexpr uint16_t waiter_bit = 2u;
 
         struct payload_storage {
-            alignas(void*) alignas(uint64_t) unsigned char bytes[80];
+            alignas(void*) alignas(uint64_t) unsigned char bytes[64];
         };
 
         io_callback callback;
@@ -83,11 +92,8 @@ namespace fast_task::io {
         bool wait_completed_until(fast_task::time_point deadline) noexcept;
     };
 
-    // Fixed 120-byte internal layout budget (zero-allocation ABI contract):
-    //   callback(8) + payload_(80) + flight_state(2) + cancel_requested(1) + uring_flags_(1)
-    //   + fd_epoch(4, bit31 = valid epoll epoch) + ring_prev_/next_(16) + owner_engine_(8, bit0 = worker_uring tag).
+    // Layout budget is enforced by the enclosing enter_state / opaque_file_state / opaque_network_state static_asserts.
     static_assert(alignof(io_request) >= 4, "io_request alignment too small for user_data tagging");
-    static_assert(sizeof(io_request) == 120, "io_request size must remain 120 bytes");
 
     enum class io_op : uint8_t {
         connect,
@@ -132,8 +138,7 @@ namespace fast_task::io {
         int file_fd = -1;
         int pipe_rfd = -1;
         int pipe_wfd = -1;
-        const void* postfix = nullptr;
-        uint32_t postfix_len = 0;
+        send_file_v_args* splice_state = nullptr;
         short events = 0;
     };
 

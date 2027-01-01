@@ -9,7 +9,7 @@
 
 #include "allocator.hpp"
 #include "shared.hpp"
-#include "task.hpp"
+#include "task/task.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -223,6 +223,95 @@ namespace fast_task::debug {
         }
     };
 
+    // Deep-copying owning pointer using the DLL's allocator (same size/layout as T*).
+    template <class T>
+    class copy_ptr {
+        T* ptr_ = nullptr;
+
+        static T* allocate_one() {
+            void* p = nullptr;
+            if constexpr (alignof(T) > alignof(std::max_align_t))
+                p = fast_task::allocate_aligned(sizeof(T), alignof(T));
+            else
+                p = fast_task::allocate(sizeof(T));
+            if (!p)
+                throw std::bad_alloc();
+            return static_cast<T*>(p);
+        }
+
+        static void destroy_one(T* p) noexcept {
+            if (!p)
+                return;
+            p->~T();
+            if constexpr (alignof(T) > alignof(std::max_align_t))
+                fast_task::free_aligned(p);
+            else
+                fast_task::free(p);
+        }
+
+        template <class... Args>
+        static T* create_one(Args&&... args) {
+            T* p = allocate_one();
+            try {
+                return ::new (static_cast<void*>(p)) T(std::forward<Args>(args)...);
+            } catch (...) {
+                if constexpr (alignof(T) > alignof(std::max_align_t))
+                    fast_task::free_aligned(p);
+                else
+                    fast_task::free(p);
+                throw;
+            }
+        }
+
+    public:
+        copy_ptr() noexcept = default;
+        explicit copy_ptr(T* p) noexcept : ptr_(p) {}
+
+        copy_ptr(const copy_ptr& other) : ptr_(other.ptr_ ? create_one(*other.ptr_) : nullptr) {}
+
+        copy_ptr(copy_ptr&& other) noexcept : ptr_(other.ptr_) {
+            other.ptr_ = nullptr;
+        }
+
+        copy_ptr& operator=(const copy_ptr& other) {
+            if (this != &other) {
+                copy_ptr tmp(other);
+                *this = std::move(tmp);
+            }
+            return *this;
+        }
+
+        copy_ptr& operator=(copy_ptr&& other) noexcept {
+            if (this != &other) {
+                destroy_one(ptr_);
+                ptr_ = other.ptr_;
+                other.ptr_ = nullptr;
+            }
+            return *this;
+        }
+
+        ~copy_ptr() {
+            destroy_one(ptr_);
+        }
+
+        template <class... Args>
+        static copy_ptr make(Args&&... args) {
+            return copy_ptr(create_one(std::forward<Args>(args)...));
+        }
+
+        T* get() const noexcept { return ptr_; }
+        T& operator*() const noexcept { return *ptr_; }
+        T* operator->() const noexcept { return ptr_; }
+        explicit operator bool() const noexcept { return ptr_ != nullptr; }
+
+        void reset(T* p = nullptr) noexcept {
+            T* old = ptr_;
+            ptr_ = p;
+            if (old != p)
+                destroy_one(old);
+        }
+    };
+
     struct FT_API awake_item {
         uintptr_t id = 0;
         uint16_t awake_check = 0;
@@ -304,14 +393,7 @@ namespace fast_task::debug {
         size_t interrupt_data = 0;
         to_start_override* on_start_override = nullptr;
         const task_vtable* vtable = nullptr;
-        raw_stack_trace* init_call_stack = nullptr;
-
-        raw_task_info();
-        raw_task_info(const raw_task_info& other);
-        raw_task_info(raw_task_info&& other) noexcept;
-        raw_task_info& operator=(const raw_task_info& other);
-        raw_task_info& operator=(raw_task_info&& other) noexcept;
-        ~raw_task_info();
+        copy_ptr<raw_stack_trace> init_call_stack;
     };
 
     struct FT_API raw_mutex_info {
@@ -319,34 +401,20 @@ namespace fast_task::debug {
         uintptr_t owner_id = FT_DEBUG_OPTIONAL; //optional
         bool owner_is_native = false;
         array<awake_item> waiting_tasks_ids;
-        raw_stack_trace* init_call_stack = nullptr;
+        copy_ptr<raw_stack_trace> init_call_stack;
 
         uintptr_t created_by_id = 0;
         bool created_by_is_native = false; //defines meaning of the created_by_id field, if false the id means the task id
-
-        raw_mutex_info();
-        raw_mutex_info(const raw_mutex_info& other);
-        raw_mutex_info(raw_mutex_info&& other) noexcept;
-        raw_mutex_info& operator=(const raw_mutex_info& other);
-        raw_mutex_info& operator=(raw_mutex_info&& other) noexcept;
-        ~raw_mutex_info();
     };
 
     struct FT_API raw_recursive_mutex_info {
         uintptr_t mutex_id = 0;
         uintptr_t internal_mutex_id = FT_DEBUG_OPTIONAL;
         uintptr_t recursion_count = 0;
-        raw_stack_trace* init_call_stack = nullptr;
+        copy_ptr<raw_stack_trace> init_call_stack;
 
         uintptr_t created_by_id = 0;
         bool created_by_is_native = false; //defines meaning of the created_by_id field, if false the id means the task id
-
-        raw_recursive_mutex_info();
-        raw_recursive_mutex_info(const raw_recursive_mutex_info& other);
-        raw_recursive_mutex_info(raw_recursive_mutex_info&& other) noexcept;
-        raw_recursive_mutex_info& operator=(const raw_recursive_mutex_info& other);
-        raw_recursive_mutex_info& operator=(raw_recursive_mutex_info&& other) noexcept;
-        ~raw_recursive_mutex_info();
     };
 
     struct FT_API raw_rw_mutex_info {
@@ -359,33 +427,19 @@ namespace fast_task::debug {
         // waiter registered with. For an rw_mutex this distinguishes readers
         // (key 1) from writers (key 0). Same length as `wait_tasks_ids`.
         array<uint8_t> wait_tasks_keys;
-        raw_stack_trace* init_call_stack = nullptr;
+        copy_ptr<raw_stack_trace> init_call_stack;
 
         uintptr_t created_by_id = 0;
         bool created_by_is_native = false; //defines meaning of the created_by_id field, if false the id means the task id
-
-        raw_rw_mutex_info();
-        raw_rw_mutex_info(const raw_rw_mutex_info& other);
-        raw_rw_mutex_info(raw_rw_mutex_info&& other) noexcept;
-        raw_rw_mutex_info& operator=(const raw_rw_mutex_info& other);
-        raw_rw_mutex_info& operator=(raw_rw_mutex_info&& other) noexcept;
-        ~raw_rw_mutex_info();
     };
 
     struct FT_API raw_condition_info {
         uintptr_t condition_id = 0;
         array<awake_item> waiting_tasks_ids;
-        raw_stack_trace* init_call_stack = nullptr;
+        copy_ptr<raw_stack_trace> init_call_stack;
 
         uintptr_t created_by_id = 0;
         bool created_by_is_native = false; //defines meaning of the created_by_id field, if false the id means the task id
-
-        raw_condition_info();
-        raw_condition_info(const raw_condition_info& other);
-        raw_condition_info(raw_condition_info&& other) noexcept;
-        raw_condition_info& operator=(const raw_condition_info& other);
-        raw_condition_info& operator=(raw_condition_info&& other) noexcept;
-        ~raw_condition_info();
     };
 
     struct FT_API raw_semaphore_info {
@@ -393,17 +447,10 @@ namespace fast_task::debug {
         array<awake_item> waiting_tasks_ids;
         size_t allow_threshold = 0;
         size_t max_threshold = 0;
-        raw_stack_trace* init_call_stack = nullptr;
+        copy_ptr<raw_stack_trace> init_call_stack;
 
         uintptr_t created_by_id = 0;
         bool created_by_is_native = false; //defines meaning of the created_by_id field, if false the id means the task id
-
-        raw_semaphore_info();
-        raw_semaphore_info(const raw_semaphore_info& other);
-        raw_semaphore_info(raw_semaphore_info&& other) noexcept;
-        raw_semaphore_info& operator=(const raw_semaphore_info& other);
-        raw_semaphore_info& operator=(raw_semaphore_info&& other) noexcept;
-        ~raw_semaphore_info();
     };
 
     struct FT_API raw_limiter_info {
@@ -412,17 +459,10 @@ namespace fast_task::debug {
         size_t allow_threshold = 0;
         size_t max_threshold = 0;
         bool locked = false;
-        raw_stack_trace* init_call_stack = nullptr;
+        copy_ptr<raw_stack_trace> init_call_stack;
 
         uintptr_t created_by_id = 0;
         bool created_by_is_native = false; //defines meaning of the created_by_id field, if false the id means the task id
-
-        raw_limiter_info();
-        raw_limiter_info(const raw_limiter_info& other);
-        raw_limiter_info(raw_limiter_info&& other) noexcept;
-        raw_limiter_info& operator=(const raw_limiter_info& other);
-        raw_limiter_info& operator=(raw_limiter_info&& other) noexcept;
-        ~raw_limiter_info();
     };
 
     struct FT_API raw_queue_info {
@@ -432,17 +472,10 @@ namespace fast_task::debug {
         size_t current_in_run = 0;
         size_t max_on_execution = 0;
         bool enabled = false;
-        raw_stack_trace* init_call_stack = nullptr;
+        copy_ptr<raw_stack_trace> init_call_stack;
 
         uintptr_t created_by_id = 0;
         bool created_by_is_native = false; //defines meaning of the created_by_id field, if false the id means the task id
-
-        raw_queue_info();
-        raw_queue_info(const raw_queue_info& other);
-        raw_queue_info(raw_queue_info&& other) noexcept;
-        raw_queue_info& operator=(const raw_queue_info& other);
-        raw_queue_info& operator=(raw_queue_info&& other) noexcept;
-        ~raw_queue_info();
     };
 
     struct FT_API raw_deadline_timer_info {
@@ -452,17 +485,10 @@ namespace fast_task::debug {
         array<uintptr_t> canceled_tasks;
         array<uintptr_t> scheduled_tasks;
         bool shutdown = false;
-        raw_stack_trace* init_call_stack = nullptr;
+        copy_ptr<raw_stack_trace> init_call_stack;
 
         uintptr_t created_by_id = 0;
         bool created_by_is_native = false; //defines meaning of the created_by_id field, if false the id means the task id
-
-        raw_deadline_timer_info();
-        raw_deadline_timer_info(const raw_deadline_timer_info& other);
-        raw_deadline_timer_info(raw_deadline_timer_info&& other) noexcept;
-        raw_deadline_timer_info& operator=(const raw_deadline_timer_info& other);
-        raw_deadline_timer_info& operator=(raw_deadline_timer_info&& other) noexcept;
-        ~raw_deadline_timer_info();
     };
 
     struct FT_API program_state_dump {

@@ -73,6 +73,19 @@ namespace fast_task {
             return false;
         }
 
+        template <class Fn>
+        bool for_each_user_driver_pool_self_first(uint8_t self_idx, Fn&& fn) const noexcept {
+            if (self_idx < 255) {
+                const uint64_t word = driver_pools_mask[self_idx >> 6].load(std::memory_order_acquire);
+                if ((word & (uint64_t(1) << (self_idx & 63))) != 0 && fn(self_idx))
+                    return true;
+            }
+            return for_each_user_driver_pool(self_idx, static_cast<Fn&&>(fn));
+        }
+
+        fast_task::time_point earliest_timer_deadline() const noexcept;
+        bool has_due_timers(bool drain = false) const noexcept;
+
         bool driver_needed() const noexcept;
         bool try_claim() noexcept;
 
@@ -136,7 +149,7 @@ namespace fast_task {
     void FT_API_LOCAL cancel_and_free_task_timer(task_object& td) noexcept;
     void FT_API_LOCAL resetTimeWait();
     bool FT_API_LOCAL arm_timer_node(timer_node& node, uint64_t tick, const timer_payload& payload, bool replacing = false) noexcept;
-    bool FT_API_LOCAL arm_timer_node_no_notify(timer_node& node, uint64_t tick, const timer_payload& payload, bool replacing = false) noexcept;
+    bool FT_API_LOCAL arm_timer_node_no_notify(timer_node& node, uint64_t tick, const timer_payload& payload, bool replacing = false, bool* armed_local = nullptr) noexcept;
     bool FT_API_LOCAL arm_inline_task_timer(const task& t, enter_state& timer_state, fast_task::time_point tp, uint64_t& out_tick) noexcept;
     void FT_API_LOCAL migrate_local_timers(executors_local* loc, bool release_wheel) noexcept;
     bool FT_API_LOCAL poll_local_timers(executors_local& loc) noexcept;

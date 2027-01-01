@@ -196,13 +196,44 @@ namespace fast_task {
         }
     }
 
+    void task_object::spin_wait_migrating(uint64_t& cur) const noexcept {
+        unsigned mig_spins = 0;
+        do {
+            spin_backoff(mig_spins);
+            cur = control.load(std::memory_order_acquire);
+        } while ((cur & ctrl_pool_migrating_bit) != 0);
+    }
+
+    bool task_object::try_claim_schedule(bool& out_was_created, uint64_t* out_prev_ctrl) noexcept {
+        uint64_t cur = control.load(std::memory_order_acquire);
+        for (;;) {
+            const auto st = extract_status(cur);
+            if (st == status_e::running || st == status_e::ended ||
+                st == status_e::cancelling || st == status_e::scheduled) {
+                if (out_prev_ctrl)
+                    *out_prev_ctrl = cur;
+                out_was_created = false;
+                return false;
+            }
+            if ((cur & ctrl_pool_migrating_bit) != 0) {
+                spin_wait_migrating(cur);
+                continue;
+            }
+            const uint64_t next = with_status(cur, status_e::scheduled);
+            if (control.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                if (out_prev_ctrl)
+                    *out_prev_ctrl = cur;
+                out_was_created = (st == status_e::created);
+                return true;
+            }
+        }
+    }
+
     bool task_object::claim_completion_for_end(uint32_t* out_pool_slot) noexcept {
         uint64_t cur = control.load(std::memory_order_acquire);
-        unsigned mig_spins = 0;
         for (;;) {
             if ((cur & ctrl_pool_migrating_bit) != 0) {
-                spin_backoff(mig_spins);
-                cur = control.load(std::memory_order_acquire);
+                spin_wait_migrating(cur);
                 continue;
             }
             if ((cur & static_cast<uint64_t>(state_f::completed)) != 0) {
@@ -217,6 +248,74 @@ namespace fast_task {
                                          ? extract_pool_slot(cur)
                                          : unassigned_pool_slot;
                 }
+                return true;
+            }
+        }
+    }
+
+    bool task_object::transition_running_to_suspended(
+        execution_mode mode,
+        bool yield_request,
+        bool& out_end_of_life,
+        bool& out_should_decrement,
+        uint32_t& out_acc_pool_slot,
+        bool& out_yield_transfer,
+        bool& out_invalid_transfer
+    ) noexcept {
+        uint64_t cur = control.load(std::memory_order_acquire);
+        for (;;) {
+            const auto st = extract_status(cur);
+            if (st == status_e::ended || st == status_e::cancelling) {
+                out_end_of_life = true;
+                out_yield_transfer = false;
+                out_invalid_transfer = false;
+                if (st == status_e::cancelling) {
+                    out_should_decrement = false;
+                    out_acc_pool_slot = unassigned_pool_slot;
+                    return true;
+                }
+                out_should_decrement = claim_completion_for_end(&out_acc_pool_slot) &&
+                                       (out_acc_pool_slot != unassigned_pool_slot);
+                return true;
+            }
+
+            if (mode == execution_mode::stackless_callback) {
+                out_end_of_life = false;
+                out_should_decrement = false;
+                out_acc_pool_slot = unassigned_pool_slot;
+                out_yield_transfer = yield_request;
+                out_invalid_transfer = false;
+                return false;
+            }
+
+            bool iter_yield = yield_request;
+            bool iter_invalid = false;
+            uint64_t next = cur;
+
+            if ((cur & static_cast<uint64_t>(state_f::resume_requested)) != 0) {
+                next &= ~static_cast<uint64_t>(state_f::resume_requested);
+                iter_yield = true;
+            } else if ((cur & static_cast<uint64_t>(state_f::cancellation_requested)) != 0 &&
+                       (cur & static_cast<uint64_t>(state_f::awaked)) == 0) {
+                next |= static_cast<uint64_t>(state_f::awaked);
+                iter_yield = true;
+#if FT_HARDENING_LEVEL >= FT_HARDENING_EXTENSIVE
+            } else if (mode != execution_mode::as_coroutine &&
+                       !iter_yield &&
+                       link_counter.load(std::memory_order_acquire) == 1) {
+                next |= static_cast<uint64_t>(state_f::invalid_switch_caught);
+                iter_invalid = true;
+#endif
+            }
+
+            const auto target_status = iter_yield ? status_e::scheduled : status_e::suspended;
+            next = with_status(next, target_status);
+            if (control.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                out_end_of_life = false;
+                out_should_decrement = false;
+                out_acc_pool_slot = unassigned_pool_slot;
+                out_yield_transfer = iter_yield;
+                out_invalid_transfer = iter_invalid;
                 return true;
             }
         }
@@ -331,7 +430,7 @@ namespace fast_task {
         if (!obj)
             return;
         if (obj->link_counter.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-            if (obj->active_timer_node.load(std::memory_order_relaxed) != nullptr)
+            if ((obj->control.load(std::memory_order_acquire) & task_object::ctrl_has_active_timer_bit) != 0)
                 cancel_and_free_task_timer(*obj);
 
             uint64_t ctrl = obj->control.load(std::memory_order_acquire);

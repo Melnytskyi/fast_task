@@ -35,6 +35,7 @@ namespace fast_task::file {
         }
         if (io::worker_io::prefer_batched_submission())
             return false;
+#ifdef __linux__
         while (out_bytes < size) {
             struct iovec iov{buf + out_bytes, size - out_bytes};
             const off_t p_off = (offset == UINT64_MAX) ? -1 : static_cast<off_t>(offset + out_bytes);
@@ -73,6 +74,14 @@ namespace fast_task::file {
             }
         }
         return true;
+#else
+        (void)offset;
+        (void)buf;
+        (void)size;
+        (void)required_full;
+        fast_io_mode.store(mode_async_only, std::memory_order_relaxed);
+        return false;
+#endif
     }
 
     bool file_manager::try_nowait_write(uint64_t offset, const char* buf, uint32_t size, uint32_t& out_bytes, io_errors& out_err) noexcept {
@@ -91,6 +100,7 @@ namespace fast_task::file {
             return false;
         if (io::worker_io::prefer_batched_submission())
             return false;
+#ifdef __linux__
         const int rw_flags = RWF_NOWAIT | (offset == UINT64_MAX ? RWF_APPEND : 0);
         while (out_bytes < size) {
             struct iovec iov{const_cast<char*>(buf + out_bytes), size - out_bytes};
@@ -133,6 +143,13 @@ namespace fast_task::file {
             }
         }
         return true;
+#else
+        (void)offset;
+        (void)buf;
+        (void)size;
+        fast_io_mode.store(mode_async_only, std::memory_order_relaxed);
+        return false;
+#endif
     }
 
     uint32_t file_manager::run_blocking_native_read(uint64_t offset, uint8_t* data, uint32_t size, bool require_all) {
@@ -166,8 +183,10 @@ namespace fast_task::file {
             return nullptr;
         };
         int mode = O_CLOEXEC;
+#ifdef O_DIRECT
         if (flags.no_buffering)
             mode |= O_DIRECT;
+#endif
 
         switch (open) {
         case open_mode::read:
@@ -204,7 +223,16 @@ namespace fast_task::file {
             return set_err("Invalid open action, expected open, always_new, create_new, open_exists or truncate_exists");
         }
 
+#ifdef __linux__
         const int fd = open64(path.c_str(), mode, 0644);
+#else
+        const int fd = ::open(path.c_str(), mode, 0644);
+        if (fd >= 0 && flags.no_buffering) {
+    #ifdef F_NOCACHE
+            (void)::fcntl(fd, F_NOCACHE, 1);
+    #endif
+        }
+#endif
         if (fd == -1) {
             switch (errno) {
             case ENOENT:
@@ -367,11 +395,20 @@ namespace fast_task::file {
             if (st.st_nlink == 0)
                 return "";
         }
-        char path[PATH_MAX];
+        char path[PATH_MAX]{};
+#ifdef __linux__
         ssize_t len = readlink(("/proc/self/fd/" + std::to_string(_handle)).c_str(), path, PATH_MAX);
         if (len == -1)
             return "";
         return std::string(path, len);
+#elif defined(__APPLE__) && defined(F_GETPATH)
+        if (::fcntl(_handle, F_GETPATH, path) == -1)
+            return "";
+        return std::string(path);
+#else
+        (void)path;
+        return "";
+#endif
     }
 
     void file_pending_state::release_ref(int8_t shard_idx) noexcept {

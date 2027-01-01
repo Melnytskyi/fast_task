@@ -43,6 +43,83 @@ namespace fast_task {
         }
     }
 
+    bool limiter::try_record_holder(size_t tid) {
+        bool is_reentrant = false;
+        std::exception_ptr push_ex;
+        {
+            fast_task::lock_guard guard(values.lock_check_lock);
+            if (values.lock_check.find(tid) != holder_set::npos) {
+                is_reentrant = true;
+            } else {
+                try {
+                    values.lock_check.push(tid);
+                } catch (...) {
+                    push_ex = std::current_exception();
+                }
+            }
+        }
+        if (is_reentrant) {
+            unchecked_unlock();
+            return false;
+        }
+        if (push_ex) {
+            unchecked_unlock();
+            std::rethrow_exception(push_ex);
+        }
+        return true;
+    }
+
+    void limiter::prepare_enter_wait(const task& t) {
+        const size_t self_id = t.get_id();
+        fast_task::lock_guard guard(values.lock_check_lock);
+        if (values.lock_check.find(self_id) != holder_set::npos)
+            throw std::logic_error("Dead lock. task try lock already locked task limiter");
+        const size_t max_thresh = values.max_threshold.load(std::memory_order_relaxed);
+        if (max_thresh > holder_set::inline_capacity && max_thresh <= 65536) {
+            const size_t needed_spill = max_thresh - holder_set::inline_capacity;
+            if (values.lock_check.spilled.capacity() < needed_spill)
+                values.lock_check.spilled.reserve(needed_spill);
+        } else if (values.lock_check.count >= holder_set::inline_capacity) {
+            const size_t needed_spill = values.lock_check.count - holder_set::inline_capacity + 16;
+            if (values.lock_check.spilled.capacity() < needed_spill)
+                values.lock_check.spilled.reserve(needed_spill);
+        }
+    }
+
+    bool limiter::enter_lock_cb(void* addr, const fast_task::task& t, futex::node_data, void* user_data) noexcept {
+        auto& st = *reinterpret_cast<std::atomic_size_t*>(addr);
+        auto* lim = static_cast<limiter*>(user_data);
+        const size_t tid = t.get_id();
+        size_t cur = st.load(std::memory_order_relaxed);
+        while ((cur & LIM_COUNT_MASK) > 0) {
+            if (st.compare_exchange_weak(cur, cur - 1, std::memory_order_acquire, std::memory_order_relaxed)) {
+                bool pushed = false;
+                {
+                    fast_task::lock_guard guard(lim->values.lock_check_lock);
+                    if (lim->values.lock_check.find(tid) == holder_set::npos) {
+                        try {
+                            lim->values.lock_check.push(tid);
+                            pushed = true;
+                        } catch (...) {
+                            pushed = false;
+                        }
+                    }
+                }
+                if (!pushed) {
+                    const size_t max = lim->values.max_threshold.load(std::memory_order_relaxed);
+                    size_t c = st.load(std::memory_order_relaxed);
+                    while ((c & LIM_COUNT_MASK) < max) {
+                        if (st.compare_exchange_weak(c, c + 1, std::memory_order_release, std::memory_order_relaxed))
+                            break;
+                    }
+                    return false;
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
     ptrdiff_t limiter::state_to_limiter_offset(const limiter* self) noexcept {
         static ptrdiff_t offset = reinterpret_cast<const char*>(&self->values.state) - reinterpret_cast<const char*>(self);
         return offset;
@@ -173,31 +250,8 @@ namespace fast_task {
         const size_t self_id = this_task::get_id();
         size_t expected = values.state.load(std::memory_order_relaxed);
         while ((expected & LIM_COUNT_MASK) > 0) {
-            if (values.state.compare_exchange_weak(expected, expected - 1, std::memory_order_acquire, std::memory_order_relaxed)) {
-                bool is_reentrant = false;
-                std::exception_ptr push_ex;
-                {
-                    fast_task::lock_guard guard(values.lock_check_lock);
-                    if (values.lock_check.find(self_id) != holder_set::npos) {
-                        is_reentrant = true;
-                    } else {
-                        try {
-                            values.lock_check.push(self_id);
-                        } catch (...) {
-                            push_ex = std::current_exception();
-                        }
-                    }
-                }
-                if (is_reentrant) {
-                    unchecked_unlock();
-                    return false;
-                }
-                if (push_ex) {
-                    unchecked_unlock();
-                    std::rethrow_exception(push_ex);
-                }
-                return true;
-            }
+            if (values.state.compare_exchange_weak(expected, expected - 1, std::memory_order_acquire, std::memory_order_relaxed))
+                return try_record_holder(self_id);
         }
         return false;
     }
@@ -209,31 +263,8 @@ namespace fast_task {
         size_t expected = values.state.load(std::memory_order_relaxed);
         while (true) {
             while ((expected & LIM_COUNT_MASK) > 0) {
-                if (values.state.compare_exchange_weak(expected, expected - 1, std::memory_order_acquire, std::memory_order_relaxed)) {
-                    bool is_reentrant = false;
-                    std::exception_ptr push_ex;
-                    {
-                        fast_task::lock_guard guard(values.lock_check_lock);
-                        if (values.lock_check.find(self_id) != holder_set::npos) {
-                            is_reentrant = true;
-                        } else {
-                            try {
-                                values.lock_check.push(self_id);
-                            } catch (...) {
-                                push_ex = std::current_exception();
-                            }
-                        }
-                    }
-                    if (is_reentrant) {
-                        unchecked_unlock();
-                        return false;
-                    }
-                    if (push_ex) {
-                        unchecked_unlock();
-                        std::rethrow_exception(push_ex);
-                    }
-                    return true;
-                }
+                if (values.state.compare_exchange_weak(expected, expected - 1, std::memory_order_acquire, std::memory_order_relaxed))
+                    return try_record_holder(self_id);
             }
             if (!deadlock_checked) {
                 deadlock_checked = true;
@@ -296,56 +327,7 @@ namespace fast_task {
 
     bool limiter::enter_wait(const task& task, enter_state& state) {
         interrupt_unsafe_region region;
-        {
-            const size_t self_id = task.get_id();
-            fast_task::lock_guard guard(values.lock_check_lock);
-            if (values.lock_check.find(self_id) != holder_set::npos)
-                throw std::logic_error("Dead lock. task try lock already locked task limiter");
-            const size_t max_thresh = values.max_threshold.load(std::memory_order_relaxed);
-            if (max_thresh > holder_set::inline_capacity && max_thresh <= 65536) {
-                const size_t needed_spill = max_thresh - holder_set::inline_capacity;
-                if (values.lock_check.spilled.capacity() < needed_spill)
-                    values.lock_check.spilled.reserve(needed_spill);
-            } else if (values.lock_check.count >= holder_set::inline_capacity) {
-                const size_t needed_spill = values.lock_check.count - holder_set::inline_capacity + 16;
-                if (values.lock_check.spilled.capacity() < needed_spill)
-                    values.lock_check.spilled.reserve(needed_spill);
-            }
-        }
-        auto lock_cb = [](void* addr, const fast_task::task& t, futex::node_data, void* user_data) noexcept -> bool {
-            auto& st = *reinterpret_cast<std::atomic_size_t*>(addr);
-            auto* lim = static_cast<limiter*>(user_data);
-            const size_t tid = t.get_id();
-            size_t cur = st.load(std::memory_order_relaxed);
-            while ((cur & LIM_COUNT_MASK) > 0) {
-                if (st.compare_exchange_weak(cur, cur - 1, std::memory_order_acquire, std::memory_order_relaxed)) {
-                    bool pushed = false;
-                    {
-                        fast_task::lock_guard guard(lim->values.lock_check_lock);
-                        if (lim->values.lock_check.find(tid) == holder_set::npos) {
-                            try {
-                                lim->values.lock_check.push(tid);
-                                pushed = true;
-                            } catch (...) {
-                                pushed = false;
-                            }
-                        }
-                    }
-                    if (!pushed) {
-                        const size_t max = lim->values.max_threshold.load(std::memory_order_relaxed);
-                        size_t c = st.load(std::memory_order_relaxed);
-                        while ((c & LIM_COUNT_MASK) < max) {
-                            if (st.compare_exchange_weak(c, c + 1, std::memory_order_release, std::memory_order_relaxed))
-                                break;
-                        }
-                        return false;
-                    }
-                    return true;
-                }
-            }
-            return false;
-        };
-
+        prepare_enter_wait(task);
         size_t expected = values.state.load(std::memory_order_relaxed);
         while ((expected & LIM_COUNT_MASK) > 0) {
             if (values.state.compare_exchange_weak(expected, expected - 1, std::memory_order_acquire, std::memory_order_relaxed)) {
@@ -357,7 +339,7 @@ namespace fast_task {
             task,
             &values.state,
             &lim_enter_check_callback,
-            lock_cb,
+            &limiter::enter_lock_cb,
             state,
             this,
             {0},
@@ -368,56 +350,7 @@ namespace fast_task {
     bool limiter::enter_wait_until(const task& task, enter_state& state, enter_state& timer_state, fast_task::time_point time_point) {
         interrupt_unsafe_region region;
         get_data(task).set_time_end(false);
-        {
-            const size_t self_id = task.get_id();
-            fast_task::lock_guard guard(values.lock_check_lock);
-            if (values.lock_check.find(self_id) != holder_set::npos)
-                throw std::logic_error("Dead lock. task try lock already locked task limiter");
-            const size_t max_thresh = values.max_threshold.load(std::memory_order_relaxed);
-            if (max_thresh > holder_set::inline_capacity && max_thresh <= 65536) {
-                const size_t needed_spill = max_thresh - holder_set::inline_capacity;
-                if (values.lock_check.spilled.capacity() < needed_spill)
-                    values.lock_check.spilled.reserve(needed_spill);
-            } else if (values.lock_check.count >= holder_set::inline_capacity) {
-                const size_t needed_spill = values.lock_check.count - holder_set::inline_capacity + 16;
-                if (values.lock_check.spilled.capacity() < needed_spill)
-                    values.lock_check.spilled.reserve(needed_spill);
-            }
-        }
-        auto lock_cb = [](void* addr, const fast_task::task& t, futex::node_data, void* user_data) noexcept -> bool {
-            auto& st = *reinterpret_cast<std::atomic_size_t*>(addr);
-            auto* lim = static_cast<limiter*>(user_data);
-            const size_t tid = t.get_id();
-            size_t cur = st.load(std::memory_order_relaxed);
-            while ((cur & LIM_COUNT_MASK) > 0) {
-                if (st.compare_exchange_weak(cur, cur - 1, std::memory_order_acquire, std::memory_order_relaxed)) {
-                    bool pushed = false;
-                    {
-                        fast_task::lock_guard guard(lim->values.lock_check_lock);
-                        if (lim->values.lock_check.find(tid) == holder_set::npos) {
-                            try {
-                                lim->values.lock_check.push(tid);
-                                pushed = true;
-                            } catch (...) {
-                                pushed = false;
-                            }
-                        }
-                    }
-                    if (!pushed) {
-                        const size_t max = lim->values.max_threshold.load(std::memory_order_relaxed);
-                        size_t c = st.load(std::memory_order_relaxed);
-                        while ((c & LIM_COUNT_MASK) < max) {
-                            if (st.compare_exchange_weak(c, c + 1, std::memory_order_release, std::memory_order_relaxed))
-                                break;
-                        }
-                        return false;
-                    }
-                    return true;
-                }
-            }
-            return false;
-        };
-
+        prepare_enter_wait(task);
         size_t expected = values.state.load(std::memory_order_relaxed);
         while ((expected & LIM_COUNT_MASK) > 0) {
             if (values.state.compare_exchange_weak(expected, expected - 1, std::memory_order_acquire, std::memory_order_relaxed)) {
@@ -429,7 +362,7 @@ namespace fast_task {
             task,
             &values.state,
             &lim_enter_check_callback,
-            lock_cb,
+            &limiter::enter_lock_cb,
             state,
             timer_state,
             time_point,

@@ -50,11 +50,6 @@ namespace fast_task::net {
 
     void init_win_fns(SOCKET sock);
 
-    struct sync_waiter_scope : detail::sync_waiter_scope_impl<native_waiter> {
-        explicit sync_waiter_scope(native_waiter* w) noexcept
-            : detail::sync_waiter_scope_impl<native_waiter>(tl_sync_waiter, w) {}
-    };
-
     template <class EnterFn>
     inline void wait_sync_net_op(EnterFn&& enter_fn) {
         detail::wait_sync_net_op_impl(
@@ -244,8 +239,7 @@ namespace fast_task::net {
             (void)::CancelIoEx(ch, &ns->overlapped);
     }
 
-    inline bool arm_win_net_deadline(native_state& ns, uint32_t timeout_ms = 0) noexcept {
-        const auto awaiter_dl = fast_task::consume_next_io_deadline();
+    inline bool arm_win_net_deadline(native_state& ns, fast_task::time_point awaiter_dl, uint32_t timeout_ms = 0) noexcept {
         fast_task::time_point effective_dl = awaiter_dl;
         bool is_awaiter = (awaiter_dl != fast_task::time_point::max());
         if (timeout_ms > 0) {
@@ -266,6 +260,48 @@ namespace fast_task::net {
             ns.error = is_awaiter ? WSA_OPERATION_ABORTED : WSAETIMEDOUT;
             return false;
         }
+        return true;
+    }
+
+    template <class StartFn, class SyncOkFn, class FailFn>
+    inline bool submit_win_sock_op(
+        native_state& ns,
+        SOCKET sock,
+        bool skip_iocp,
+        fast_task::time_point awaiter_dl,
+        uint32_t timeout_ms,
+        const task& t,
+        StartFn&& start_fn,
+        SyncOkFn&& on_sync_ok,
+        FailFn&& on_fail
+    ) {
+        if (!arm_win_net_deadline(ns, awaiter_dl, timeout_ms)) {
+            on_fail(ns.error);
+            return true;
+        }
+        ns.awaiting_task = t;
+        ns.error = WSA_IO_PENDING;
+        ns.arm_cancel(reinterpret_cast<HANDLE>(sock));
+        io::on_win_op_started();
+        if (start_fn()) {
+            if (!skip_iocp)
+                return false;
+            ns.disarm_cancel();
+            fast_task::io_deadline_node::disarm(ns.deadline);
+            io::on_win_op_finished();
+            ns.error = 0;
+            on_sync_ok();
+            return true;
+        }
+        const int err = ::WSAGetLastError();
+        if (err == WSA_IO_PENDING || err == ERROR_IO_PENDING)
+            return false;
+        ns.disarm_cancel();
+        fast_task::io_deadline_node::disarm(ns.deadline);
+        io::on_win_op_finished();
+        ns.error = err;
+        ns.awaiting_task.reset();
+        on_fail(err);
         return true;
     }
 

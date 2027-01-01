@@ -9,15 +9,18 @@
 
 #include <tasks/io/io_platform.hpp>
 
-#if FT_OS_LINUX
+#if FT_OS_POSIX
 
 #include <atomic>
+#include <cerrno>
+#include <csignal>
 #include <concurrentqueue/moodycamel/concurrentqueue.h>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <mutex>
 #include <new>
+#include <time.h>
 #include <type_traits>
 #include <unistd.h>
 #include <unordered_map>
@@ -32,8 +35,53 @@ namespace fast_task::util {
     void driver_notify_io_submission_no_spawn() noexcept;
 }
 
+namespace fast_task::scheduler::io {
+    struct custom_backend_vtable;
+}
+
 namespace fast_task::io {
     namespace detail {
+        struct FT_API_LOCAL sigpipe_guard {
+            sigset_t old_mask{};
+            sigset_t pipe_mask{};
+            bool blocked_here = false;
+            bool drain_on_exit = false;
+
+            explicit sigpipe_guard(bool active = true, bool drain_unconditionally = true) noexcept
+                : drain_on_exit(drain_unconditionally) {
+                if (!active)
+                    return;
+                sigemptyset(&pipe_mask);
+                sigaddset(&pipe_mask, SIGPIPE);
+                if (::pthread_sigmask(SIG_BLOCK, &pipe_mask, &old_mask) == 0)
+                    blocked_here = (sigismember(&old_mask, SIGPIPE) == 0);
+            }
+
+            void mark_epipe() noexcept {
+                drain_on_exit = true;
+            }
+
+            ~sigpipe_guard() noexcept {
+                if (!blocked_here)
+                    return;
+                const int saved_errno = errno;
+                if (drain_on_exit) {
+#if !defined(__APPLE__)
+                    struct timespec ts{0, 0};
+                    int rc;
+                    do {
+                        rc = ::sigtimedwait(&pipe_mask, nullptr, &ts);
+                    } while (rc < 0 && errno == EINTR);
+#endif
+                }
+                ::pthread_sigmask(SIG_SETMASK, &old_mask, nullptr);
+                errno = saved_errno;
+            }
+
+            sigpipe_guard(const sigpipe_guard&) = delete;
+            sigpipe_guard& operator=(const sigpipe_guard&) = delete;
+        };
+
         enum class operations : uint8_t {
             nop,
             connect,
@@ -51,7 +99,6 @@ namespace fast_task::io {
             readv,
             poll_add,
             async_cancel,
-            sendv_file_postfix,
             fsync,
         };
 
@@ -108,15 +155,6 @@ namespace fast_task::io {
             socklen_t len;
         };
 
-        struct send_file_v_args {
-            const void* prefix;
-            uint32_t prefix_len;
-            uint32_t pipe_buffered;
-            const void* postfix;
-            uint32_t postfix_len;
-            uint8_t splice_stage;
-        };
-
         struct file_comp_args {
             io_request* next;
             int32_t res;
@@ -144,7 +182,7 @@ namespace fast_task::io {
             union {
                 addr_recv_args addr_recv;
                 addr_target_args addr_target;
-                send_file_v_args send_file_v;
+                send_file_v_args* send_file_v;
                 void* cancel_target;
                 file_comp_args file_comp;
             };
@@ -233,6 +271,27 @@ namespace fast_task::io {
 
         void wake_eventfd(int fd) noexcept;
         void drain_eventfd(int fd) noexcept;
+        int create_wakeup_fd(int& out_write_fd) noexcept;
+
+        // Shared completion helper unifying callback invocation, guard, and error safety across backends.
+        template <bool FinishGlobalOp>
+        inline void complete_io_handle(io_request* h, int32_t res, uint32_t flags) noexcept {
+            if (!h)
+                return;
+            completing_request_guard comp_guard(h);
+            auto cb = linux_io_access::callback(h);
+            if constexpr (FinishGlobalOp)
+                on_io_op_finished();
+            if (!cb) {
+                h->mark_completed();
+                return;
+            }
+            try {
+                cb(h, res, flags);
+            } catch (...) {
+                h->mark_completed();
+            }
+        }
 
         // Low-bit pointer tag on io_request::owner_engine_ distinguishes Tier-1 worker_uring
         // rings (bit 0 == 1) from Tier-2 shared linux_io_backend engines (bit 0 == 0).
@@ -245,12 +304,16 @@ namespace fast_task::io {
 
         struct FT_API_LOCAL linux_io_backend : io_backend, linux_io_engine {
             int wakeup_eventfd = -1;
+            int wakeup_write_fd = -1; // On macOS/BSD self-pipe: write end (!= wakeup_eventfd); on Linux: -1.
             int init_error = 0;
             moodycamel::ConcurrentQueue<io_request*> queue;
             std::atomic<uint32_t> pending_submissions{0};
             std::atomic<bool> wake_sent{false};
 
             ~linux_io_backend() override {
+                if (wakeup_write_fd >= 0 && wakeup_write_fd != wakeup_eventfd)
+                    ::close(wakeup_write_fd);
+                wakeup_write_fd = -1;
                 if (wakeup_eventfd >= 0) {
                     ::close(wakeup_eventfd);
                     wakeup_eventfd = -1;
@@ -258,7 +321,7 @@ namespace fast_task::io {
             }
 
             void wake() noexcept override {
-                wake_eventfd(wakeup_eventfd);
+                wake_eventfd(wakeup_write_fd >= 0 ? wakeup_write_fd : wakeup_eventfd);
             }
 
             void notify_submission_coalesced(bool allow_spawn) noexcept {
@@ -284,34 +347,57 @@ namespace fast_task::io {
                     submit(handles[i], allow_spawn, pre_marked);
             }
             virtual void cleanup_fd(int) noexcept {}
-            virtual void unregister_fixed_fd(int) noexcept {}
             virtual bool is_fd_epoch_current(int, uint32_t) noexcept {
                 return true;
             }
         };
 
-        struct FT_API_LOCAL file_pool_state {
+        enum class blocking_lane : uint8_t {
+            fast = 0, // Local disk I/O (pread/pwrite/fsync)
+            slow = 1, // Unbounded / network-blocking ops (DNS fallback, slow mounts)
+        };
+
+        struct FT_API_LOCAL blocking_pool_lane_config {
+            uint16_t max_threads = 0; // 0 = auto (fast: clamp(hw, 2, 4), slow: clamp(hw, 2, 8))
+            uint32_t max_queue = 0;   // 0 = unbounded
+        };
+
+        struct FT_API_LOCAL blocking_pool_lane {
             std::mutex mtx;
             std::condition_variable cv;
             io_request* submit_head = nullptr;
             io_request* submit_tail = nullptr;
+            uint32_t queued_count = 0;
+            uint32_t max_queue = 0;
             std::vector<fast_task::native::thread> threads;
-            uint16_t max_threads = 0; // 0 = auto clamp(hw_concurrency, 2, 4)
+            uint16_t max_threads = 0;
             bool starting = false;
             bool started = false;
             bool stop = false;
+        };
 
+        struct FT_API_LOCAL file_pool_state {
+            blocking_pool_lane lanes[2];
             std::mutex comp_mtx;
             io_request* comp_head = nullptr;
             io_request* comp_tail = nullptr;
             std::atomic<uint32_t> ready_completions{0};
+            std::atomic<linux_io_backend*> bound_backend{nullptr};
+
+            void configure(blocking_pool_lane_config fast_cfg, blocking_pool_lane_config slow_cfg = {}) noexcept {
+                lanes[0].max_threads = fast_cfg.max_threads;
+                lanes[0].max_queue = fast_cfg.max_queue;
+                lanes[1].max_threads = slow_cfg.max_threads;
+                lanes[1].max_queue = slow_cfg.max_queue;
+            }
         };
 
+        file_pool_state& get_global_blocking_pool();
         ssize_t raw_pwrite_append(int fd, const void* buf, uint32_t len) noexcept;
         int32_t fallback_append_write(int fd, const void* buf, uint32_t len) noexcept;
 
         int32_t file_pool_execute_inline(linux_io_backend& base, io_request* handle) noexcept;
-        void file_pool_submit(linux_io_backend& base, file_pool_state& fp, io_request* handle);
+        void file_pool_submit(linux_io_backend& base, file_pool_state& fp, io_request* handle, blocking_lane lane = blocking_lane::fast);
         bool file_pool_try_cancel(file_pool_state& fp, io_request* target) noexcept;
         io_request* file_pool_cancel_fd(file_pool_state& fp, int fd) noexcept;
         bool file_pool_drain_completions(linux_io_backend& base, file_pool_state& fp, void (*complete_fn)(linux_io_backend&, io_request*, int32_t, uint32_t) noexcept) noexcept;
@@ -324,9 +410,29 @@ namespace fast_task::io {
 
         struct epoll_options {
             uint16_t file_pool_threads = 0;      // 0 = auto (clamp(hw_concurrency, 2, 4))
+            uint16_t slow_pool_threads = 0;      // 0 = auto (lazy up to clamp(hw_concurrency, 2, 8))
+            uint32_t max_fast_queue = 0;         // 0 = unbounded
+            uint32_t max_slow_queue = 0;         // 0 = unbounded
             bool file_inline_on_worker = false;  // epoll_file_mode::inline_on_worker
             uint32_t fast_fd_table_limit = 4096; // flat vector limit before hash-map fallback
             uint16_t max_events_per_wait = 64;   // epoll_wait batch size [8, 512]
+        };
+
+        struct posix_poll_options {
+            blocking_pool_lane_config fast_lane{};
+            blocking_pool_lane_config slow_lane{};
+        };
+
+        struct thread_pool_options {
+            blocking_pool_lane_config fast_lane{};
+            blocking_pool_lane_config slow_lane{};
+        };
+
+        struct kqueue_options {
+            uint32_t fast_fd_table_limit = 4096;
+            uint16_t max_events_per_wait = 64;
+            blocking_pool_lane_config fast_lane{};
+            blocking_pool_lane_config slow_lane{};
         };
 
         struct uring_options {
@@ -342,6 +448,18 @@ namespace fast_task::io {
         linux_io_backend* try_create_uring_reactor(int wakeup_eventfd, int& out_err, const uring_options& opts = {});
 #endif
         linux_io_backend* create_epoll_reactor(int wakeup_eventfd, int& out_err, const epoll_options& opts = {});
+        linux_io_backend* create_posix_poll_reactor(int wakeup_fd, int& out_err, const posix_poll_options& opts = {});
+        linux_io_backend* create_thread_pool_reactor(int wakeup_fd, int& out_err, const thread_pool_options& opts = {});
+#if FT_HAS_KQUEUE
+        linux_io_backend* create_kqueue_reactor(int wakeup_fd, int& out_err, const kqueue_options& opts = {});
+#endif
+        linux_io_backend* create_custom_reactor(
+            int wakeup_fd,
+            const scheduler::io::custom_backend_vtable* vtable,
+            blocking_pool_lane_config fast_lane,
+            blocking_pool_lane_config slow_lane,
+            int& out_err
+        );
     }
 }
 

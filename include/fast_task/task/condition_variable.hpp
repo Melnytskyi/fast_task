@@ -240,9 +240,16 @@ namespace fast_task {
         template <class mut>
         void wait(mut& mtx) {
             fast_task::unique_lock<mutex> lock(_mutex);
-            relock_guard<mut> relock(mtx);
-            _cond.wait(lock);
+            mtx.unlock();
+            try {
+                _cond.wait(lock);
+            } catch (...) {
+                lock.unlock();
+                mtx.lock();
+                throw;
+            }
             lock.unlock();
+            mtx.lock();
         }
 
         template <class mut, class Rep, class Period>
@@ -253,9 +260,17 @@ namespace fast_task {
         template <class mut>
         bool wait_until(mut& mtx, fast_task::time_point time) {
             fast_task::unique_lock<mutex> lock(_mutex);
-            relock_guard<mut> relock(mtx);
-            bool ret = _cond.wait_until(lock, time);
+            mtx.unlock();
+            bool ret = false;
+            try {
+                ret = _cond.wait_until(lock, time);
+            } catch (...) {
+                lock.unlock();
+                mtx.lock();
+                throw;
+            }
             lock.unlock();
+            mtx.lock();
             return ret;
         }
     };

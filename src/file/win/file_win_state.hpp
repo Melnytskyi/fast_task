@@ -273,7 +273,7 @@ namespace fast_task::file {
         void handle_progress(uint32_t len) noexcept;
         void handle_win_error(DWORD err, uint32_t len) noexcept;
         void handle_status(NTSTATUS st, uint32_t len) noexcept;
-        bool start(const task& t);
+        bool start(const task& t, fast_task::time_point deadline = fast_task::time_point::max());
     };
 }
 

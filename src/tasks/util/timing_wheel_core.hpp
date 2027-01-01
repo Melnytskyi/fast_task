@@ -151,8 +151,10 @@ namespace fast_task {
 
         void finish_detach_locked(timer_node& n, Hooks& hooks) noexcept {
             const uint32_t gen = (n.state_flags.load(std::memory_order_relaxed) >> timer_node::gen_shift) & timer_node::gen_mask;
-            n.state_flags.store((gen << timer_node::gen_shift) | timer_node::fired_bit, std::memory_order_release);
+            // Clear owner_wheel BEFORE clearing armed_bit so a concurrent ~timer_node()
+            // observing armed_bit == 0 is guaranteed no thread will touch n again.
             hooks.on_node_detached(n);
+            n.state_flags.store((gen << timer_node::gen_shift) | timer_node::fired_bit, std::memory_order_release);
             const size_t remaining = live_count_.load(std::memory_order_relaxed) - 1;
             live_count_.store(remaining, std::memory_order_release);
             if (remaining == 0)
@@ -210,18 +212,16 @@ namespace fast_task {
         remove_result cancel_locked(timer_node& n, task_object*& out_release, Hooks& hooks) noexcept {
             out_release = nullptr;
             const uint32_t st = n.state_flags.load(std::memory_order_relaxed);
-            if ((st & timer_node::armed_bit) == 0) {
-                hooks.on_node_detached(n);
+            if ((st & timer_node::armed_bit) == 0)
                 return (st & timer_node::fired_bit) != 0 ? remove_result::fired : remove_result::not_armed;
-            }
             const uint64_t cancelled_tick = n.deadline_tick;
             unlink_locked(n);
             if (!n.payload.get_is_callback())
                 out_release = n.payload.task_target;
             n.payload.task_target = nullptr;
             n.payload.cb_ctx = nullptr;
-            n.state_flags.store(st & ~timer_node::armed_bit, std::memory_order_release);
             hooks.on_node_detached(n);
+            n.state_flags.store(st & ~timer_node::armed_bit, std::memory_order_release);
             const size_t remaining = live_count_.load(std::memory_order_relaxed) - 1;
             live_count_.store(remaining, std::memory_order_release);
             if (remaining == 0) {

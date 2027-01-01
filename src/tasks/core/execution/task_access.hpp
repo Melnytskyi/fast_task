@@ -78,17 +78,17 @@ namespace fast_task {
         return *task->obj;
     }
 
-    inline task_object::fiber_stack_header* FT_API_LOCAL get_fiber_header(const task_object* obj) noexcept {
+    FT_API_LOCAL inline task_object::fiber_stack_header* get_fiber_header(const task_object* obj) noexcept {
         return obj ? obj->fiber_hdr.load(std::memory_order_acquire) : nullptr;
     }
 
-    inline task_object::fiber_stack_header* FT_API_LOCAL get_fiber_header(const class task& t) noexcept {
+    FT_API_LOCAL inline task_object::fiber_stack_header* get_fiber_header(const class task& t) noexcept {
         return t ? get_fiber_header(&get_data(t)) : nullptr;
     }
 
 #ifdef BOOST_USE_WINFIB
     FT_API_LOCAL task_object::fiber_stack_header* acquire_winfib_header() noexcept;
-    void FT_API_LOCAL release_winfib_header(task_object::fiber_stack_header* hdr) noexcept;
+    FT_API_LOCAL void release_winfib_header(task_object::fiber_stack_header* hdr) noexcept;
 #endif
 
     inline void FT_API_LOCAL release_fiber_header(task_object& obj) noexcept {

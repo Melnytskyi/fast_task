@@ -363,8 +363,6 @@ namespace fast_task {
         static futex::check_result read_probe(void* state_address, void*) noexcept;
         static futex::check_result write_probe(void* state_address, void*) noexcept;
 
-        static size_t wake_writers(private_values& values, size_t count);
-        static size_t wake_readers(private_values& values);
         static void reader_left(private_values& values, uint64_t state) noexcept;
         static void read_rollback_cb(void* state_address) noexcept;
         static void write_rollback_cb(void* state_address, size_t task_id) noexcept;

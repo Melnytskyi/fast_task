@@ -125,9 +125,8 @@ namespace fast_task::file {
         finish(errno_to_io_error(err));
     }
 
-    bool file_enter_state::start_after_begin(const task& t, uint32_t initial_bytes, bool already_begun) {
+    bool file_enter_state::start_after_begin(const task& t, uint32_t initial_bytes, bool already_begun, fast_task::time_point dl) {
         if (buffer_size == 0) {
-            clear_next_io_deadline();
             error = io_errors::no_error;
             if (out_bytes)
                 *out_bytes = 0;
@@ -137,7 +136,6 @@ namespace fast_task::file {
         }
         if (!already_begun) {
             if (pending_state && !pending_state->begin_op()) {
-                clear_next_io_deadline();
                 error = io_errors::operation_canceled;
                 if (out_bytes)
                     *out_bytes = 0;
@@ -146,7 +144,6 @@ namespace fast_task::file {
         }
         has_pending_op = (pending_state != nullptr);
         fullifed_bytes = initial_bytes;
-        const auto dl = consume_next_io_deadline();
         if (dl != fast_task::time_point::max()) {
             awaiter_deadline = io_deadline_node::arm_at(dl, this, &cancel_file_op_linux);
             if (awaiter_deadline == io_deadline_node::already_expired_sentinel()) {
@@ -194,31 +191,31 @@ namespace fast_task::file {
     void store_sync_file_enter_result(opaque_file_state& state, io_errors err, uint32_t bytes) noexcept {
         state.release();
         new (state.data) file_enter_header{err, bytes};
-        state.state_kind = 2;
+        state.destruct = &internal::sync_file_state_noop_dtor;
     }
 
     static_assert(sizeof(file_enter_state) <= sizeof(opaque_file_state::data), "file_enter_state exceeds opaque_file_state");
     static_assert(alignof(file_enter_state) <= alignof(opaque_file_state), "file_enter_state alignment exceeds opaque_file_state");
 
     io_errors opaque_file_state::get_error() const noexcept {
-        if (state_kind == 0)
+        if (!destruct)
             return io_errors::no_error;
-        if (state_kind == 2)
+        if (destruct == &internal::sync_file_state_noop_dtor)
             return std::launder(reinterpret_cast<const file_enter_header*>(data))->error;
         return std::launder(reinterpret_cast<const file_enter_state*>(data))->error;
     }
 
     uint32_t opaque_file_state::get_bytes() const noexcept {
-        if (state_kind == 0)
+        if (!destruct)
             return 0;
-        if (state_kind == 2)
+        if (destruct == &internal::sync_file_state_noop_dtor)
             return std::launder(reinterpret_cast<const file_enter_header*>(data))->fullifed_bytes;
         return std::launder(reinterpret_cast<const file_enter_state*>(data))->fullifed_bytes;
     }
 
     namespace detail {
         bool file_state_timed_out(const opaque_file_state& state) noexcept {
-            if (state.state_kind != 1)
+            if (!state.destruct || state.destruct == &internal::sync_file_state_noop_dtor)
                 return false;
             return std::launder(reinterpret_cast<const file_enter_state*>(state.data))->awaiter_timed_out;
         }

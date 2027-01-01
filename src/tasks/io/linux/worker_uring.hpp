@@ -49,8 +49,6 @@ namespace fast_task::io {
             io_request* cancel_req,
             bool& out_submitted_local
         ) noexcept;
-
-        bool is_current_worker_ring(const linux_io_engine* engine) noexcept;
     }
 }
 

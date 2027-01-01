@@ -7,6 +7,7 @@
 #ifndef FAST_TASK_INCLUDE_FILE_STREAM
 #define FAST_TASK_INCLUDE_FILE_STREAM
 
+#include "../file.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -171,7 +172,11 @@ namespace fast_task::file {
         int flush_buffer() {
             std::ptrdiff_t n = pptr() - pbase();
             if (n > 0) {
-                _handle.write(reinterpret_cast<const uint8_t*>(pbase()), static_cast<uint32_t>(n));
+                try {
+                    _handle.write(reinterpret_cast<const uint8_t*>(pbase()), static_cast<uint32_t>(n));
+                } catch (...) {
+                    return -1;
+                }
                 pbump(static_cast<int>(-n));
             }
             return 0;

@@ -38,8 +38,6 @@ namespace fast_task::util {
 namespace fast_task::io {
     namespace {
         constexpr ULONG_PTR WAKEUP_KEY = 0;
-        std::atomic<bool> g_skip_iocp_on_sync_success{true};
-        std::atomic<uint64_t> g_iocp_epoch{1};
 
         struct ft_file_completion_info {
             HANDLE Port;
@@ -67,10 +65,10 @@ namespace fast_task::io {
             uint32_t shutdown_drain_timeout_ms = 2000;
 
             explicit iocp_reactor_state(const iocp_options& opts)
-                : port_epoch(g_iocp_epoch.fetch_add(1, std::memory_order_acq_rel)),
+                : port_epoch(detail::reactor_context().iocp_epoch.fetch_add(1, std::memory_order_acq_rel)),
                   dequeue_batch_size(static_cast<ULONG>(std::clamp<uint16_t>(opts.dequeue_batch_size, 1, 256))),
                   shutdown_drain_timeout_ms(opts.shutdown_drain_timeout_ms > 0 ? opts.shutdown_drain_timeout_ms : 2000u) {
-                g_skip_iocp_on_sync_success.store(opts.skip_completion_port_on_sync_success, std::memory_order_release);
+                detail::reactor_context().skip_iocp_on_sync_success.store(opts.skip_completion_port_on_sync_success, std::memory_order_release);
                 hCompletionPort = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, opts.concurrency_hint);
                 if (hCompletionPort == NULL)
                     throw std::runtime_error("CreateIoCompletionPort failed");
@@ -338,7 +336,7 @@ namespace fast_task::io {
     }
 
     bool iocp_skip_completion_on_sync_success() noexcept {
-        return g_skip_iocp_on_sync_success.load(std::memory_order_acquire);
+        return detail::reactor_context().skip_iocp_on_sync_success.load(std::memory_order_acquire);
     }
 
     bool register_handle(HANDLE hFile, void* data) {

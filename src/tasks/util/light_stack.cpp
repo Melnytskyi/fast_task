@@ -25,6 +25,54 @@ namespace fast_task {
     bool light_stack::flush_used_stacks = 0;
     size_t light_stack::max_buffer_size = 0;
 
+    static constexpr size_t kTlsStackCacheCap = 4;
+
+    struct tls_stack_cache {
+        stack_context slots[kTlsStackCacheCap]{};
+        size_t count = 0;
+
+        bool pop(size_t min_size, stack_context& out) noexcept;
+        bool push(const stack_context& sctx) noexcept;
+        void drain() noexcept;
+        ~tls_stack_cache() noexcept;
+    };
+
+    static void destroy_stack(stack_context& sctx);
+    static void cache_stack(stack_context& sctx, bool limited);
+
+    static thread_local tls_stack_cache g_tls_stacks;
+
+    bool tls_stack_cache::pop(size_t min_size, stack_context& out) noexcept {
+        for (size_t i = count; i > 0; --i) {
+            if (slots[i - 1].size >= min_size) {
+                out = slots[i - 1];
+                slots[i - 1] = slots[--count];
+                slots[count] = {};
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool tls_stack_cache::push(const stack_context& sctx) noexcept {
+        if (count >= kTlsStackCacheCap)
+            return false;
+        slots[count++] = sctx;
+        return true;
+    }
+
+    void tls_stack_cache::drain() noexcept {
+        while (count > 0) {
+            stack_context s = slots[--count];
+            slots[count] = {};
+            destroy_stack(s);
+        }
+    }
+
+    tls_stack_cache::~tls_stack_cache() noexcept {
+        drain();
+    }
+
     static moodycamel::ConcurrentQueue<stack_context>* get_stack_pool(bool create) {
         if (!stack_pool_alive.load(std::memory_order_acquire))
             return nullptr;
@@ -107,6 +155,15 @@ namespace fast_task {
         const size_t size__ = std::max(((size + guard_page_size + page_size - 1) / page_size) * page_size, min_stack_size);
 
         stack_context result;
+        if (g_tls_stacks.pop(size__, result)) {
+            if (flush_used_stacks) {
+                const size_t max_clear = result.size > guard_page_size ? result.size - guard_page_size : 0;
+                const size_t clear_size = std::min(page_size * 3, max_clear);
+                if (clear_size > 0)
+                    memset(static_cast<char*>(result.sp) - clear_size, 0xCC, clear_size);
+            }
+            return result;
+        }
         if (auto* pool = get_stack_pool(false)) {
             while (pool->try_dequeue(result)) {
                 stack_allocations_buffer--;
@@ -126,13 +183,21 @@ namespace fast_task {
         return create_stack(size__);
     }
 }
-#elif PLATFORM_LINUX
+#elif PLATFORM_POSIX
     #include <sys/mman.h>
     #include <sys/stat.h>
     #include <unistd.h>
     #include <unordered_map>
-    #include <valgrind/memcheck.h>
-    #include <valgrind/valgrind.h>
+    #if __has_include(<valgrind/memcheck.h>) && __has_include(<valgrind/valgrind.h>)
+        #include <valgrind/memcheck.h>
+        #include <valgrind/valgrind.h>
+        #define FT_LS_VALGRIND 1
+    #else
+        #define FT_LS_VALGRIND 0
+    #endif
+    #ifndef MAP_ANONYMOUS
+        #define MAP_ANONYMOUS MAP_ANON
+    #endif
 
     #if defined(__SANITIZE_ADDRESS__)
         #define FT_LS_ASAN 1
@@ -153,16 +218,22 @@ namespace fast_task {
     static const size_t page_size = boost::context::stack_traits::page_size();
     static const size_t guard_page_size = page_size * FT_GUARD_PAGE_COUNT;
 
+    #if FT_LS_VALGRIND
     struct valgrind_stack_registry {
         std::mutex mtx;
         std::unordered_map<void*, unsigned> ids;
     };
     static valgrind_stack_registry valgrind_registry;
+    #endif
 
     stack_context create_stack(size_t size) {
         const size_t min_stack_size = page_size * (3 + FT_GUARD_PAGE_COUNT);
         size_t total_size = std::max(size, min_stack_size);
-        void* vp = mmap(nullptr, total_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        int mmap_flags = MAP_PRIVATE | MAP_ANONYMOUS;
+    #if PLATFORM_OPENBSD
+        mmap_flags |= MAP_STACK;
+    #endif
+        void* vp = mmap(nullptr, total_size, PROT_READ | PROT_WRITE, mmap_flags, -1, 0);
         if (vp == MAP_FAILED)
             throw std::bad_alloc();
 
@@ -173,6 +244,7 @@ namespace fast_task {
         }
     #endif
 
+    #if FT_LS_VALGRIND
         if (RUNNING_ON_VALGRIND) {
             [[maybe_unused]] void* stack_bottom = static_cast<uint8_t*>(vp) + guard_page_size;
             [[maybe_unused]] void* stack_top = static_cast<uint8_t*>(vp) + total_size;
@@ -180,6 +252,7 @@ namespace fast_task {
             std::lock_guard<std::mutex> lock(valgrind_registry.mtx);
             valgrind_registry.ids[vp] = id;
         }
+    #endif
 
         stack_context sctx;
         sctx.size = total_size;
@@ -192,6 +265,7 @@ namespace fast_task {
             return;
 
         void* vp = static_cast<char*>(sctx.sp) - sctx.size;
+    #if FT_LS_VALGRIND
         if (RUNNING_ON_VALGRIND) {
             std::lock_guard<std::mutex> lock(valgrind_registry.mtx);
             auto it = valgrind_registry.ids.find(vp);
@@ -200,6 +274,7 @@ namespace fast_task {
                 valgrind_registry.ids.erase(it);
             }
         }
+    #endif
 
         munmap(vp, sctx.size);
         sctx.sp = nullptr;
@@ -213,6 +288,23 @@ namespace fast_task {
         const size_t size__ = std::max(((size + guard_page_size + page_size - 1) / page_size) * page_size, min_stack_size);
 
         stack_context result;
+        if (g_tls_stacks.pop(size__, result)) {
+            if (flush_used_stacks) {
+                auto* stack_base = static_cast<char*>(result.sp) - result.size;
+                const size_t clear_offset = std::min(guard_page_size, result.size);
+                if (clear_offset < result.size)
+                    memset(stack_base + clear_offset, 0xCC, result.size - clear_offset);
+            }
+    #ifdef FT_LS_ASAN
+            {
+                auto* stack_base = static_cast<char*>(result.sp) - result.size;
+                const size_t clear_offset = std::min(guard_page_size, result.size);
+                if (clear_offset < result.size)
+                    __asan_unpoison_memory_region(stack_base + clear_offset, result.size - clear_offset);
+            }
+    #endif
+            return result;
+        }
         if (auto* pool = get_stack_pool(false)) {
             while (pool->try_dequeue(result)) {
                 stack_allocations_buffer--;
@@ -274,16 +366,21 @@ namespace fast_task {
             destroy_stack(sctx);
             return;
         }
+        if (max_buffer_size == SIZE_MAX) {
+            destroy_stack(sctx);
+            return;
+        }
+        if (max_buffer_size == 0 && g_tls_stacks.push(sctx))
+            return;
         if (!max_buffer_size)
             cache_stack(sctx, false);
-        else if (max_buffer_size != SIZE_MAX)
-            cache_stack(sctx, true);
         else
-            destroy_stack(sctx);
+            cache_stack(sctx, true);
     }
 
     void light_stack::drain_pool() noexcept {
         stack_pool_alive.store(false, std::memory_order_seq_cst);
+        g_tls_stacks.drain();
         std::lock_guard<std::mutex> lk(stack_pool_mtx);
         auto* pool = stack_pool_ptr.exchange(nullptr, std::memory_order_acq_rel);
         if (!pool)

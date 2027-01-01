@@ -76,7 +76,7 @@ namespace fast_task {
         // [34]     pool_assigned:1
         // [35..42] pool_index:8
         // [43..62] pool_gen:20
-        // [63]     lock_probing:1 (spare bit used by futex::wake_item_and_lock)
+        // [63]     has_active_timer:1 (gates active_timer_node loads for schedule_until)
         //
         // Memory-ordering contract (C-11):
         // - CAS transitions that claim a scheduling slot or update pool_assigned/index/gen
@@ -98,7 +98,7 @@ namespace fast_task {
         static constexpr unsigned ctrl_pool_gen_shift = 43u;
         static constexpr uint64_t ctrl_pool_gen_mask = 0xFFFFFull << ctrl_pool_gen_shift;
         static constexpr uint64_t ctrl_pool_fields_mask = ctrl_pool_assigned_bit | ctrl_pool_index_mask | ctrl_pool_gen_mask;
-        static constexpr uint64_t ctrl_lock_probing_bit = 1ull << 63;
+        static constexpr uint64_t ctrl_has_active_timer_bit = 1ull << 63;
 
         static constexpr status_e extract_status(uint64_t c) noexcept {
             return static_cast<status_e>((c & ctrl_status_mask) >> ctrl_status_shift);
@@ -142,7 +142,6 @@ namespace fast_task {
 
         enum class execution_mode : uint8_t { //uses state_f
             stackfull = 0x0,
-            _stackfull_reserved = 0x01,
             stackless_callback = 0x02,
             as_coroutine = 0x03,
         };
@@ -201,11 +200,22 @@ namespace fast_task {
 
         void* user_data() const noexcept;
         void end_of_life_notify();
+        void spin_wait_migrating(uint64_t& cur) const noexcept;
+        bool try_claim_schedule(bool& out_was_created, uint64_t* out_prev_ctrl = nullptr) noexcept;
         bool claim_completion_for_end(uint32_t* out_pool_slot = nullptr) noexcept;
         bool publish_ended_status(bool clear_resume_requested = false, bool clear_restartable = false) noexcept;
         void wake_ended_waiters() noexcept;
         void publish_ended_and_notify(bool clear_resume_requested = false, bool clear_restartable = false) noexcept;
         bool mark_completed_on_ended(uint32_t* out_pool_slot = nullptr) noexcept;
+        bool transition_running_to_suspended(
+            execution_mode mode,
+            bool yield_request,
+            bool& out_end_of_life,
+            bool& out_should_decrement,
+            uint32_t& out_acc_pool_slot,
+            bool& out_yield_transfer,
+            bool& out_invalid_transfer
+        ) noexcept;
 
         void wait();
         void wait_until(fast_task::time_point);

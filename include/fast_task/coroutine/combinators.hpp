@@ -192,7 +192,7 @@ namespace fast_task {
             auto arm_one = [&]<size_t I>() {
                 auto& elem = std::get<I>(tup);
                 task t = detail::combinator_value<std::tuple_element_t<I, Tuple>>::get_task(elem);
-                if (t.is_ended()) {
+                if (!t || t.is_ended()) {
                     size_t expected = SIZE_MAX;
                     if (st->winner.compare_exchange_strong(expected, I, std::memory_order_acq_rel))
                         st->ready.set();
@@ -248,6 +248,8 @@ namespace fast_task {
         auto wrapper = [](CoroT c, fast_task::time_point dl) -> task_coro<Ret> {
             auto done = std::make_shared<manual_reset_event>();
             task child = c.get_task();
+            if (!child)
+                throw std::invalid_argument("with_timeout called on moved-from task");
             if (!child.is_ended()) {
                 task cb = task::create([done] { done->set(); });
                 child.callback(cb);

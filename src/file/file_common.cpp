@@ -482,7 +482,7 @@ namespace fast_task::file {
         return fut_write_impl(UINT64_MAX, data, size, is_win_append_mode());
     }
 
-    bool file_manager::enter_read_impl(const task& t, opaque_file_state& state, uint64_t offset, uint8_t* data, uint32_t size, bool require_all, uint32_t& out_bytes, bool adv_cursor, void* waiter) {
+    bool file_manager::enter_read_impl(const task& t, opaque_file_state& state, uint64_t offset, uint8_t* data, uint32_t size, bool require_all, uint32_t& out_bytes, bool adv_cursor, void* waiter, fast_task::time_point dl) {
 #ifndef _WIN32
         (void)waiter;
         if (size == 0) {
@@ -506,24 +506,24 @@ namespace fast_task::file {
             return true;
         }
         auto* st = state.use<file_enter_state>(this, _handle, reinterpret_cast<char*>(data), size, offset, true, require_all, &out_bytes, adv_cursor);
-        return st->start_after_begin(t, done, true);
+        return st->start_after_begin(t, done, true, dl);
 #else
         auto* st = state.use<file_enter_state>(
             this, _handle, reinterpret_cast<char*>(data), size, offset, true, require_all, &out_bytes, adv_cursor,
             static_cast<io::detail::win_native_waiter*>(waiter));
-        return st->start(t);
+        return st->start(t, dl);
 #endif
     }
 
-    bool file_manager::enter_read(const task& t, opaque_file_state& state, uint8_t* data, uint32_t size, bool require_all, uint32_t& out_bytes) {
-        return enter_read_impl(t, state, read_pointer.load(std::memory_order_acquire), data, size, require_all, out_bytes, /*adv_cursor=*/true);
+    bool file_manager::enter_read(const task& t, opaque_file_state& state, uint8_t* data, uint32_t size, bool require_all, uint32_t& out_bytes, fast_task::time_point dl) {
+        return enter_read_impl(t, state, read_pointer.load(std::memory_order_acquire), data, size, require_all, out_bytes, /*adv_cursor=*/true, nullptr, dl);
     }
 
-    bool file_manager::enter_read_at(const task& t, opaque_file_state& state, uint64_t offset, uint8_t* data, uint32_t size, bool require_all, uint32_t& out_bytes) {
-        return enter_read_impl(t, state, offset, data, size, require_all, out_bytes, /*adv_cursor=*/false);
+    bool file_manager::enter_read_at(const task& t, opaque_file_state& state, uint64_t offset, uint8_t* data, uint32_t size, bool require_all, uint32_t& out_bytes, fast_task::time_point dl) {
+        return enter_read_impl(t, state, offset, data, size, require_all, out_bytes, /*adv_cursor=*/false, nullptr, dl);
     }
 
-    bool file_manager::enter_write_impl(const task& t, opaque_file_state& state, uint64_t offset, const uint8_t* data, uint32_t size, bool adv_cursor, void* waiter) {
+    bool file_manager::enter_write_impl(const task& t, opaque_file_state& state, uint64_t offset, const uint8_t* data, uint32_t size, bool adv_cursor, void* waiter, fast_task::time_point dl) {
 #ifndef _WIN32
         (void)waiter;
         if (size == 0) {
@@ -544,29 +544,29 @@ namespace fast_task::file {
             return true;
         }
         auto* st = state.use<file_enter_state>(this, _handle, const_cast<char*>(reinterpret_cast<const char*>(data)), size, offset, false, true, nullptr, adv_cursor);
-        return st->start_after_begin(t, done, true);
+        return st->start_after_begin(t, done, true, dl);
 #else
         auto* st = state.use<file_enter_state>(
             this, _handle, const_cast<char*>(reinterpret_cast<const char*>(data)), size, offset, false, true, nullptr, adv_cursor,
             static_cast<io::detail::win_native_waiter*>(waiter));
-        return st->start(t);
+        return st->start(t, dl);
 #endif
     }
 
-    bool file_manager::enter_write(const task& t, opaque_file_state& state, const uint8_t* data, uint32_t size) {
+    bool file_manager::enter_write(const task& t, opaque_file_state& state, const uint8_t* data, uint32_t size, fast_task::time_point dl) {
         if (is_win_append_mode())
-            return enter_append(t, state, data, size);
-        return enter_write_impl(t, state, write_pointer.load(std::memory_order_acquire), data, size, /*adv_cursor=*/true);
+            return enter_append(t, state, data, size, dl);
+        return enter_write_impl(t, state, write_pointer.load(std::memory_order_acquire), data, size, /*adv_cursor=*/true, nullptr, dl);
     }
 
-    bool file_manager::enter_write_at(const task& t, opaque_file_state& state, uint64_t offset, const uint8_t* data, uint32_t size) {
+    bool file_manager::enter_write_at(const task& t, opaque_file_state& state, uint64_t offset, const uint8_t* data, uint32_t size, fast_task::time_point dl) {
         if (is_win_append_mode())
-            return enter_append(t, state, data, size);
-        return enter_write_impl(t, state, offset, data, size, /*adv_cursor=*/false);
+            return enter_append(t, state, data, size, dl);
+        return enter_write_impl(t, state, offset, data, size, /*adv_cursor=*/false, nullptr, dl);
     }
 
-    bool file_manager::enter_append(const task& t, opaque_file_state& state, const uint8_t* data, uint32_t size) {
-        return enter_write_impl(t, state, UINT64_MAX, data, size, is_win_append_mode());
+    bool file_manager::enter_append(const task& t, opaque_file_state& state, const uint8_t* data, uint32_t size, fast_task::time_point dl) {
+        return enter_write_impl(t, state, UINT64_MAX, data, size, is_win_append_mode(), nullptr, dl);
     }
 
     bool file_manager::seek_pos(int64_t offset, pointer_offset off_mode, pointer ptr) {
@@ -595,46 +595,10 @@ namespace fast_task::file {
 
     // --- file_handle helpers ---
     namespace {
-        template <typename Fn>
-        decltype(auto) with_optional_lock(file_manager* handle, Fn&& fn) {
+        file_manager* require_open_handle(file_manager* handle) {
             if (!handle)
                 throw file_closed();
-            if (handle->mimic_non_async.has_value()) {
-                fast_task::lock_guard lock(*handle->mimic_non_async);
-                return fn(handle);
-            }
-            return fn(handle);
-        }
-
-        template <typename Fn>
-        auto with_optional_lock_wait(file_manager* handle, Fn&& fn) {
-            if (!handle)
-                throw file_closed();
-            if (handle->mimic_non_async.has_value()) {
-                fast_task::lock_guard lock(*handle->mimic_non_async);
-                auto res = fn(handle);
-                res->wait();
-                return res;
-            }
-            return fn(handle);
-        }
-
-        file_manager* require_async_handle(file_manager* handle, const char* msg) {
-            if (!handle)
-                throw file_closed();
-            if (handle->mimic_non_async.has_value())
-                throw std::runtime_error(msg);
             return handle;
-        }
-    }
-
-    namespace detail {
-        void set_next_file_deadline(fast_task::time_point tp) noexcept {
-            fast_task::set_next_io_deadline(tp);
-        }
-
-        void clear_next_file_deadline() noexcept {
-            fast_task::clear_next_io_deadline();
         }
     }
 
@@ -645,8 +609,6 @@ namespace fast_task::file {
         res.handle = file_manager::open(path, open, action, share, flags, pmode, &err);
         if (!res.handle)
             throw std::runtime_error(!err.empty() ? std::move(err) : std::string("FileException, Unknown error"));
-        if (flags.use_lock)
-            res.handle->mimic_non_async.emplace();
         return res;
     }
 
@@ -655,8 +617,6 @@ namespace fast_task::file {
         res.handle = file_manager::open(path, open, action, share, flags, pmode, nullptr);
         if (!res.handle)
             return polyfill::unexpected(io_errors::unknown_error);
-        if (flags.use_lock)
-            res.handle->mimic_non_async.emplace();
         return res;
     }
 
@@ -689,172 +649,192 @@ namespace fast_task::file {
     }
 
     uint32_t file_handle::read(uint8_t* data, uint32_t size) {
-        return with_optional_lock(handle, [&](file_manager* h) { return h->read(data, size, false); });
+        return require_open_handle(handle)->read(data, size, false);
     }
 
     uint32_t file_handle::read_at(uint64_t offset, uint8_t* data, uint32_t size) {
-        return with_optional_lock(handle, [&](file_manager* h) { return h->read_at(offset, data, size, false); });
+        return require_open_handle(handle)->read_at(offset, data, size, false);
     }
 
     uint32_t file_handle::read_fixed(uint8_t* data, uint32_t size) {
-        return with_optional_lock(handle, [&](file_manager* h) { return h->read(data, size, true); });
+        return require_open_handle(handle)->read(data, size, true);
     }
 
     uint32_t file_handle::read_fixed_at(uint64_t offset, uint8_t* data, uint32_t size) {
-        return with_optional_lock(handle, [&](file_manager* h) { return h->read_at(offset, data, size, true); });
+        return require_open_handle(handle)->read_at(offset, data, size, true);
     }
 
     void file_handle::write(const uint8_t* data, uint32_t size) {
-        with_optional_lock(handle, [&](file_manager* h) { h->write_inline(data, size); });
+        require_open_handle(handle)->write_inline(data, size);
     }
 
     void file_handle::write_at(uint64_t offset, const uint8_t* data, uint32_t size) {
-        with_optional_lock(handle, [&](file_manager* h) { h->write_inline_at(offset, data, size); });
+        require_open_handle(handle)->write_inline_at(offset, data, size);
     }
 
     void file_handle::append(const uint8_t* data, uint32_t size) {
-        with_optional_lock(handle, [&](file_manager* h) { h->append_inline(data, size); });
+        require_open_handle(handle)->append_inline(data, size);
     }
 
     bool file_handle::seek_pos(int64_t offset, pointer_offset off_mode, pointer ptr) {
-        return with_optional_lock(handle, [&](file_manager* h) { return h->seek_pos(offset, off_mode, ptr); });
+        return require_open_handle(handle)->seek_pos(offset, off_mode, ptr);
     }
 
     bool file_handle::seek_pos(int64_t offset, pointer_offset off_mode) {
-        return with_optional_lock(handle, [&](file_manager* h) { return h->seek_pos(offset, off_mode); });
+        return require_open_handle(handle)->seek_pos(offset, off_mode);
     }
 
     int64_t file_handle::tell_pos(pointer ptr) {
-        return with_optional_lock(handle, [&](file_manager* h) { return h->tell_pos(ptr); });
+        return require_open_handle(handle)->tell_pos(ptr);
     }
 
     bool file_handle::flush() {
-        return with_optional_lock(handle, [&](file_manager* h) { return h->flush(); });
+        return require_open_handle(handle)->flush();
     }
 
     int64_t file_handle::size() {
-        return with_optional_lock(handle, [&](file_manager* h) { return h->file_size(); });
+        return require_open_handle(handle)->file_size();
     }
 
     std::string file_handle::get_path() const {
-        if (!handle)
-            throw file_closed();
-        return handle->get_path();
+        return require_open_handle(handle)->get_path();
     }
 
     future_ptr<std::vector<uint8_t>> file_handle::fut_read(uint32_t size) {
-        return with_optional_lock_wait(handle, [&](file_manager* h) { return h->fut_read(size, false); });
+        return require_open_handle(handle)->fut_read(size, false);
     }
 
     future_ptr<std::vector<uint8_t>> file_handle::fut_read_at(uint64_t offset, uint32_t size) {
-        return with_optional_lock_wait(handle, [&](file_manager* h) { return h->fut_read_at(offset, size, false); });
+        return require_open_handle(handle)->fut_read_at(offset, size, false);
     }
 
     future_ptr<std::vector<uint8_t>> file_handle::fut_read_fixed(uint32_t size) {
-        return with_optional_lock_wait(handle, [&](file_manager* h) { return h->fut_read(size, true); });
+        return require_open_handle(handle)->fut_read(size, true);
     }
 
     future_ptr<std::vector<uint8_t>> file_handle::fut_read_fixed_at(uint64_t offset, uint32_t size) {
-        return with_optional_lock_wait(handle, [&](file_manager* h) { return h->fut_read_at(offset, size, true); });
+        return require_open_handle(handle)->fut_read_at(offset, size, true);
     }
 
     future_ptr<uint32_t> file_handle::fut_read(uint8_t* data, uint32_t size) {
-        return with_optional_lock_wait(handle, [&](file_manager* h) { return h->fut_read_borrowed(data, size, false); });
+        return require_open_handle(handle)->fut_read_borrowed(data, size, false);
     }
 
     future_ptr<uint32_t> file_handle::fut_read_at(uint64_t offset, uint8_t* data, uint32_t size) {
-        return with_optional_lock_wait(handle, [&](file_manager* h) { return h->fut_read_at_borrowed(offset, data, size, false); });
+        return require_open_handle(handle)->fut_read_at_borrowed(offset, data, size, false);
     }
 
     future_ptr<uint32_t> file_handle::fut_read_fixed(uint8_t* data, uint32_t size) {
-        return with_optional_lock_wait(handle, [&](file_manager* h) { return h->fut_read_borrowed(data, size, true); });
+        return require_open_handle(handle)->fut_read_borrowed(data, size, true);
     }
 
     future_ptr<uint32_t> file_handle::fut_read_fixed_at(uint64_t offset, uint8_t* data, uint32_t size) {
-        return with_optional_lock_wait(handle, [&](file_manager* h) { return h->fut_read_at_borrowed(offset, data, size, true); });
+        return require_open_handle(handle)->fut_read_at_borrowed(offset, data, size, true);
     }
 
     future_ptr<void> file_handle::fut_write(const uint8_t* data, uint32_t size) {
-        return with_optional_lock_wait(handle, [&](file_manager* h) { return h->fut_write(data, size); });
+        return require_open_handle(handle)->fut_write(data, size);
     }
 
     future_ptr<void> file_handle::fut_write_at(uint64_t offset, const uint8_t* data, uint32_t size) {
-        return with_optional_lock_wait(handle, [&](file_manager* h) { return h->fut_write_at(offset, data, size); });
+        return require_open_handle(handle)->fut_write_at(offset, data, size);
     }
 
     future_ptr<void> file_handle::fut_append(const uint8_t* data, uint32_t size) {
-        return with_optional_lock_wait(handle, [&](file_manager* h) { return h->fut_append(data, size); });
+        return require_open_handle(handle)->fut_append(data, size);
     }
 
     io_operation<std::vector<uint8_t>> file_handle::make_read(uint32_t size) {
-        return io_operation<std::vector<uint8_t>>(require_async_handle(handle, "Non-async mode not supported for make_read")->fmake_read(size, false));
+        return io_operation<std::vector<uint8_t>>(require_open_handle(handle)->fmake_read(size, false));
     }
 
     io_operation<std::vector<uint8_t>> file_handle::make_read_at(uint64_t offset, uint32_t size) {
-        return io_operation<std::vector<uint8_t>>(require_async_handle(handle, "Non-async mode not supported for make_read_at")->fmake_read_at(offset, size, false));
+        return io_operation<std::vector<uint8_t>>(require_open_handle(handle)->fmake_read_at(offset, size, false));
     }
 
     io_operation<std::vector<uint8_t>> file_handle::make_read_fixed(uint32_t size) {
-        return io_operation<std::vector<uint8_t>>(require_async_handle(handle, "Non-async mode not supported for make_read_fixed")->fmake_read(size, true));
+        return io_operation<std::vector<uint8_t>>(require_open_handle(handle)->fmake_read(size, true));
     }
 
     io_operation<std::vector<uint8_t>> file_handle::make_read_fixed_at(uint64_t offset, uint32_t size) {
-        return io_operation<std::vector<uint8_t>>(require_async_handle(handle, "Non-async mode not supported for make_read_fixed_at")->fmake_read_at(offset, size, true));
+        return io_operation<std::vector<uint8_t>>(require_open_handle(handle)->fmake_read_at(offset, size, true));
     }
 
     io_operation<uint32_t> file_handle::make_read(uint8_t* data, uint32_t size) {
-        return io_operation<uint32_t>(require_async_handle(handle, "Non-async mode not supported for make_read")->fmake_read_borrowed(data, size, false));
+        return io_operation<uint32_t>(require_open_handle(handle)->fmake_read_borrowed(data, size, false));
     }
 
     io_operation<uint32_t> file_handle::make_read_at(uint64_t offset, uint8_t* data, uint32_t size) {
-        return io_operation<uint32_t>(require_async_handle(handle, "Non-async mode not supported for make_read_at")->fmake_read_at_borrowed(offset, data, size, false));
+        return io_operation<uint32_t>(require_open_handle(handle)->fmake_read_at_borrowed(offset, data, size, false));
     }
 
     io_operation<uint32_t> file_handle::make_read_fixed(uint8_t* data, uint32_t size) {
-        return io_operation<uint32_t>(require_async_handle(handle, "Non-async mode not supported for make_read_fixed")->fmake_read_borrowed(data, size, true));
+        return io_operation<uint32_t>(require_open_handle(handle)->fmake_read_borrowed(data, size, true));
     }
 
     io_operation<uint32_t> file_handle::make_read_fixed_at(uint64_t offset, uint8_t* data, uint32_t size) {
-        return io_operation<uint32_t>(require_async_handle(handle, "Non-async mode not supported for make_read_fixed_at")->fmake_read_at_borrowed(offset, data, size, true));
+        return io_operation<uint32_t>(require_open_handle(handle)->fmake_read_at_borrowed(offset, data, size, true));
     }
 
     io_operation<void> file_handle::make_write(const uint8_t* data, uint32_t size) {
-        return io_operation<void>(require_async_handle(handle, "Non-async mode not supported for make_write")->fmake_write(data, size));
+        return io_operation<void>(require_open_handle(handle)->fmake_write(data, size));
     }
 
     io_operation<void> file_handle::make_write_at(uint64_t offset, const uint8_t* data, uint32_t size) {
-        return io_operation<void>(require_async_handle(handle, "Non-async mode not supported for make_write_at")->fmake_write_at(offset, data, size));
+        return io_operation<void>(require_open_handle(handle)->fmake_write_at(offset, data, size));
     }
 
     io_operation<void> file_handle::make_append(const uint8_t* data, uint32_t size) {
-        return io_operation<void>(require_async_handle(handle, "Non-async mode not supported for make_append")->fmake_append(data, size));
+        return io_operation<void>(require_open_handle(handle)->fmake_append(data, size));
     }
 
     bool file_handle::enter_read(const task& t, opaque_file_state& state, uint8_t* data, uint32_t size, uint32_t& out_bytes) {
-        return require_async_handle(handle, "Non-async mode not supported for enter_read")->enter_read(t, state, data, size, false, out_bytes);
+        return require_open_handle(handle)->enter_read(t, state, data, size, false, out_bytes);
     }
 
     bool file_handle::enter_read_at(const task& t, opaque_file_state& state, uint64_t offset, uint8_t* data, uint32_t size, uint32_t& out_bytes) {
-        return require_async_handle(handle, "Non-async mode not supported for enter_read_at")->enter_read_at(t, state, offset, data, size, false, out_bytes);
+        return require_open_handle(handle)->enter_read_at(t, state, offset, data, size, false, out_bytes);
     }
 
     bool file_handle::enter_read_fixed(const task& t, opaque_file_state& state, uint8_t* data, uint32_t size, uint32_t& out_bytes) {
-        return require_async_handle(handle, "Non-async mode not supported for enter_read_fixed")->enter_read(t, state, data, size, true, out_bytes);
+        return require_open_handle(handle)->enter_read(t, state, data, size, true, out_bytes);
     }
 
     bool file_handle::enter_read_fixed_at(const task& t, opaque_file_state& state, uint64_t offset, uint8_t* data, uint32_t size, uint32_t& out_bytes) {
-        return require_async_handle(handle, "Non-async mode not supported for enter_read_fixed_at")->enter_read_at(t, state, offset, data, size, true, out_bytes);
+        return require_open_handle(handle)->enter_read_at(t, state, offset, data, size, true, out_bytes);
     }
 
     bool file_handle::enter_write(const task& t, opaque_file_state& state, const uint8_t* data, uint32_t size) {
-        return require_async_handle(handle, "Non-async mode not supported for enter_write")->enter_write(t, state, data, size);
+        return require_open_handle(handle)->enter_write(t, state, data, size);
     }
 
     bool file_handle::enter_write_at(const task& t, opaque_file_state& state, uint64_t offset, const uint8_t* data, uint32_t size) {
-        return require_async_handle(handle, "Non-async mode not supported for enter_write_at")->enter_write_at(t, state, offset, data, size);
+        return require_open_handle(handle)->enter_write_at(t, state, offset, data, size);
+    }
+
+    bool file_handle::enter_read_until(const task& t, opaque_file_state& state, uint64_t offset, bool use_cursor, uint8_t* data, uint32_t size, bool require_all, uint32_t& out_bytes, fast_task::time_point deadline) {
+        auto* mgr = require_open_handle(handle);
+        return use_cursor ? mgr->enter_read(t, state, data, size, require_all, out_bytes, deadline)
+                          : mgr->enter_read_at(t, state, offset, data, size, require_all, out_bytes, deadline);
+    }
+
+    bool file_handle::enter_write_until(const task& t, opaque_file_state& state, uint64_t offset, bool use_cursor, bool append, const uint8_t* data, uint32_t size, fast_task::time_point deadline) {
+        auto* mgr = require_open_handle(handle);
+        if (append)
+            return mgr->enter_append(t, state, data, size, deadline);
+        return use_cursor ? mgr->enter_write(t, state, data, size, deadline)
+                          : mgr->enter_write_at(t, state, offset, data, size, deadline);
     }
 
     bool file_handle::enter_append(const task& t, opaque_file_state& state, const uint8_t* data, uint32_t size) {
-        return require_async_handle(handle, "Non-async mode not supported for enter_append")->enter_append(t, state, data, size);
+        return require_open_handle(handle)->enter_append(t, state, data, size);
+    }
+
+    namespace internal {
+        static volatile uint8_t g_sync_file_state_tag = 0;
+
+        FT_API_LOCAL void sync_file_state_noop_dtor(void*) noexcept {
+            (void)g_sync_file_state_tag;
+        }
     }
 }
