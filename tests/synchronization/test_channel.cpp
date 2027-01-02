@@ -448,6 +448,31 @@ TEST_F(ChannelTest, ContendedThrowingTypeCoroutineChannels) {
     }
 }
 
+namespace {
+    template <class Awaiter>
+    struct signal_on_park_awaiter {
+        Awaiter inner;
+        std::atomic<bool>& parked;
+
+        bool await_ready() noexcept { return inner.await_ready(); }
+
+        template <class Promise>
+        bool await_suspend(std::coroutine_handle<Promise> h) {
+            const bool suspended = inner.await_suspend(h);
+            if (suspended) {
+                parked.store(true, std::memory_order_release);
+                parked.notify_one();
+            }
+            return suspended;
+        }
+
+        auto await_resume() { return inner.await_resume(); }
+    };
+
+    template <class Awaiter>
+    signal_on_park_awaiter(Awaiter, std::atomic<bool>&) -> signal_on_park_awaiter<Awaiter>;
+}
+
 TEST_F(ChannelTest, CoroutineAsyncSendRecvTimeoutAndCancel) {
     // async_recv_for and async_send_for timeouts
     {
@@ -490,12 +515,15 @@ TEST_F(ChannelTest, CoroutineAsyncSendRecvTimeoutAndCancel) {
         send_coro->await_task();
         EXPECT_THROW((void)send_coro.sync_get(), fast_task::no_return_value);
 
-        // notify_cancel while waiting in async_send_for -> cleanup_aborted_coroutine + on_destruct
-        auto timed_send_coro = [](fast_task::bounded_channel<int>& channel) -> fast_task::task_coro<bool> {
-            co_return co_await channel.async_send_for(3, std::chrono::milliseconds(40));
-        }(ch);
+        std::atomic<bool> parked{false};
+        const auto far_deadline = (fast_task::time_point::max)() - std::chrono::seconds(1);
+        auto timed_send_coro = [](fast_task::bounded_channel<int>& channel,
+                                  fast_task::time_point deadline,
+                                  std::atomic<bool>& is_parked) -> fast_task::task_coro<bool> {
+            co_return co_await signal_on_park_awaiter{channel.async_send_until(3, deadline), is_parked};
+        }(ch, far_deadline, parked);
         fast_task::scheduler::start(timed_send_coro.get_task());
-        fast_task::native::this_thread::sleep_for(std::chrono::milliseconds(10));
+        parked.wait(false, std::memory_order_acquire);
         timed_send_coro->notify_cancel();
         timed_send_coro->await_task();
         EXPECT_THROW((void)timed_send_coro.sync_get(), fast_task::no_return_value);

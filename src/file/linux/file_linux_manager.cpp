@@ -12,8 +12,9 @@
 
 #include <tasks/util/macro.hpp>
 #if defined(PLATFORM_FREEBSD)
-    #include <sys/kinfo.h>
     #include <sys/types.h>
+    #include <sys/user.h>
+    #include <fcntl.h>
 #endif
 
 #include "../file_manager.hpp"

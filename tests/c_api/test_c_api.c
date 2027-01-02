@@ -596,12 +596,20 @@ int main(void) {
     ft_io_posix_poll_config_t bad_poll;
     ft_io_posix_poll_config_init(&bad_poll);
     bad_poll.submit_batch_size = 0;
+#ifdef _WIN32
+    FT_CHECK(ft_scheduler_io_configure_posix_poll(&bad_poll) == FT_IO_CONFIG_INVALID_OS);
+#else
     FT_CHECK(ft_scheduler_io_configure_posix_poll(&bad_poll) == FT_IO_CONFIG_INVALID_CONFIG);
+#endif
 
     ft_io_thread_pool_config_t bad_tp;
     ft_io_thread_pool_config_init(&bad_tp);
     bad_tp.submit_batch_size = 99;
+#ifdef _WIN32
+    FT_CHECK(ft_scheduler_io_configure_thread_pool(&bad_tp) == FT_IO_CONFIG_INVALID_OS);
+#else
     FT_CHECK(ft_scheduler_io_configure_thread_pool(&bad_tp) == FT_IO_CONFIG_INVALID_CONFIG);
+#endif
 
     ft_io_custom_config_t bad_custom;
     ft_io_custom_config_init(&bad_custom);
