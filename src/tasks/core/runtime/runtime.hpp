@@ -49,6 +49,21 @@ namespace fast_task {
             wait_word lifecycle_wait;
         };
 
+        struct stack_pool_state {
+            std::atomic<bool> alive{true};
+            std::atomic<void*> queue{nullptr};
+            fast_task::native::mutex mtx;
+            std::atomic_size_t allocations_buffer{0};
+            bool flush_used_stacks = false;
+            size_t max_buffer_size = 0;
+        };
+
+        // Constructed first / destroyed last so teardown paths (light_stack,
+        // allocators, pools, io, debug) always see live native synchronization primitives.
+        futex_global_t futex_global;
+        stack_pool_state stack_pool;
+        fast_task::native::mutex debug_resolve_mtx;
+
         runtime_allocators allocators;
         no_tasks_state no_tasks;
 
@@ -62,7 +77,6 @@ namespace fast_task {
         alignas(hardware_destructive_interference_size) std::atomic_size_t interrupts = 0;
 
         stw_manager stw;
-        futex_global_t futex_global;
 
         scheduler_runtime();
         ~scheduler_runtime();

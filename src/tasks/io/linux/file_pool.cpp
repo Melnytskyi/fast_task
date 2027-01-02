@@ -87,7 +87,8 @@ namespace fast_task::io::detail {
             io_request* cur = lane.submit_head;
             while (cur) {
                 io_request* next = linux_io_access::data(cur).file_comp.next;
-                if (cur == target) {
+                if (cur == target &&
+                    linux_io_access::cancel_requested(cur).load(std::memory_order_acquire)) {
                     if (prev)
                         linux_io_access::data(prev).file_comp.next = next;
                     else

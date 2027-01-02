@@ -850,8 +850,10 @@ TEST_F(NetAsyncTest, IoConfigAlreadyInUseAndDedicatedPollingModes) {
         auto dummy = ft::task::create([] {});
         ASSERT_FALSE(srv->enter_recv(dummy, st, bytes_read, std::span(buf)));
         EXPECT_EQ(sio::configure(sio::backend::disabled{}), sio::configure_result::already_in_use);
-#ifndef _WIN32
+#if defined(PLATFORM_LINUX)
         EXPECT_EQ(sio::configure(sio::backend::epoll{}), sio::configure_result::already_in_use);
+#elif defined(PLATFORM_APPLE) || defined(PLATFORM_FREEBSD)
+        EXPECT_EQ(sio::configure(sio::backend::kqueue{}), sio::configure_result::already_in_use);
 #else
         EXPECT_EQ(sio::configure(sio::backend::iocp{}), sio::configure_result::already_in_use);
 #endif
@@ -892,7 +894,7 @@ TEST_F(NetAsyncTest, IoConfigAlreadyInUseAndDedicatedPollingModes) {
         EXPECT_EQ(got, msg);
     };
 
-#ifndef _WIN32
+#if defined(PLATFORM_LINUX)
     {
         fast_task::io::testing::reset_backend();
         sio::backend::epoll cfg;
@@ -908,6 +910,15 @@ TEST_F(NetAsyncTest, IoConfigAlreadyInUseAndDedicatedPollingModes) {
         cfg.polling = sio::polling_mode::dedicated_threads;
         const auto rc = sio::configure(cfg);
         EXPECT_TRUE(rc == sio::configure_result::ok || rc == sio::configure_result::unsupported_backend);
+        run_echo_check();
+    }
+#elif defined(PLATFORM_APPLE) || defined(PLATFORM_FREEBSD)
+    {
+        fast_task::io::testing::reset_backend();
+        sio::backend::kqueue cfg;
+        cfg.polling = sio::polling_mode::dedicated_threads;
+        cfg.poller_threads = 1;
+        ASSERT_EQ(sio::configure(cfg), sio::configure_result::ok);
         run_echo_check();
     }
 #else

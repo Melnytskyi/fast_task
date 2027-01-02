@@ -15,6 +15,12 @@
 #include <fast_task/shared.hpp>
 #include <fast_task/task.hpp>
 #include <tasks/core/runtime/hdi.hpp>
+#include <tasks/util/macro.hpp>
+
+#if !defined(PLATFORM_WINDOWS) && !defined(PLATFORM_LINUX)
+    #include <fast_task/native/condition_variable.hpp>
+    #include <fast_task/native/mutex.hpp>
+#endif
 
 namespace fast_task {
     void FT_API_LOCAL native_futex_wait(std::atomic_uint32_t* address, uint32_t expected_value);
@@ -82,6 +88,20 @@ namespace fast_task {
                       "futex_global_t::bucket must fit in one cache line");
 
         bucket buckets[bucket_count];
+
+#if !defined(PLATFORM_WINDOWS) && !defined(PLATFORM_LINUX)
+        struct posix_futex_bucket {
+            fast_task::native::mutex mtx;
+            fast_task::native::condition_variable cv;
+        };
+        static constexpr size_t posix_bucket_count = 64;
+        posix_futex_bucket posix_buckets[posix_bucket_count];
+
+        posix_futex_bucket& get_posix_bucket(const void* addr) noexcept {
+            const size_t h = (reinterpret_cast<uintptr_t>(addr) >> 2) ^ (reinterpret_cast<uintptr_t>(addr) >> 13);
+            return posix_buckets[h & (posix_bucket_count - 1)];
+        }
+#endif
 
         inline bucket& get_bucket(void* addr) {
             size_t h = reinterpret_cast<size_t>(addr);

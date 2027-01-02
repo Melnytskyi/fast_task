@@ -10,6 +10,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include <tasks/util/macro.hpp>
+#if defined(PLATFORM_FREEBSD)
+    #include <sys/kinfo.h>
+    #include <sys/types.h>
+#endif
+
 #include "../file_manager.hpp"
 
 namespace fast_task::file {
@@ -396,15 +402,22 @@ namespace fast_task::file {
                 return "";
         }
         char path[PATH_MAX]{};
-#ifdef __linux__
+#if defined(PLATFORM_LINUX)
         ssize_t len = readlink(("/proc/self/fd/" + std::to_string(_handle)).c_str(), path, PATH_MAX);
         if (len == -1)
             return "";
         return std::string(path, len);
-#elif defined(__APPLE__) && defined(F_GETPATH)
+#elif defined(PLATFORM_APPLE) && defined(F_GETPATH)
         if (::fcntl(_handle, F_GETPATH, path) == -1)
             return "";
         return std::string(path);
+#elif defined(PLATFORM_FREEBSD) && defined(F_KINFO)
+        (void)path;
+        struct kinfo_file kf{};
+        kf.kf_structsize = sizeof(kf);
+        if (::fcntl(_handle, F_KINFO, &kf) == -1 || kf.kf_path[0] == '\0')
+            return "";
+        return std::string(kf.kf_path);
 #else
         (void)path;
         return "";

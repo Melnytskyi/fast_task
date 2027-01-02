@@ -21,9 +21,6 @@ namespace fast_task {
         void deallocate(stack_context& sctx);
         static void drain_pool() noexcept;
 
-        static bool flush_used_stacks;
-        static size_t max_buffer_size;
-
     private:
         std::size_t size;
     };

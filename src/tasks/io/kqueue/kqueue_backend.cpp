@@ -110,7 +110,8 @@ namespace fast_task::io::detail {
                 {
                     std::lock_guard<std::mutex> lk(waiters_mtx);
                     auto it = by_req.find(reinterpret_cast<uintptr_t>(target));
-                    if (it != by_req.end()) {
+                    if (it != by_req.end() &&
+                        linux_io_access::cancel_requested(it->second.req).load(std::memory_order_acquire)) {
                         w = it->second;
                         by_req.erase(it);
                         pending_count.store(static_cast<uint32_t>(by_req.size()), std::memory_order_release);
@@ -132,8 +133,9 @@ namespace fast_task::io::detail {
                 auto& req = linux_io_access::data(cancel_req);
                 auto* target = static_cast<io_request*>(req.cancel_target);
                 int32_t res = -ENOENT;
+                // Never dereference target before locating it in an active queue/slot,
+                // so fire-and-forget cancels (e.g. timeouts) cannot UAF completed ops.
                 if (target) {
-                    linux_io_access::cancel_requested(target).store(true, std::memory_order_release);
                     if (file_pool_try_cancel(bpool, target)) {
                         complete_handle(*this, target, -ECANCELED, 0);
                         res = 0;

@@ -24,6 +24,37 @@
     #include <time.h>
 #endif
 
+static void ft_test_make_temp_path(char* out, size_t cap, const char* filename) {
+    const size_t fname_len = strlen(filename);
+#ifdef _WIN32
+    char dir[MAX_PATH + 2];
+    DWORD len = GetTempPathA(MAX_PATH, dir);
+    if (len == 0 || len >= MAX_PATH) {
+        fprintf(stderr, "GetTempPathA failed\n");
+        abort();
+    }
+    if (dir[len - 1] != '\\' && dir[len - 1] != '/') {
+        dir[len++] = '\\';
+        dir[len] = '\0';
+    }
+    if (len + fname_len + 1 > cap) {
+        fprintf(stderr, "temp path buffer too small\n");
+        abort();
+    }
+    memcpy(out, dir, len);
+    memcpy(out + len, filename, fname_len + 1);
+#else
+    static const char prefix[] = "/tmp/";
+    const size_t prefix_len = sizeof(prefix) - 1;
+    if (prefix_len + fname_len + 1 > cap) {
+        fprintf(stderr, "temp path buffer too small\n");
+        abort();
+    }
+    memcpy(out, prefix, prefix_len);
+    memcpy(out + prefix_len, filename, fname_len + 1);
+#endif
+}
+
 static int wait_atomic_eq(atomic_int* flag, int expected, int timeout_ms) {
     int64_t deadline_ns = ft_clock_now_ns() + (int64_t)timeout_ms * 1000000LL;
     for (;;) {
@@ -398,18 +429,8 @@ int main(void) {
     ft_file_flags_init(&fflags);
     fflags.delete_on_close = true;
     ft_file_share_mode_init(&fshare);
-#ifdef _WIN32
-    char c_tmp_path[MAX_PATH + 32];
-    DWORD tmp_len = GetTempPathA(MAX_PATH, c_tmp_path);
-    FT_CHECK(tmp_len > 0 && tmp_len < MAX_PATH);
-    if (c_tmp_path[tmp_len - 1] != '\\' && c_tmp_path[tmp_len - 1] != '/') {
-        c_tmp_path[tmp_len++] = '\\';
-        c_tmp_path[tmp_len] = '\0';
-    }
-    strcpy(c_tmp_path + tmp_len, "fast_task_c_api_test.bin");
-#else
-    const char* c_tmp_path = "/tmp/fast_task_c_api_test.bin";
-#endif
+    char c_tmp_path[512];
+    ft_test_make_temp_path(c_tmp_path, sizeof(c_tmp_path), "fast_task_c_api_test.bin");
     ft_file_t* fh = ft_file_open(c_tmp_path, FT_FILE_READ_WRITE, FT_FILE_ACTION_ALWAYS_NEW, &fflags, &fshare, FT_FILE_PTR_MODE_COMBINED, &st);
     FT_CHECK(st == FT_STATUS_OK && fh != NULL && ft_file_is_open(fh));
     FT_CHECK(ft_file_write(fh, (const uint8_t*)"c11io", 5) == FT_STATUS_OK);
@@ -507,13 +528,15 @@ int main(void) {
     ft_ticker_destroy(delay_ticker);
 
 #if defined(FT_TEST_ENABLE_IO)
-    ft_file_t* wf = ft_file_open_write("/tmp/fast_task_c_api_simple.bin", FT_FILE_ACTION_ALWAYS_NEW, &st);
+    char c_simple_path[512];
+    ft_test_make_temp_path(c_simple_path, sizeof(c_simple_path), "fast_task_c_api_simple.bin");
+    ft_file_t* wf = ft_file_open_write(c_simple_path, FT_FILE_ACTION_ALWAYS_NEW, &st);
     FT_CHECK(st == FT_STATUS_OK && wf != NULL);
     FT_CHECK(ft_file_write(wf, (const uint8_t*)"simple", 6) == FT_STATUS_OK);
     ft_file_close(wf);
     ft_file_destroy(wf);
 
-    ft_file_t* rf = ft_file_open_read("/tmp/fast_task_c_api_simple.bin", &st);
+    ft_file_t* rf = ft_file_open_read(c_simple_path, &st);
     FT_CHECK(st == FT_STATUS_OK && rf != NULL);
     uint8_t sbuf[8] = {0};
     uint32_t sread = 0;

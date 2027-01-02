@@ -15,7 +15,6 @@
 #include <fast_task/task.hpp>
 #include <format>
 #include <iostream>
-#include <mutex>
 #include <optional>
 #include <unordered_map>
 #include <vector>
@@ -27,15 +26,6 @@
 #include <tasks/core/runtime/debug_objects.hpp>
 #include <tasks/core/runtime/runtime.hpp>
 #include <tasks/core/runtime/thread_identity.hpp>
-
-namespace fast_task::debug {
-    namespace {
-        std::mutex& stack_entry_resolve_mutex() {
-            static std::mutex mtx;
-            return mtx;
-        }
-    }
-}
 
 #ifdef FT_DEBUG_API_ENABLED
     #include <cpptrace/cpptrace.hpp>
@@ -514,7 +504,7 @@ namespace fast_task::debug {
 
     raw_stack_trace::entry::lazy_resolve& resolve(raw_stack_trace::entry& en) {
         {
-            std::lock_guard<std::mutex> lock(stack_entry_resolve_mutex());
+            fast_task::lock_guard lock(glob.debug_resolve_mtx);
             if (en.dat)
                 return *en.dat;
         }
@@ -530,7 +520,7 @@ namespace fast_task::debug {
             created->column = (!frame.column.has_value() || frame.column.value() == UINT32_MAX) ? int64_t(-1) : static_cast<int64_t>(frame.column.value());
             created->is_inline = frame.is_inline;
         }
-        std::lock_guard<std::mutex> lock(stack_entry_resolve_mutex());
+        fast_task::lock_guard lock(glob.debug_resolve_mtx);
         if (en.dat) {
             delete created;
             return *en.dat;
@@ -716,7 +706,7 @@ namespace fast_task::debug {
 #endif // FT_DEBUG_API_ENABLED
 namespace fast_task::debug {
     raw_stack_trace::entry::entry(const entry& other) : entry_ptr(other.entry_ptr), dat(nullptr) {
-        std::lock_guard<std::mutex> lock(stack_entry_resolve_mutex());
+        fast_task::lock_guard lock(glob.debug_resolve_mtx);
         if (other.dat)
             dat = new lazy_resolve(*other.dat);
     }

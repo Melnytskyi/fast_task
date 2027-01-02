@@ -255,46 +255,30 @@ namespace fast_task {
     }
 }
 #else
-    #include <condition_variable>
-    #include <mutex>
 
 namespace fast_task {
-    namespace {
-        struct posix_futex_bucket {
-            std::mutex mtx;
-            std::condition_variable cv;
-        };
-
-        posix_futex_bucket& futex_bucket_for(const void* addr) noexcept {
-            static constexpr size_t kBuckets = 64;
-            static posix_futex_bucket buckets[kBuckets];
-            const size_t h = (reinterpret_cast<uintptr_t>(addr) >> 2) ^ (reinterpret_cast<uintptr_t>(addr) >> 13);
-            return buckets[h & (kBuckets - 1)];
-        }
-    }
-
     void native_futex_wait(std::atomic_uint32_t* address, uint32_t expected_value) {
-        auto& b = futex_bucket_for(address);
-        std::unique_lock<std::mutex> lk(b.mtx);
+        auto& b = glob.futex_global.get_posix_bucket(address);
+        fast_task::unique_lock lk(b.mtx);
         if (address->load(std::memory_order_acquire) == expected_value)
             b.cv.wait(lk);
     }
 
     bool native_futex_wait_until(std::atomic<uint32_t>* address, uint32_t expected_value, fast_task::time_point time_point) {
-        auto& b = futex_bucket_for(address);
-        std::unique_lock<std::mutex> lk(b.mtx);
+        auto& b = glob.futex_global.get_posix_bucket(address);
+        fast_task::unique_lock lk(b.mtx);
         if (address->load(std::memory_order_acquire) != expected_value)
             return true;
         if (time_point == fast_task::time_point::max()) {
             b.cv.wait(lk);
             return true;
         }
-        return b.cv.wait_until(lk, time_point) != std::cv_status::timeout;
+        return b.cv.wait_until(lk, time_point) != fast_task::cv_status::timeout;
     }
 
     void native_futex_wake(std::atomic_uint32_t* address, uint32_t count) {
-        auto& b = futex_bucket_for(address);
-        std::lock_guard<std::mutex> lk(b.mtx);
+        auto& b = glob.futex_global.get_posix_bucket(address);
+        fast_task::lock_guard lk(b.mtx);
         if (count == 1)
             b.cv.notify_one();
         else

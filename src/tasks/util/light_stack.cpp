@@ -8,22 +8,17 @@
 #include <atomic>
 #include <cassert>
 #include <concurrentqueue/moodycamel/concurrentqueue.h>
-#include <mutex>
 #include <string.h>
 #include <vector>
 
+#include <fast_task/native/mutex.hpp>
+#include <tasks/core/runtime/runtime.hpp>
 #include <tasks/util/light_stack.hpp>
 #include <tasks/util/macro.hpp>
 
 namespace fast_task {
     typedef boost::context::stack_context stack_context;
-
-    std::atomic<bool> stack_pool_alive{true};
-    std::atomic<moodycamel::ConcurrentQueue<light_stack::stack_context>*> stack_pool_ptr{nullptr};
-    std::mutex stack_pool_mtx;
-    std::atomic_size_t stack_allocations_buffer = 0;
-    bool light_stack::flush_used_stacks = 0;
-    size_t light_stack::max_buffer_size = 0;
+    using stack_queue_t = moodycamel::ConcurrentQueue<light_stack::stack_context>;
 
     static constexpr size_t kTlsStackCacheCap = 4;
 
@@ -73,19 +68,20 @@ namespace fast_task {
         drain();
     }
 
-    static moodycamel::ConcurrentQueue<stack_context>* get_stack_pool(bool create) {
-        if (!stack_pool_alive.load(std::memory_order_acquire))
+    static stack_queue_t* get_stack_pool(bool create) {
+        auto& sp = glob.stack_pool;
+        if (!sp.alive.load(std::memory_order_acquire))
             return nullptr;
-        auto* q = stack_pool_ptr.load(std::memory_order_acquire);
+        auto* q = static_cast<stack_queue_t*>(sp.queue.load(std::memory_order_acquire));
         if (q || !create)
             return q;
-        std::lock_guard<std::mutex> lk(stack_pool_mtx);
-        if (!stack_pool_alive.load(std::memory_order_acquire))
+        fast_task::lock_guard lk(sp.mtx);
+        if (!sp.alive.load(std::memory_order_acquire))
             return nullptr;
-        q = stack_pool_ptr.load(std::memory_order_relaxed);
+        q = static_cast<stack_queue_t*>(sp.queue.load(std::memory_order_relaxed));
         if (!q) {
-            q = new moodycamel::ConcurrentQueue<stack_context>(10000);
-            stack_pool_ptr.store(q, std::memory_order_release);
+            q = new stack_queue_t(10000);
+            sp.queue.store(q, std::memory_order_release);
         }
         return q;
     }
@@ -156,7 +152,7 @@ namespace fast_task {
 
         stack_context result;
         if (g_tls_stacks.pop(size__, result)) {
-            if (flush_used_stacks) {
+            if (glob.stack_pool.flush_used_stacks) {
                 const size_t max_clear = result.size > guard_page_size ? result.size - guard_page_size : 0;
                 const size_t clear_size = std::min(page_size * 3, max_clear);
                 if (clear_size > 0)
@@ -166,12 +162,12 @@ namespace fast_task {
         }
         if (auto* pool = get_stack_pool(false)) {
             while (pool->try_dequeue(result)) {
-                stack_allocations_buffer--;
+                glob.stack_pool.allocations_buffer--;
                 if (result.size < size__) {
                     destroy_stack(result);
                     continue;
                 }
-                if (flush_used_stacks) {
+                if (glob.stack_pool.flush_used_stacks) {
                     const size_t max_clear = result.size > guard_page_size ? result.size - guard_page_size : 0;
                     const size_t clear_size = std::min(page_size * 3, max_clear);
                     if (clear_size > 0)
@@ -220,7 +216,7 @@ namespace fast_task {
 
     #if FT_LS_VALGRIND
     struct valgrind_stack_registry {
-        std::mutex mtx;
+        fast_task::native::mutex mtx;
         std::unordered_map<void*, unsigned> ids;
     };
     static valgrind_stack_registry valgrind_registry;
@@ -249,7 +245,7 @@ namespace fast_task {
             [[maybe_unused]] void* stack_bottom = static_cast<uint8_t*>(vp) + guard_page_size;
             [[maybe_unused]] void* stack_top = static_cast<uint8_t*>(vp) + total_size;
             unsigned id = VALGRIND_STACK_REGISTER(stack_bottom, stack_top);
-            std::lock_guard<std::mutex> lock(valgrind_registry.mtx);
+            fast_task::lock_guard lock(valgrind_registry.mtx);
             valgrind_registry.ids[vp] = id;
         }
     #endif
@@ -267,7 +263,7 @@ namespace fast_task {
         void* vp = static_cast<char*>(sctx.sp) - sctx.size;
     #if FT_LS_VALGRIND
         if (RUNNING_ON_VALGRIND) {
-            std::lock_guard<std::mutex> lock(valgrind_registry.mtx);
+            fast_task::lock_guard lock(valgrind_registry.mtx);
             auto it = valgrind_registry.ids.find(vp);
             if (it != valgrind_registry.ids.end()) {
                 VALGRIND_STACK_DEREGISTER(it->second);
@@ -289,7 +285,7 @@ namespace fast_task {
 
         stack_context result;
         if (g_tls_stacks.pop(size__, result)) {
-            if (flush_used_stacks) {
+            if (glob.stack_pool.flush_used_stacks) {
                 auto* stack_base = static_cast<char*>(result.sp) - result.size;
                 const size_t clear_offset = std::min(guard_page_size, result.size);
                 if (clear_offset < result.size)
@@ -307,12 +303,12 @@ namespace fast_task {
         }
         if (auto* pool = get_stack_pool(false)) {
             while (pool->try_dequeue(result)) {
-                stack_allocations_buffer--;
+                glob.stack_pool.allocations_buffer--;
                 if (result.size < size__) {
                     destroy_stack(result);
                     continue;
                 }
-                if (flush_used_stacks) {
+                if (glob.stack_pool.flush_used_stacks) {
                     auto* stack_base = static_cast<char*>(result.sp) - result.size;
                     const size_t clear_offset = std::min(guard_page_size, result.size);
                     if (clear_offset < result.size)
@@ -339,55 +335,58 @@ namespace fast_task {
 
 namespace fast_task {
     static void cache_stack(stack_context& sctx, bool limited) {
+        auto& sp = glob.stack_pool;
         auto* pool = get_stack_pool(true);
         if (!pool) {
             destroy_stack(sctx);
             return;
         }
         if (limited) {
-            if (++stack_allocations_buffer <= light_stack::max_buffer_size) {
+            if (++sp.allocations_buffer <= sp.max_buffer_size) {
                 if (pool->enqueue(sctx))
                     return;
             }
-            stack_allocations_buffer--;
+            sp.allocations_buffer--;
             destroy_stack(sctx);
             return;
         }
-        stack_allocations_buffer++;
+        sp.allocations_buffer++;
         if (!pool->enqueue(sctx)) {
-            stack_allocations_buffer--;
+            sp.allocations_buffer--;
             destroy_stack(sctx);
         }
     }
 
     void light_stack::deallocate(stack_context& sctx) {
         assert(sctx.sp);
-        if (!stack_pool_alive.load(std::memory_order_acquire)) {
+        auto& sp = glob.stack_pool;
+        if (!sp.alive.load(std::memory_order_acquire)) {
             destroy_stack(sctx);
             return;
         }
-        if (max_buffer_size == SIZE_MAX) {
+        if (sp.max_buffer_size == SIZE_MAX) {
             destroy_stack(sctx);
             return;
         }
-        if (max_buffer_size == 0 && g_tls_stacks.push(sctx))
+        if (sp.max_buffer_size == 0 && g_tls_stacks.push(sctx))
             return;
-        if (!max_buffer_size)
+        if (!sp.max_buffer_size)
             cache_stack(sctx, false);
         else
             cache_stack(sctx, true);
     }
 
     void light_stack::drain_pool() noexcept {
-        stack_pool_alive.store(false, std::memory_order_seq_cst);
+        auto& sp = glob.stack_pool;
+        sp.alive.store(false, std::memory_order_seq_cst);
         g_tls_stacks.drain();
-        std::lock_guard<std::mutex> lk(stack_pool_mtx);
-        auto* pool = stack_pool_ptr.exchange(nullptr, std::memory_order_acq_rel);
+        fast_task::lock_guard lk(sp.mtx);
+        auto* pool = static_cast<stack_queue_t*>(sp.queue.exchange(nullptr, std::memory_order_acq_rel));
         if (!pool)
             return;
         stack_context sctx;
         while (pool->try_dequeue(sctx)) {
-            stack_allocations_buffer--;
+            sp.allocations_buffer--;
             destroy_stack(sctx);
         }
         delete pool;

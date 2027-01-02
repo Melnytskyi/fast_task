@@ -887,7 +887,7 @@ TEST_F(FileAsyncTest, IoConfigValidationFallbackAndDisabledMode) {
         }
     } guard;
 
-#ifndef _WIN32
+#if defined(PLATFORM_LINUX)
     EXPECT_EQ(sio::configure(sio::backend::iocp{}), sio::configure_result::invalid_os);
 
     {
@@ -914,6 +914,21 @@ TEST_F(FileAsyncTest, IoConfigValidationFallbackAndDisabledMode) {
         sio::backend::epoll bad;
         bad.polling = sio::polling_mode::dedicated_threads;
         bad.poller_threads = 2; // epoll supports 1 dedicated poller
+        EXPECT_EQ(sio::configure(bad), sio::configure_result::invalid_config);
+    }
+#elif defined(PLATFORM_APPLE) || defined(PLATFORM_FREEBSD)
+    EXPECT_EQ(sio::configure(sio::backend::iocp{}), sio::configure_result::invalid_os);
+    EXPECT_EQ(sio::configure(sio::backend::io_uring{}), sio::configure_result::invalid_os);
+    EXPECT_EQ(sio::configure(sio::backend::epoll{}), sio::configure_result::invalid_os);
+    {
+        sio::backend::kqueue bad;
+        bad.fast_fd_table_limit = 8; // < 64
+        EXPECT_EQ(sio::configure(bad), sio::configure_result::invalid_config);
+    }
+    {
+        sio::backend::kqueue bad;
+        bad.polling = sio::polling_mode::dedicated_threads;
+        bad.poller_threads = 2; // kqueue supports 1 dedicated poller
         EXPECT_EQ(sio::configure(bad), sio::configure_result::invalid_config);
     }
 #else
@@ -949,7 +964,7 @@ TEST_F(FileAsyncTest, IoConfigValidationFallbackAndDisabledMode) {
         EXPECT_TRUE(threw_enosys);
     }
 
-#ifndef _WIN32
+#if defined(PLATFORM_LINUX)
     // Configuring a second time after disabled() initialization must return already_in_use.
     EXPECT_EQ(sio::configure(sio::backend::epoll{}), sio::configure_result::already_in_use);
 
@@ -1028,6 +1043,33 @@ TEST_F(FileAsyncTest, IoConfigValidationFallbackAndDisabledMode) {
             EXPECT_EQ(std::string(out.begin(), out.end()), msg);
         });
     }
+#elif defined(PLATFORM_APPLE) || defined(PLATFORM_FREEBSD)
+    // Configuring a second time after disabled() initialization must return already_in_use.
+    EXPECT_EQ(sio::configure(sio::backend::kqueue{}), sio::configure_result::already_in_use);
+
+    fast_task::io::testing::reset_backend();
+    {
+        sio::backend::kqueue cfg;
+        cfg.polling = sio::polling_mode::dedicated_threads;
+        cfg.poller_threads = 1;
+        ASSERT_EQ(sio::configure(cfg), sio::configure_result::ok);
+        EXPECT_EQ(sio::current_backend(), sio::active_backend::kqueue);
+        run_task([&] {
+            auto f = ff::file_handle::open(tmp_path, ff::open_mode::read_write, ff::on_open_action::always_new);
+            ASSERT_TRUE(f.is_open());
+            const std::string msg = "kqueue_dedicated";
+            auto wop = f.make_write_at(0, reinterpret_cast<const uint8_t*>(msg.data()), static_cast<uint32_t>(msg.size()));
+            while (!wop.is_done())
+                fast_task::this_task::yield();
+            wop.get();
+            std::vector<uint8_t> out(msg.size(), 0);
+            auto rop = f.make_read_at(0, out.data(), static_cast<uint32_t>(out.size()));
+            while (!rop.is_done())
+                fast_task::this_task::yield();
+            ASSERT_EQ(rop.get(), msg.size());
+            EXPECT_EQ(std::string(out.begin(), out.end()), msg);
+        });
+    }
 #endif
 }
 
@@ -1050,9 +1092,14 @@ TEST_F(FileAsyncTest, ConfigureRacingLazyInitNoDeadlock) {
     std::atomic<bool> stop{false};
     std::thread cfg_thread([&] {
         for (int i = 0; i < 64 && !stop.load(std::memory_order_relaxed); ++i) {
-#ifndef _WIN32
+#if defined(PLATFORM_LINUX)
             if ((i & 1) == 0)
                 (void)sio::configure(sio::backend::epoll{});
+            else
+                (void)sio::configure(sio::backend::automatic{});
+#elif defined(PLATFORM_APPLE) || defined(PLATFORM_FREEBSD)
+            if ((i & 1) == 0)
+                (void)sio::configure(sio::backend::kqueue{});
             else
                 (void)sio::configure(sio::backend::automatic{});
 #else
@@ -1125,7 +1172,7 @@ TEST_F(FileAsyncTest, ShardedFileHandleConcurrentReadsAndClose) {
     EXPECT_EQ(bytes_read.load(std::memory_order_relaxed), static_cast<uint64_t>(kWorkers) * kBatches * kBatchSize * 4096u);
 }
 
-#ifndef _WIN32
+#if defined(PLATFORM_LINUX) || defined(PLATFORM_APPLE) || defined(PLATFORM_FREEBSD)
 TEST_F(FileAsyncTest, ConfigurePendingTlsBatchReturnsAlreadyInUse) {
     namespace sio = fast_task::scheduler::io;
     namespace ff = fast_task::file;
@@ -1134,10 +1181,15 @@ TEST_F(FileAsyncTest, ConfigurePendingTlsBatchReturnsAlreadyInUse) {
         ~restore_guard() { fast_task::io::testing::reset_backend(); }
     } restore;
 
+#if defined(PLATFORM_LINUX)
     sio::backend::epoll ecfg;
     ecfg.file_mode = sio::backend::epoll_file_mode::dedicated_pool;
     ecfg.file_pool_threads = 2;
     ASSERT_EQ(sio::configure(ecfg), sio::configure_result::ok);
+#else
+    sio::backend::kqueue kcfg;
+    ASSERT_EQ(sio::configure(kcfg), sio::configure_result::ok);
+#endif
 
     run_task([&] {
         auto f = ff::file_handle::open(tmp_path, ff::open_mode::read_write, ff::on_open_action::always_new);

@@ -16,6 +16,37 @@
 #include <sync_helpers.hpp>
 #include <thread>
 
+#if !defined(PLATFORM_WINDOWS) && !defined(PLATFORM_POSIX)
+    #if defined(_WIN32) || defined(_WIN64)
+        #define PLATFORM_WINDOWS 1
+    #elif defined(__ANDROID__) || defined(__ANDROID_API__) || defined(ANDROID)
+        #define PLATFORM_ANDROID 1
+        #define PLATFORM_POSIX 1
+    #elif defined(__linux__) || defined(__LINUX__) || defined(__linux) || defined(__gnu_linux__)
+        #define PLATFORM_LINUX 1
+        #define PLATFORM_POSIX 1
+    #elif defined(__FreeBSD__) || defined(__FreeBSD_kernel__)
+        #define PLATFORM_FREEBSD 1
+        #define PLATFORM_BSD 1
+        #define PLATFORM_POSIX 1
+    #elif defined(__OpenBSD__)
+        #define PLATFORM_OPENBSD 1
+        #define PLATFORM_BSD 1
+        #define PLATFORM_POSIX 1
+    #elif defined(__NetBSD__)
+        #define PLATFORM_NETBSD 1
+        #define PLATFORM_BSD 1
+        #define PLATFORM_POSIX 1
+    #elif defined(__DragonFly__)
+        #define PLATFORM_DRAGONFLY 1
+        #define PLATFORM_BSD 1
+        #define PLATFORM_POSIX 1
+    #elif defined(__APPLE__)
+        #define PLATFORM_APPLE 1
+        #define PLATFORM_POSIX 1
+    #endif
+#endif
+
 // ---------------------------------------------------------------------------
 // ensure_global_workers(n)
 // Starts `n` workers on the global pool and waits until they serve. S2c

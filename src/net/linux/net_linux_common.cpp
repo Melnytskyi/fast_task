@@ -9,6 +9,10 @@
 #include "net_linux_common.hpp"
 
 #include <ares.h>
+#include <tasks/util/macro.hpp>
+#if defined(PLATFORM_LINUX)
+    #include <sys/syscall.h>
+#endif
 
 namespace fast_task::net {
     std::atomic<bool> inited{false};
@@ -80,13 +84,37 @@ namespace fast_task::net {
     }
 
     namespace {
+        // Under TSan, close_fd_sync() closes sockets via io_uring IORING_OP_CLOSE, which TSan
+        // does not intercept. When the kernel reuses that FD number for an io_uring accept
+        // completion and this callback closes the cancelled accepted FD via libc ::close(),
+        // TSan reports a false-positive FD-reuse race against the prior socket() call (and
+        // spawns symbolizer pipes that inflate count_open_fds()). Calling SYS_close bypasses
+        // TSan's FD-table interceptor while keeping IORING_OP_CLOSE itself covered under TSan.
+        void close_fd_untracked(int fd) noexcept {
+#if defined(PLATFORM_LINUX)
+    #if defined(__SANITIZE_THREAD__)
+            (void)::syscall(SYS_close, fd);
+    #elif defined(__has_feature)
+        #if __has_feature(thread_sanitizer)
+            (void)::syscall(SYS_close, fd);
+        #else
+            ::close(fd);
+        #endif
+    #else
+            ::close(fd);
+    #endif
+#else
+            ::close(fd);
+#endif
+        }
+
         template <bool RequireTaskForOutBytes>
         void net_iocp_callback(io::io_request* overlap, int32_t res, uint32_t) noexcept {
             interrupt_unsafe_region ir;
             auto* state = static_cast<native_state*>(overlap);
             if (state->cancelled_by_dtor.load(std::memory_order_acquire)) {
                 if (state->is_accept() && res >= 0)
-                    ::close(res);
+                    close_fd_untracked(res);
                 state->awaiting_task = nullptr;
                 auto* w = state->waiter;
                 state->mark_completed();
