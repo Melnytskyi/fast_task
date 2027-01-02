@@ -5,6 +5,7 @@
 // http://www.boost.org/LICENSE_1_0.txt)
 
 #include <atomic>
+#include <fast_task/native/condition_variable.hpp>
 #include <fast_task/native/mutex.hpp>
 #include <helpers.hpp>
 
@@ -44,26 +45,29 @@ TEST(RecursiveMutex, TryLockFailsFromOtherThread) {
     m.unlock();
 }
 
-TEST(RecursiveMutex, RelockBeginEnd) {
+TEST(RecursiveMutex, RelockViaConditionVariable) {
     fast_task::native::recursive_mutex m;
+    fast_task::native::condition_variable cv;
+    bool ready = false;
+    std::atomic<bool> go{false};
+    std::atomic<bool> acquired_other{false};
+
     m.lock();
     m.lock();
-
-    auto state = m.relock_begin();
-    m.unlock();
-
-    bool acquired = false;
     fast_task::native::thread t([&] {
-        if (m.try_lock()) {
-            acquired = true;
-            m.unlock();
-        }
+        while (!go.load(std::memory_order_acquire))
+            fast_task::native::this_thread::yield();
+        m.lock();
+        acquired_other.store(true, std::memory_order_release);
+        ready = true;
+        cv.notify_one();
+        m.unlock();
     });
+    go.store(true, std::memory_order_release);
+    while (!ready)
+        cv.wait(m);
     t.join();
-    EXPECT_TRUE(acquired);
-
-    m.lock();
-    m.relock_end(state);
+    EXPECT_TRUE(acquired_other.load(std::memory_order_acquire));
     m.unlock();
     m.unlock();
 }

@@ -647,7 +647,6 @@ TEST(E2EFixedWorkers, CombinedPriorityFifoBusySpinAndCountersDisabled) {
             fast_task::lock_guard g(order_lock);
             order.push_back(1);
         },
-        nullptr,
         fast_task::task_priority::low
     );
     auto high_task = fast_task::task::create(
@@ -655,7 +654,6 @@ TEST(E2EFixedWorkers, CombinedPriorityFifoBusySpinAndCountersDisabled) {
             fast_task::lock_guard g(order_lock);
             order.push_back(2);
         },
-        nullptr,
         fast_task::task_priority::high
     );
 

@@ -7,6 +7,7 @@
 #ifdef _WIN32
 
 #include "net_win_common.hpp"
+#include "../../io_error_internal.hpp"
 
 #include <mutex>
 
@@ -72,13 +73,13 @@ namespace fast_task::net {
         }
     }
 
-    std::error_code opaque_network_state::get_error_code() const noexcept {
+    io_error opaque_network_state::get_io_error() const noexcept {
         if (!destruct)
-            return {};
+            return io_error::none;
         const auto& state = *std::launder(reinterpret_cast<const native_state*>(data));
         if (state.error == 0 || state.error == WSA_IO_PENDING || state.error == ERROR_IO_PENDING || state.error == WSAEWOULDBLOCK)
-            return {};
-        return std::error_code(state.error, std::system_category());
+            return io_error::none;
+        return fast_task::detail::io_error_from_win32(static_cast<uint32_t>(state.error));
     }
 
     void net_iocp_callback([[maybe_unused]] void*, io::io_request* overlap, unsigned long dwBytesTransferred) noexcept {

@@ -6,12 +6,21 @@
 
 #include <fast_task/native/condition_variable.hpp>
 #include <fast_task/native/mutex.hpp>
+#include <tasks/util/cpu_relax.hpp>
 #include <tasks/util/interrupt.hpp>
 #include <tasks/util/log.hpp>
+#include <tasks/util/os_futex.hpp>
 
 #include <cassert>
-#include <errno.h>
-#include <exception>
+#include <stdexcept>
+#include <system_error>
+
+#ifdef _WIN32
+    #ifndef NOMINMAX
+        #define NOMINMAX
+    #endif
+    #include <Windows.h>
+#endif
 
 namespace fast_task::native {
     struct condition_variable::recursive_cv_wait_guard {
@@ -19,316 +28,202 @@ namespace fast_task::native {
         unsigned long self;
         recursive_mutex::relock_state state;
 
-        explicit recursive_cv_wait_guard(recursive_mutex& rm)
-            : m(rm), self(this_thread::get_id()._id), state(rm.relock_begin()) {
+        explicit recursive_cv_wait_guard(recursive_mutex& rm) noexcept
+            : m(rm), self(static_cast<unsigned long>(static_cast<size_t>(this_thread::get_id()))), state(rm.relock_begin()) {
             m.count = 0;
             m.owner.store(0, std::memory_order_release);
         }
 
-        ~recursive_cv_wait_guard() {
+        ~recursive_cv_wait_guard() noexcept {
             m.owner.store(self, std::memory_order_release);
             m.relock_end(state);
         }
     };
 
     namespace {
-#ifndef _WIN32
-        inline bool check_pthread_destroy_error(int res, const char* type_name) noexcept {
-            if (res == EBUSY || res == EINVAL) {
-                fast_task::detail::log_printf(
-                    fast_task::log_level::error,
-                    "native",
-                    "native::%s destroyed in invalid state (err=%d); leaking handle to avoid UAF",
-                    type_name,
-                    res
-                );
-                assert(false && "Thread tried to destroy locked or invalid native primitive");
+        // Shared 3-state OS-futex mutex used by timed_mutex on all platforms
+        // and by mutex on non-Windows platforms.
+        // 0 = unlocked, 1 = locked (no waiters), 2 = locked (contended / waiters).
+        void futex_mutex_lock(std::atomic<uint32_t>& state) noexcept {
+            fast_task::detail::ir_lock();
+            uint32_t c = 0;
+            if (state.compare_exchange_strong(c, 1, std::memory_order_acquire, std::memory_order_relaxed))
+                return;
+            if (c != 2)
+                c = state.exchange(2, std::memory_order_acquire);
+            while (c != 0) {
+                fast_task::native_futex_wait(&state, 2);
+                c = state.exchange(2, std::memory_order_acquire);
+            }
+        }
+
+        bool futex_mutex_try_lock(std::atomic<uint32_t>& state) noexcept {
+            fast_task::detail::ir_lock();
+            uint32_t expected = 0;
+            if (state.compare_exchange_strong(expected, 1, std::memory_order_acquire, std::memory_order_relaxed))
+                return true;
+            fast_task::detail::ir_unlock();
+            return false;
+        }
+
+        void futex_mutex_unlock(std::atomic<uint32_t>& state) {
+            if (state.load(std::memory_order_relaxed) == 0)
+                throw std::logic_error("Thread tried to unlock non-owned mutex");
+            if (state.exchange(0, std::memory_order_release) == 2)
+                fast_task::native_futex_wake(&state, 1);
+            fast_task::detail::ir_unlock();
+        }
+
+        bool futex_mutex_try_lock_until(std::atomic<uint32_t>& state, fast_task::time_point time) noexcept {
+            if (fast_task::is_no_deadline(time)) {
+                futex_mutex_lock(state);
                 return true;
             }
-            return false;
-        }
-#endif
-    }
-}
-
-#ifdef _WIN32
-    #ifndef NOMINMAX
-        #define NOMINMAX
-    #endif
-    #include <Windows.h>
-#else
-    #include <chrono>
-    #include <limits>
-
-    #include <pthread.h>
-    #include <semaphore.h>
-    #include <signal.h>
-    #include <time.h>
-
-// Absolute CLOCK_MONOTONIC timespec for a fast_task::time_point. The
-// condition_variable objects below are created with
-// pthread_condattr_setclock(CLOCK_MONOTONIC) whenever the libc allows it, so
-// their absolute deadlines and fast_task::clock share one time base.
-// Returns false for the "no deadline" sentinel.
-static bool to_abs_timespec(fast_task::time_point time, timespec& ts) {
-    if (fast_task::is_no_deadline(time))
-        return false;
-    if (time == fast_task::time_point::max()) {
-        // Far future, but still representable as a timespec.
-        ts.tv_sec = static_cast<time_t>(std::numeric_limits<time_t>::max() / 2);
-        ts.tv_nsec = 999999999L;
-        return true;
-    }
-    const auto since_epoch = time.time_since_epoch();
-    const auto secs = std::chrono::duration_cast<std::chrono::seconds>(since_epoch);
-    const auto nsecs = std::chrono::duration_cast<std::chrono::nanoseconds>(since_epoch - secs);
-    ts.tv_sec = static_cast<time_t>(secs.count());
-    ts.tv_nsec = static_cast<long>(nsecs.count());
-    if (ts.tv_nsec < 0) {
-        ts.tv_sec -= 1;
-        ts.tv_nsec += 1000000000L;
-    }
-    return true;
-}
-
-// Absolute CLOCK_REALTIME timespec for the same monotonic deadline. Used by the
-// pthread primitives that have no monotonic variant here, and by condition
-// variables whose setclock() call failed. The wall-clock step risk is confined
-// to those two paths.
-static bool to_abs_realtime_timespec(fast_task::time_point time, timespec& ts) {
-    if (fast_task::is_no_deadline(time))
-        return false;
-    if (time == fast_task::time_point::max()) {
-        ts.tv_sec = static_cast<time_t>(std::numeric_limits<time_t>::max() / 2);
-        ts.tv_nsec = 999999999L;
-        return true;
-    }
-    clock_gettime(CLOCK_REALTIME, &ts);
-    const auto remaining = time - fast_task::clock::now();
-    if (remaining <= fast_task::duration::zero())
-        return true; // already expired, callers re-check the clock
-    const auto secs = std::chrono::duration_cast<std::chrono::seconds>(remaining);
-    const auto nsecs = std::chrono::duration_cast<std::chrono::nanoseconds>(remaining - secs);
-    ts.tv_sec += static_cast<time_t>(secs.count());
-    ts.tv_nsec += static_cast<long>(nsecs.count());
-    if (ts.tv_nsec >= 1000000000L) {
-        ts.tv_sec += 1;
-        ts.tv_nsec -= 1000000000L;
-    }
-    return true;
-}
-
-// Whether pthread_condattr_setclock(CLOCK_MONOTONIC) works on this libc. The
-// answer is process wide, so it is probed exactly once.
-static bool condvar_monotonic() noexcept {
-    #if defined(__APPLE__)
-    return false;
-    #else
-    static const bool supported = [] {
-        pthread_condattr_t attr;
-        if (pthread_condattr_init(&attr) != 0)
-            return false;
-        const bool ok = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0;
-        pthread_condattr_destroy(&attr);
-        return ok;
-    }();
-    return supported;
-    #endif
-}
-
-    // pthread_mutex_clocklock landed in glibc 2.30 and is only declared when
-    // _GNU_SOURCE is visible. Everything else converts the monotonic deadline to a
-    // realtime one and uses pthread_mutex_timedlock.
-    #if defined(__linux__) && defined(_GNU_SOURCE) && defined(__GLIBC__) && \
-        (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 30))
-        #define FAST_TASK_HAS_PTHREAD_MUTEX_CLOCKLOCK 1
-    #else
-        #define FAST_TASK_HAS_PTHREAD_MUTEX_CLOCKLOCK 0
-    #endif
-#endif
-
-namespace fast_task::native {
-
-#ifdef _WIN32
-    static cv_status win32_wait_until_srw(void* cond_ptr, void* srw_ptr, fast_task::time_point time) {
-        if (fast_task::is_no_deadline(time))
-            return cv_status::timeout;
-        if (time == fast_task::time_point::max()) {
-            fast_task::detail::internal_interrupt_unsafe_region region;
-            if (!SleepConditionVariableSRW((PCONDITION_VARIABLE)cond_ptr, (PSRWLOCK)srw_ptr, INFINITE, 0))
-                throw std::system_error(static_cast<int>(GetLastError()), std::system_category());
-            return cv_status::no_timeout;
-        }
-        while (true) {
-            const auto now = fast_task::clock::now();
-            if (now >= time)
-                return cv_status::timeout;
-            const auto sleep_ms = std::chrono::ceil<std::chrono::milliseconds>(time - now);
-            const auto count = sleep_ms.count();
-            const DWORD wait_time = count > 0x7FFFFFFF ? 0x7FFFFFFF : (count <= 0 ? 1 : static_cast<DWORD>(count));
-            fast_task::detail::internal_interrupt_unsafe_region region;
-            if (SleepConditionVariableSRW((PCONDITION_VARIABLE)cond_ptr, (PSRWLOCK)srw_ptr, wait_time, 0))
-                return cv_status::no_timeout;
-            const DWORD err = GetLastError();
-            if (err == ERROR_TIMEOUT) {
-                if (fast_task::clock::now() >= time)
-                    return cv_status::timeout;
-                continue;
+            fast_task::detail::ir_lock();
+            uint32_t c = 0;
+            if (state.compare_exchange_strong(c, 1, std::memory_order_acquire, std::memory_order_relaxed))
+                return true;
+            if (fast_task::clock::now() >= time) {
+                fast_task::detail::ir_unlock();
+                return false;
             }
-            throw std::system_error(static_cast<int>(err), std::system_category());
+            if (c != 2)
+                c = state.exchange(2, std::memory_order_acquire);
+            while (c != 0) {
+                if (!fast_task::native_futex_wait_until(&state, 2, time)) {
+                    c = state.exchange(2, std::memory_order_acquire);
+                    if (c == 0)
+                        return true;
+                    fast_task::detail::ir_unlock();
+                    return false;
+                }
+                c = state.exchange(2, std::memory_order_acquire);
+            }
+            return true;
         }
     }
 
-    mutex::mutex() {
-        _mutex = SRWLOCK_INIT;
+#ifdef _WIN32
+    static_assert(sizeof(SRWLOCK) == sizeof(void*), "SRWLOCK must fit inline in mutex/rw_mutex");
+    static_assert(sizeof(CONDITION_VARIABLE) == sizeof(void*), "CONDITION_VARIABLE must fit inline in condition_variable");
+
+    namespace {
+        cv_status win32_wait_until_srw(void* cond, void* srw, fast_task::time_point time) {
+            if (fast_task::is_no_deadline(time)) {
+                if (!SleepConditionVariableSRW(reinterpret_cast<PCONDITION_VARIABLE>(cond), reinterpret_cast<PSRWLOCK>(srw), INFINITE, 0))
+                    throw std::system_error(static_cast<int>(GetLastError()), std::system_category());
+                return cv_status::no_timeout;
+            }
+            for (;;) {
+                const auto now = fast_task::clock::now();
+                if (now >= time)
+                    return cv_status::timeout;
+                const auto ms = std::chrono::ceil<std::chrono::milliseconds>(time - now);
+                DWORD wait_ms = 0;
+                bool clamped = false;
+                if (ms.count() > 0x7FFFFFFF) {
+                    wait_ms = 0x7FFFFFFF;
+                    clamped = true;
+                } else if (ms.count() > 0) {
+                    wait_ms = static_cast<DWORD>(ms.count());
+                }
+                if (!SleepConditionVariableSRW(reinterpret_cast<PCONDITION_VARIABLE>(cond), reinterpret_cast<PSRWLOCK>(srw), wait_ms, 0)) {
+                    const DWORD err = GetLastError();
+                    if (err == ERROR_TIMEOUT) {
+                        if (clamped && fast_task::clock::now() < time)
+                            continue;
+                        return cv_status::timeout;
+                    }
+                    throw std::system_error(static_cast<int>(err), std::system_category());
+                }
+                return cv_status::no_timeout;
+            }
+        }
+    }
+
+    mutex::mutex() noexcept {
+        InitializeSRWLock(reinterpret_cast<PSRWLOCK>(&_mutex));
     }
 
     mutex::~mutex() noexcept = default;
 
     void mutex::lock() {
         fast_task::detail::ir_lock();
-        AcquireSRWLockExclusive((PSRWLOCK)&_mutex);
+        AcquireSRWLockExclusive(reinterpret_cast<PSRWLOCK>(&_mutex));
     }
 
     void mutex::unlock() {
-        ReleaseSRWLockExclusive((PSRWLOCK)&_mutex);
+        ReleaseSRWLockExclusive(reinterpret_cast<PSRWLOCK>(&_mutex));
         fast_task::detail::ir_unlock();
     }
 
-    bool mutex::try_lock() {
+    bool mutex::try_lock() noexcept {
         fast_task::detail::ir_lock();
-        bool res = TryAcquireSRWLockExclusive((PSRWLOCK)&_mutex);
-        if (!res)
-            fast_task::detail::ir_unlock();
-        return res;
+        if (TryAcquireSRWLockExclusive(reinterpret_cast<PSRWLOCK>(&_mutex)))
+            return true;
+        fast_task::detail::ir_unlock();
+        return false;
     }
 
-    rw_mutex::rw_mutex() {
-        _mutex = SRWLOCK_INIT;
+    rw_mutex::rw_mutex() noexcept {
+        InitializeSRWLock(reinterpret_cast<PSRWLOCK>(&_mutex));
     }
 
     rw_mutex::~rw_mutex() noexcept = default;
 
     void rw_mutex::lock() {
         fast_task::detail::ir_lock();
-        AcquireSRWLockExclusive((PSRWLOCK)&_mutex);
+        AcquireSRWLockExclusive(reinterpret_cast<PSRWLOCK>(&_mutex));
     }
 
     void rw_mutex::unlock() {
-        ReleaseSRWLockExclusive((PSRWLOCK)&_mutex);
+        ReleaseSRWLockExclusive(reinterpret_cast<PSRWLOCK>(&_mutex));
         fast_task::detail::ir_unlock();
     }
 
-    bool rw_mutex::try_lock() {
+    bool rw_mutex::try_lock() noexcept {
         fast_task::detail::ir_lock();
-        bool res = TryAcquireSRWLockExclusive((PSRWLOCK)&_mutex);
-        if (!res)
-            fast_task::detail::ir_unlock();
-        return res;
+        if (TryAcquireSRWLockExclusive(reinterpret_cast<PSRWLOCK>(&_mutex)))
+            return true;
+        fast_task::detail::ir_unlock();
+        return false;
     }
 
     void rw_mutex::lock_shared() {
         fast_task::detail::ir_lock();
-        AcquireSRWLockShared((PSRWLOCK)&_mutex);
+        AcquireSRWLockShared(reinterpret_cast<PSRWLOCK>(&_mutex));
     }
 
     void rw_mutex::unlock_shared() {
-        ReleaseSRWLockShared((PSRWLOCK)&_mutex);
+        ReleaseSRWLockShared(reinterpret_cast<PSRWLOCK>(&_mutex));
         fast_task::detail::ir_unlock();
     }
 
-    bool rw_mutex::try_lock_shared() {
+    bool rw_mutex::try_lock_shared() noexcept {
         fast_task::detail::ir_lock();
-        bool res = TryAcquireSRWLockShared((PSRWLOCK)&_mutex);
-        if (!res)
-            fast_task::detail::ir_unlock();
-        return res;
-    }
-
-    timed_mutex::timed_mutex()
-        : _cond(nullptr) {
-        InitializeConditionVariable(reinterpret_cast<PCONDITION_VARIABLE>(&_cond));
-    }
-
-    timed_mutex::~timed_mutex() noexcept {
-        if (locked != 0) {
-            fast_task::detail::log_emit(fast_task::log_level::error, "native", "timed_mutex destroyed while locked");
-            assert(false && "Thread tried to destroy locked mutex");
-        }
-    }
-
-    void timed_mutex::lock() {
-        lock_guard<mutex> lock(_mutex);
-        while (locked != 0) {
-            fast_task::detail::internal_interrupt_unsafe_region region;
-            if (!SleepConditionVariableSRW((PCONDITION_VARIABLE)&_cond, (PSRWLOCK)&_mutex._mutex, INFINITE, 0))
-                throw std::system_error(static_cast<int>(GetLastError()), std::system_category());
-        }
-        locked = UINT_MAX;
-        fast_task::detail::ir_lock();
-    }
-
-    void timed_mutex::unlock() {
-        {
-            lock_guard<mutex> lock(_mutex);
-            locked = 0;
-            fast_task::detail::ir_unlock();
-        }
-        fast_task::detail::internal_interrupt_unsafe_region region;
-        WakeConditionVariable((PCONDITION_VARIABLE)&_cond);
-    }
-
-    bool timed_mutex::try_lock() {
-        lock_guard<mutex> lock(_mutex);
-        if (locked == 0) {
-            locked = UINT_MAX;
-            fast_task::detail::ir_lock();
+        if (TryAcquireSRWLockShared(reinterpret_cast<PSRWLOCK>(&_mutex)))
             return true;
-        } else
-            return false;
+        fast_task::detail::ir_unlock();
+        return false;
     }
 
-    bool timed_mutex::try_lock_for(std::chrono::milliseconds ms) {
-        return try_lock_until(fast_task::deadline_after(ms));
-    }
-
-    bool timed_mutex::try_lock_until(fast_task::time_point time) {
-        lock_guard<mutex> lock(_mutex);
-        while (locked != 0)
-            if (win32_wait_until_srw(&_cond, &_mutex._mutex, time) == cv_status::timeout)
-                return false;
-        locked = UINT_MAX;
-        fast_task::detail::ir_lock();
-        return true;
-    }
-
-    condition_variable::condition_variable() {
-        _cond = CONDITION_VARIABLE_INIT;
+    condition_variable::condition_variable() noexcept {
+        InitializeConditionVariable(reinterpret_cast<PCONDITION_VARIABLE>(&_cond));
     }
 
     condition_variable::~condition_variable() noexcept = default;
 
-    void condition_variable::notify_one() {
-        fast_task::detail::internal_interrupt_unsafe_region region;
-        WakeConditionVariable((PCONDITION_VARIABLE)&_cond);
+    void condition_variable::notify_one() noexcept {
+        WakeConditionVariable(reinterpret_cast<PCONDITION_VARIABLE>(&_cond));
     }
 
-    void condition_variable::notify_all() {
-        fast_task::detail::internal_interrupt_unsafe_region region;
-        WakeAllConditionVariable((PCONDITION_VARIABLE)&_cond);
+    void condition_variable::notify_all() noexcept {
+        WakeAllConditionVariable(reinterpret_cast<PCONDITION_VARIABLE>(&_cond));
     }
 
     void condition_variable::wait(mutex& mtx) {
-        fast_task::detail::internal_interrupt_unsafe_region region;
-        // SleepConditionVariableSRW returns non-zero on success, so GetLastError
-        // is only meaningful after a failure. The previous check threw whenever
-        // the leftover error code of an earlier call was non-zero.
-        if (!SleepConditionVariableSRW((PCONDITION_VARIABLE)&_cond, (PSRWLOCK)&mtx._mutex, INFINITE, 0))
+        if (!SleepConditionVariableSRW(reinterpret_cast<PCONDITION_VARIABLE>(&_cond), reinterpret_cast<PSRWLOCK>(&mtx._mutex), INFINITE, 0))
             throw std::system_error(static_cast<int>(GetLastError()), std::system_category());
-    }
-
-    cv_status condition_variable::wait_for(mutex& mtx, std::chrono::milliseconds ms) {
-        return wait_until(mtx, fast_task::deadline_after(ms));
     }
 
     cv_status condition_variable::wait_until(mutex& mtx, fast_task::time_point time) {
@@ -336,15 +231,9 @@ namespace fast_task::native {
     }
 
     void condition_variable::wait(recursive_mutex& mtx) {
-        fast_task::detail::internal_interrupt_unsafe_region region;
         recursive_cv_wait_guard guard(mtx);
-        // SleepConditionVariableSRW atomically releases and reacquires actual_mutex._mutex.
-        if (!SleepConditionVariableSRW((PCONDITION_VARIABLE)&_cond, (PSRWLOCK)&mtx.actual_mutex._mutex, INFINITE, 0))
+        if (!SleepConditionVariableSRW(reinterpret_cast<PCONDITION_VARIABLE>(&_cond), reinterpret_cast<PSRWLOCK>(&mtx.actual_mutex._mutex), INFINITE, 0))
             throw std::system_error(static_cast<int>(GetLastError()), std::system_category());
-    }
-
-    cv_status condition_variable::wait_for(recursive_mutex& mtx, std::chrono::milliseconds ms) {
-        return wait_until(mtx, fast_task::deadline_after(ms));
     }
 
     cv_status condition_variable::wait_until(recursive_mutex& mtx, fast_task::time_point time) {
@@ -352,426 +241,211 @@ namespace fast_task::native {
         return win32_wait_until_srw(&_cond, &mtx.actual_mutex._mutex, time);
     }
 #else
-    mutex::mutex() {
-        _mutex = new pthread_mutex_t;
-        fast_task::detail::internal_interrupt_unsafe_region region;
-        pthread_mutex_init(_mutex, nullptr);
+    namespace {
+        constexpr uint32_t RW_WRITER_LOCKED = 1u << 31;
+        constexpr uint32_t RW_WRITER_WAITING = 1u << 30;
+        constexpr uint32_t RW_READER_MASK = (1u << 30) - 1u;
     }
 
+    mutex::mutex() noexcept = default;
     mutex::~mutex() noexcept {
-        fast_task::detail::internal_interrupt_unsafe_region region;
-        if (check_pthread_destroy_error(pthread_mutex_destroy(_mutex), "mutex"))
-            return;
-        delete _mutex;
+        assert(_state.load(std::memory_order_relaxed) == 0 && "native::mutex destroyed while locked");
     }
 
     void mutex::lock() {
-        fast_task::detail::ir_lock();
-        int err = pthread_mutex_lock(_mutex);
-        if (err) {
-            fast_task::detail::ir_unlock();
-            throw std::system_error(err, std::system_category());
-        }
+        futex_mutex_lock(_state);
     }
 
     void mutex::unlock() {
-        int err = pthread_mutex_unlock(_mutex);
-        if (err) {
-            if (err == EPERM)
-                throw std::logic_error("Thread tried to unlock non-owned mutex");
-            throw std::system_error(err, std::system_category());
-        }
-        fast_task::detail::ir_unlock();
+        futex_mutex_unlock(_state);
     }
 
-    bool mutex::try_lock() {
-        fast_task::detail::ir_lock();
-        int err = pthread_mutex_trylock(_mutex);
-        if (err) {
-            fast_task::detail::ir_unlock();
-            if (err == EBUSY)
-                return false;
-            throw std::system_error(err, std::system_category());
-        }
-        return true;
+    bool mutex::try_lock() noexcept {
+        return futex_mutex_try_lock(_state);
     }
 
-    rw_mutex::rw_mutex() {
-        fast_task::detail::internal_interrupt_unsafe_region region;
-        _mutex = new pthread_rwlock_t;
-        pthread_rwlock_init(_mutex, nullptr);
-    }
-
+    rw_mutex::rw_mutex() noexcept = default;
     rw_mutex::~rw_mutex() noexcept {
-        fast_task::detail::internal_interrupt_unsafe_region region;
-        if (check_pthread_destroy_error(pthread_rwlock_destroy(_mutex), "rw_mutex"))
-            return;
-        delete _mutex;
+        assert(_state.load(std::memory_order_relaxed) == 0 && "native::rw_mutex destroyed while locked");
     }
 
     void rw_mutex::lock() {
         fast_task::detail::ir_lock();
-        int err = pthread_rwlock_wrlock(_mutex);
-        if (err) {
-            fast_task::detail::ir_unlock();
-            if (err == EDEADLK)
-                throw std::logic_error("Thread tried to lock already owned mutex");
-            throw std::system_error(err, std::system_category());
+        uint32_t cur = _state.load(std::memory_order_relaxed);
+        for (;;) {
+            if ((cur & (RW_WRITER_LOCKED | RW_READER_MASK)) == 0) {
+                if (_state.compare_exchange_weak(cur, RW_WRITER_LOCKED, std::memory_order_acquire, std::memory_order_relaxed))
+                    return;
+                continue;
+            }
+            if ((cur & RW_WRITER_WAITING) == 0)
+                _state.fetch_or(RW_WRITER_WAITING, std::memory_order_seq_cst);
+            const uint32_t seq = _writer_wake.load(std::memory_order_acquire);
+            cur = _state.load(std::memory_order_seq_cst);
+            if ((cur & (RW_WRITER_LOCKED | RW_READER_MASK)) == 0)
+                continue;
+            fast_task::native_futex_wait(&_writer_wake, seq);
+            cur = _state.load(std::memory_order_relaxed);
         }
+    }
+
+    bool rw_mutex::try_lock() noexcept {
+        fast_task::detail::ir_lock();
+        uint32_t cur = _state.load(std::memory_order_relaxed);
+        while ((cur & (RW_WRITER_LOCKED | RW_READER_MASK)) == 0) {
+            if (_state.compare_exchange_weak(cur, RW_WRITER_LOCKED, std::memory_order_acquire, std::memory_order_relaxed))
+                return true;
+        }
+        fast_task::detail::ir_unlock();
+        return false;
     }
 
     void rw_mutex::unlock() {
-        int err = pthread_rwlock_unlock(_mutex);
-        if (err) {
-            if (err == EPERM)
-                throw std::logic_error("Thread tried to unlock non-owned mutex");
-            throw std::system_error(err, std::system_category());
-        }
-        fast_task::detail::ir_unlock();
-    }
-
-    bool rw_mutex::try_lock() {
-        fast_task::detail::ir_lock();
-        int err = pthread_rwlock_trywrlock(_mutex);
-        if (err) {
+        const uint32_t cur = _state.load(std::memory_order_relaxed);
+        if ((cur & RW_WRITER_LOCKED) != 0) {
+            _state.store(0, std::memory_order_seq_cst);
+            _writer_wake.fetch_add(1, std::memory_order_seq_cst);
+            fast_task::native_futex_wake(&_writer_wake, UINT32_MAX);
             fast_task::detail::ir_unlock();
-            if (err == EBUSY || err == EAGAIN)
-                return false;
-            throw std::system_error(err, std::system_category());
+            return;
         }
-        return true;
+        unlock_shared();
     }
 
     void rw_mutex::lock_shared() {
         fast_task::detail::ir_lock();
-        int err = pthread_rwlock_rdlock(_mutex);
-        if (err) {
-            fast_task::detail::ir_unlock();
-            if (err == EDEADLK)
-                throw std::logic_error("Thread tried to lock already owned mutex");
-            throw std::system_error(err, std::system_category());
+        uint32_t cur = _state.load(std::memory_order_relaxed);
+        for (;;) {
+            if ((cur & (RW_WRITER_LOCKED | RW_WRITER_WAITING)) == 0 && (cur & RW_READER_MASK) < RW_READER_MASK) {
+                if (_state.compare_exchange_weak(cur, cur + 1u, std::memory_order_acquire, std::memory_order_relaxed))
+                    return;
+                continue;
+            }
+            const uint32_t seq = _writer_wake.load(std::memory_order_acquire);
+            cur = _state.load(std::memory_order_seq_cst);
+            if ((cur & (RW_WRITER_LOCKED | RW_WRITER_WAITING)) == 0)
+                continue;
+            fast_task::native_futex_wait(&_writer_wake, seq);
+            cur = _state.load(std::memory_order_relaxed);
         }
+    }
+
+    bool rw_mutex::try_lock_shared() noexcept {
+        fast_task::detail::ir_lock();
+        uint32_t cur = _state.load(std::memory_order_relaxed);
+        while ((cur & (RW_WRITER_LOCKED | RW_WRITER_WAITING)) == 0 && (cur & RW_READER_MASK) < RW_READER_MASK) {
+            if (_state.compare_exchange_weak(cur, cur + 1u, std::memory_order_acquire, std::memory_order_relaxed))
+                return true;
+        }
+        fast_task::detail::ir_unlock();
+        return false;
     }
 
     void rw_mutex::unlock_shared() {
-        int err = pthread_rwlock_unlock(_mutex);
-        if (err) {
-            if (err == EPERM)
-                throw std::logic_error("Thread tried to unlock non-owned mutex");
-            throw std::system_error(err, std::system_category());
+        const uint32_t cur = _state.load(std::memory_order_relaxed);
+        if ((cur & RW_READER_MASK) == 0)
+            throw std::logic_error("Thread tried to unlock non-owned rw_mutex");
+        const uint32_t prev = _state.fetch_sub(1u, std::memory_order_seq_cst);
+        if ((prev & RW_READER_MASK) == 1u && (prev & RW_WRITER_WAITING) != 0) {
+            _writer_wake.fetch_add(1u, std::memory_order_seq_cst);
+            fast_task::native_futex_wake(&_writer_wake, UINT32_MAX);
         }
         fast_task::detail::ir_unlock();
     }
 
-    bool rw_mutex::try_lock_shared() {
-        fast_task::detail::ir_lock();
-        int err = pthread_rwlock_tryrdlock(_mutex);
-        if (err) {
-            fast_task::detail::ir_unlock();
-            if (err == EBUSY || err == EAGAIN)
-                return false;
-            throw std::system_error(err, std::system_category());
-        }
-        return true;
-    }
-
-    #if defined(__APPLE__)
-    timed_mutex::timed_mutex() {
-        fast_task::detail::internal_interrupt_unsafe_region region;
-        _mutex = new pthread_mutex_t;
-        _cond = new pthread_cond_t;
-        pthread_mutex_init(_mutex, nullptr);
-        pthread_cond_init(_cond, nullptr);
-        _locked = false;
-    }
-
-    timed_mutex::~timed_mutex() noexcept {
-        fast_task::detail::internal_interrupt_unsafe_region region;
-        if (!check_pthread_destroy_error(pthread_cond_destroy(_cond), "timed_mutex"))
-            delete _cond;
-        if (!check_pthread_destroy_error(pthread_mutex_destroy(_mutex), "timed_mutex"))
-            delete _mutex;
-    }
-
-    void timed_mutex::lock() {
-        fast_task::detail::ir_lock();
-        pthread_mutex_lock(_mutex);
-        while (_locked)
-            pthread_cond_wait(_cond, _mutex);
-        _locked = true;
-        pthread_mutex_unlock(_mutex);
-    }
-
-    void timed_mutex::unlock() {
-        pthread_mutex_lock(_mutex);
-        _locked = false;
-        pthread_cond_signal(_cond);
-        pthread_mutex_unlock(_mutex);
-        fast_task::detail::ir_unlock();
-    }
-
-    bool timed_mutex::try_lock() {
-        fast_task::detail::ir_lock();
-        pthread_mutex_lock(_mutex);
-        if (_locked) {
-            pthread_mutex_unlock(_mutex);
-            fast_task::detail::ir_unlock();
-            return false;
-        }
-        _locked = true;
-        pthread_mutex_unlock(_mutex);
-        return true;
-    }
-
-    bool timed_mutex::try_lock_for(std::chrono::milliseconds ms) {
-        return try_lock_until(fast_task::deadline_after(ms));
-    }
-
-    bool timed_mutex::try_lock_until(fast_task::time_point time) {
-        fast_task::detail::internal_interrupt_unsafe_region region;
-        pthread_mutex_lock(_mutex);
-        while (_locked) {
-            if (time == fast_task::time_point::max()) {
-                pthread_cond_wait(_cond, _mutex);
-                continue;
-            }
-            const auto now = fast_task::clock::now();
-            if (now >= time) {
-                pthread_mutex_unlock(_mutex);
-                return false;
-            }
-            const auto rem = time - now;
-            const auto secs = std::chrono::duration_cast<std::chrono::seconds>(rem);
-            const auto nsecs = std::chrono::duration_cast<std::chrono::nanoseconds>(rem - secs);
-            timespec rel{static_cast<time_t>(secs.count()), static_cast<long>(nsecs.count())};
-            (void)pthread_cond_timedwait_relative_np(_cond, _mutex, &rel);
-        }
-        _locked = true;
-        pthread_mutex_unlock(_mutex);
-        fast_task::detail::ir_lock();
-        return true;
-    }
-    #else
-    timed_mutex::timed_mutex() {
-        fast_task::detail::internal_interrupt_unsafe_region region;
-        _mutex = new pthread_mutex_t;
-        pthread_mutex_init(_mutex, nullptr);
-    }
-
-    timed_mutex::~timed_mutex() noexcept {
-        fast_task::detail::internal_interrupt_unsafe_region region;
-        if (check_pthread_destroy_error(pthread_mutex_destroy(_mutex), "timed_mutex"))
-            return;
-        delete _mutex;
-    }
-
-    void timed_mutex::lock() {
-        fast_task::detail::ir_lock();
-        int err = pthread_mutex_lock(_mutex);
-        if (err) {
-            fast_task::detail::ir_unlock();
-            if (err == EDEADLK)
-                throw std::logic_error("Thread tried to lock already owned mutex");
-            throw std::system_error(err, std::system_category());
-        }
-    }
-
-    void timed_mutex::unlock() {
-        int err = pthread_mutex_unlock(_mutex);
-        if (err) {
-            if (err == EPERM)
-                throw std::logic_error("Thread tried to unlock non-owned mutex");
-            throw std::system_error(err, std::system_category());
-        }
-        fast_task::detail::ir_unlock();
-    }
-
-    bool timed_mutex::try_lock() {
-        fast_task::detail::ir_lock();
-        int err = pthread_mutex_trylock(_mutex);
-        if (err) {
-            fast_task::detail::ir_unlock();
-            if (err == EBUSY)
-                return false;
-            throw std::system_error(err, std::system_category());
-        }
-        return true;
-    }
-
-    bool timed_mutex::try_lock_for(std::chrono::milliseconds ms) {
-        return try_lock_until(fast_task::deadline_after(ms));
-    }
-
-    bool timed_mutex::try_lock_until(fast_task::time_point time) {
-        fast_task::detail::internal_interrupt_unsafe_region region;
-        if (time == fast_task::time_point::max()) {
-            int err = pthread_mutex_lock(_mutex);
-            if (err)
-                throw std::system_error(err, std::system_category());
-            fast_task::detail::ir_lock();
-            return true;
-        }
-        while (true) {
-            if (time <= fast_task::clock::now())
-                return false;
-            timespec ts;
-        #if FAST_TASK_HAS_PTHREAD_MUTEX_CLOCKLOCK
-            to_abs_timespec(time, ts);
-            int err = pthread_mutex_clocklock(_mutex, CLOCK_MONOTONIC, &ts);
-        #else
-            to_abs_realtime_timespec(time, ts);
-            int err = pthread_mutex_timedlock(_mutex, &ts);
-        #endif
-            if (err == 0) {
-                fast_task::detail::ir_lock();
-                return true;
-            }
-            if (err != ETIMEDOUT)
-                throw std::system_error(err, std::system_category());
-        }
-    }
-    #endif
-
-    condition_variable::condition_variable() {
-        fast_task::detail::internal_interrupt_unsafe_region region;
-        _cond = new pthread_cond_t;
-        // pthread_cond_timedwait takes an absolute deadline, so the condition
-        // variable must be created on CLOCK_MONOTONIC: that is the only way its
-        // deadline base matches fast_task::clock, and it keeps the wait immune
-        // to wall-clock steps.
-        if (condvar_monotonic()) {
-            pthread_condattr_t attr;
-            pthread_condattr_init(&attr);
-    #if !defined(__APPLE__)
-            pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
-    #endif
-            pthread_cond_init(_cond, &attr);
-            pthread_condattr_destroy(&attr);
-        } else {
-            pthread_cond_init(_cond, nullptr);
-        }
-    }
-
+    condition_variable::condition_variable() noexcept = default;
     condition_variable::~condition_variable() noexcept {
-        fast_task::detail::internal_interrupt_unsafe_region region;
-        if (check_pthread_destroy_error(pthread_cond_destroy(_cond), "condition_variable"))
+        assert(_waiters.load(std::memory_order_relaxed) == 0 && "native::condition_variable destroyed while waited");
+    }
+
+    void condition_variable::notify_one() noexcept {
+        if (_waiters.load(std::memory_order_seq_cst) == 0)
             return;
-        delete _cond;
+        _seq.fetch_add(1u, std::memory_order_seq_cst);
+        fast_task::native_futex_wake(&_seq, 1);
     }
 
-    void condition_variable::notify_one() {
-        fast_task::detail::internal_interrupt_unsafe_region region;
-        int err = pthread_cond_signal(_cond);
-        if (err)
-            throw std::system_error(err, std::system_category());
-    }
-
-    void condition_variable::notify_all() {
-        fast_task::detail::internal_interrupt_unsafe_region region;
-        int err = pthread_cond_broadcast(_cond);
-        if (err)
-            throw std::system_error(err, std::system_category());
+    void condition_variable::notify_all() noexcept {
+        if (_waiters.load(std::memory_order_seq_cst) == 0)
+            return;
+        _seq.fetch_add(1u, std::memory_order_seq_cst);
+        fast_task::native_futex_wake(&_seq, UINT32_MAX);
     }
 
     void condition_variable::wait(mutex& mtx) {
-        fast_task::detail::internal_interrupt_unsafe_region region;
-        int err = pthread_cond_wait(_cond, mtx._mutex);
-        if (err)
-            throw std::system_error(err, std::system_category());
-    }
-
-    cv_status condition_variable::wait_for(mutex& mtx, std::chrono::milliseconds ms) {
-        return wait_until(mtx, fast_task::deadline_after(ms));
+        const uint32_t seq = _seq.load(std::memory_order_acquire);
+        _waiters.fetch_add(1u, std::memory_order_seq_cst);
+        mtx.unlock();
+        fast_task::native_futex_wait(&_seq, seq);
+        _waiters.fetch_sub(1u, std::memory_order_relaxed);
+        mtx.lock();
     }
 
     cv_status condition_variable::wait_until(mutex& mtx, fast_task::time_point time) {
-        fast_task::detail::internal_interrupt_unsafe_region region;
-        if (fast_task::is_no_deadline(time))
-            return cv_status::timeout;
-        if (time == fast_task::time_point::max()) {
-            // A "no deadline" wait must block, not spin on an overflown timespec.
-            int err = pthread_cond_wait(_cond, mtx._mutex);
-            if (err)
-                throw std::system_error(err, std::system_category());
+        if (fast_task::is_no_deadline(time)) {
+            wait(mtx);
             return cv_status::no_timeout;
         }
-        while (true) {
-            if (time <= fast_task::clock::now())
-                return cv_status::timeout;
-            timespec ts;
-            if (condvar_monotonic())
-                to_abs_timespec(time, ts);
-            else
-                to_abs_realtime_timespec(time, ts);
-            int err = pthread_cond_timedwait(_cond, mtx._mutex, &ts);
-            if (err == 0)
-                return cv_status::no_timeout;
-            if (err != ETIMEDOUT)
-                throw std::system_error(err, std::system_category());
-        }
+        if (fast_task::clock::now() >= time)
+            return cv_status::timeout;
+        const uint32_t seq = _seq.load(std::memory_order_acquire);
+        _waiters.fetch_add(1u, std::memory_order_seq_cst);
+        mtx.unlock();
+        const bool ok = fast_task::native_futex_wait_until(&_seq, seq, time);
+        _waiters.fetch_sub(1u, std::memory_order_relaxed);
+        mtx.lock();
+        return ok ? cv_status::no_timeout : cv_status::timeout;
     }
 
     void condition_variable::wait(recursive_mutex& mtx) {
-        fast_task::detail::internal_interrupt_unsafe_region region;
         recursive_cv_wait_guard guard(mtx);
-        int err = pthread_cond_wait(_cond, mtx.actual_mutex._mutex);
-        if (err)
-            throw std::system_error(err, std::system_category());
-    }
-
-    cv_status condition_variable::wait_for(recursive_mutex& mtx, std::chrono::milliseconds ms) {
-        return wait_until(mtx, fast_task::deadline_after(ms));
+        wait(mtx.actual_mutex);
     }
 
     cv_status condition_variable::wait_until(recursive_mutex& mtx, fast_task::time_point time) {
-        fast_task::detail::internal_interrupt_unsafe_region region;
         recursive_cv_wait_guard guard(mtx);
-        if (fast_task::is_no_deadline(time))
-            return cv_status::timeout;
-        if (time == fast_task::time_point::max()) {
-            int err = pthread_cond_wait(_cond, mtx.actual_mutex._mutex);
-            if (err)
-                throw std::system_error(err, std::system_category());
-            return cv_status::no_timeout;
-        }
-        while (true) {
-            if (time <= fast_task::clock::now())
-                return cv_status::timeout;
-            timespec ts;
-            if (condvar_monotonic())
-                to_abs_timespec(time, ts);
-            else
-                to_abs_realtime_timespec(time, ts);
-            int err = pthread_cond_timedwait(_cond, mtx.actual_mutex._mutex, &ts);
-            if (err == 0)
-                return cv_status::no_timeout;
-            if (err != ETIMEDOUT)
-                throw std::system_error(err, std::system_category());
-        }
+        return wait_until(mtx.actual_mutex, time);
     }
 #endif
 
-    recursive_mutex::recursive_mutex() {
-        count = 0;
-        owner.store(0, std::memory_order_relaxed);
+    // Shared timed_mutex implementation (OS futex on all platforms).
+    timed_mutex::timed_mutex() noexcept = default;
+    timed_mutex::~timed_mutex() noexcept {
+        assert(_state.load(std::memory_order_relaxed) == 0 && "native::timed_mutex destroyed while locked");
     }
 
-    recursive_mutex::~recursive_mutex() noexcept {
-        if (owner.load(std::memory_order_acquire) != 0) {
-            fast_task::detail::log_emit(fast_task::log_level::error, "native", "native::recursive_mutex destroyed while locked");
-            assert(false && "Recursive mutex destroyed while locked");
-        }
+    void timed_mutex::lock() {
+        futex_mutex_lock(_state);
+    }
+
+    void timed_mutex::unlock() {
+        futex_mutex_unlock(_state);
+    }
+
+    bool timed_mutex::try_lock() noexcept {
+        return futex_mutex_try_lock(_state);
+    }
+
+    bool timed_mutex::try_lock_until(fast_task::time_point time) {
+        return futex_mutex_try_lock_until(_state, time);
+    }
+
+    // Shared recursive_mutex implementation.
+    recursive_mutex::recursive_mutex() noexcept = default;
+    recursive_mutex::~recursive_mutex() noexcept = default;
+
+    recursive_mutex::relock_state recursive_mutex::relock_begin() noexcept {
+        return relock_state{count};
+    }
+
+    void recursive_mutex::relock_end(relock_state state) noexcept {
+        count = state._state;
     }
 
     void recursive_mutex::lock() {
-        fast_task::detail::internal_interrupt_unsafe_region region;
-        const unsigned long self = this_thread::get_id()._id;
+        const unsigned long self = static_cast<unsigned long>(static_cast<size_t>(this_thread::get_id()));
         if (owner.load(std::memory_order_acquire) == self) {
-            count++;
-            if (count == 0) {
-                count--;
-                throw std::logic_error("Recursive mutex overflow");
-            }
+            ++count;
             return;
         }
         actual_mutex.lock();
@@ -780,27 +454,19 @@ namespace fast_task::native {
     }
 
     void recursive_mutex::unlock() {
-        fast_task::detail::internal_interrupt_unsafe_region region;
-        const unsigned long self = this_thread::get_id()._id;
-        if (owner.load(std::memory_order_acquire) != self) {
-            throw std::logic_error("Thread tried to unlock non-owned mutex");
-        }
-        count--;
-        if (count == 0) {
+        const unsigned long self = static_cast<unsigned long>(static_cast<size_t>(this_thread::get_id()));
+        if (owner.load(std::memory_order_acquire) != self)
+            throw std::logic_error("Thread tried to unlock non-owned recursive_mutex");
+        if (--count == 0) {
             owner.store(0, std::memory_order_release);
             actual_mutex.unlock();
         }
     }
 
-    bool recursive_mutex::try_lock() {
-        fast_task::detail::internal_interrupt_unsafe_region region;
-        const unsigned long self = this_thread::get_id()._id;
+    bool recursive_mutex::try_lock() noexcept {
+        const unsigned long self = static_cast<unsigned long>(static_cast<size_t>(this_thread::get_id()));
         if (owner.load(std::memory_order_acquire) == self) {
-            count++;
-            if (count == 0) {
-                count--;
-                throw std::logic_error("Recursive mutex overflow");
-            }
+            ++count;
             return true;
         }
         if (actual_mutex.try_lock()) {
@@ -811,39 +477,22 @@ namespace fast_task::native {
         return false;
     }
 
-    recursive_mutex::relock_state recursive_mutex::relock_begin() {
-        if (owner.load(std::memory_order_acquire) != this_thread::get_id()._id)
-            throw std::logic_error("Thread tried to relock non-owned mutex");
-        size_t _count = count;
-        count = 1;
-        return relock_state(_count);
-    }
-
-    void recursive_mutex::relock_end(relock_state state) {
-        const unsigned long self = this_thread::get_id()._id;
-        if (owner.load(std::memory_order_acquire) != self)
-            throw std::logic_error("Thread tried to relock non-owned mutex");
-        count = state._state;
-        owner.store(self, std::memory_order_release);
-    }
-
-    void condition_variable_any::notify_one() {
-        fast_task::detail::internal_interrupt_unsafe_region region;
-        lock_guard<mutex> lock(_mutex);
+    // Shared condition_variable_any implementation.
+    void condition_variable_any::notify_one() noexcept {
+        fast_task::lock_guard<mutex> lk(_mutex);
         _cond.notify_one();
     }
 
-    void condition_variable_any::notify_all() {
-        fast_task::detail::internal_interrupt_unsafe_region region;
-        lock_guard<mutex> lock(_mutex);
+    void condition_variable_any::notify_all() noexcept {
+        fast_task::lock_guard<mutex> lk(_mutex);
         _cond.notify_all();
     }
 
-    void condition_variable_any::unsafe_notify_one() {
+    void condition_variable_any::unsafe_notify_one() noexcept {
         _cond.notify_one();
     }
 
-    void condition_variable_any::unsafe_notify_all() {
+    void condition_variable_any::unsafe_notify_all() noexcept {
         _cond.notify_all();
     }
 }

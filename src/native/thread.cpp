@@ -133,15 +133,15 @@ namespace fast_task::native {
     }
 
     bool thread::suspend() {
-        return suspend(_id);
+        return suspend(id(_id));
     }
 
     bool thread::resume() {
-        return resume(_id);
+        return resume(id(_id));
     }
 
     void thread::insert_context(void (*inserted_context)(void*), void* arg) {
-        insert_context(_id, inserted_context, arg);
+        insert_context(id(_id), inserted_context, arg);
     }
 
     struct FT_API_LOCAL HANDLE_CLOSER {
@@ -553,8 +553,8 @@ namespace fast_task::native {
     }
 
     [[nodiscard]] unsigned int thread::hardware_concurrency() noexcept {
-        fast_task::detail::internal_interrupt_unsafe_region region;
-        return sysconf(_SC_NPROCESSORS_ONLN);
+        const long n = sysconf(_SC_NPROCESSORS_ONLN);
+        return n > 0 ? static_cast<unsigned int>(n) : 1u;
     }
 
     void thread::join() {
@@ -595,12 +595,12 @@ namespace fast_task::native {
 
     bool thread::suspend() {
         fast_task::detail::internal_interrupt_unsafe_region region;
-        return suspend(_id);
+        return suspend(id(_id));
     }
 
     bool thread::resume() {
         fast_task::detail::internal_interrupt_unsafe_region region;
-        return resume(_id);
+        return resume(id(_id));
     }
 
     void thread::insert_context(void (*)(void*), void*) {
@@ -618,79 +618,18 @@ namespace fast_task::native {
         return false;
     }
 
-    bool thread::set_affinity(std::span<const uint32_t> cpus) {
-        fast_task::detail::internal_interrupt_unsafe_region region;
-        if (!_thread || cpus.empty())
-            return false;
-    #if PLATFORM_LINUX
-        cpu_set_t mask;
-        if (!fill_cpu_set(cpus, mask))
-            return false;
-        return pthread_setaffinity_np(reinterpret_cast<pthread_t>(static_cast<uintptr_t>(_id)), sizeof(mask), &mask) == 0;
-    #elif PLATFORM_FREEBSD
-        cpuset_t mask;
-        if (!fill_cpu_set(cpus, mask))
-            return false;
-        return pthread_setaffinity_np(reinterpret_cast<pthread_t>(static_cast<uintptr_t>(_id)), sizeof(mask), &mask) == 0;
-    #elif PLATFORM_NETBSD
-        cpuset_t* mask = cpuset_create();
-        if (!mask)
-            return false;
-        bool any = false;
-        for (uint32_t cpu : cpus) {
-            if (cpuset_set(static_cast<cpuid_t>(cpu), mask) == 0)
-                any = true;
-        }
-        const int rc = any ? pthread_setaffinity_np(reinterpret_cast<pthread_t>(static_cast<uintptr_t>(_id)), cpuset_size(mask), mask) : -1;
-        cpuset_destroy(mask);
-        return rc == 0;
-    #else
-        (void)cpus;
-        return false;
-    #endif
-    }
-
-    std::vector<uint32_t> thread::get_affinity() const {
-        fast_task::detail::internal_interrupt_unsafe_region region;
-        if (!_thread)
-            return {};
-    #if PLATFORM_LINUX
-        cpu_set_t mask;
-        CPU_ZERO(&mask);
-        if (pthread_getaffinity_np(reinterpret_cast<pthread_t>(static_cast<uintptr_t>(_id)), sizeof(mask), &mask) != 0)
-            return {};
-        return cpu_set_to_vector(mask);
-    #elif PLATFORM_FREEBSD
-        cpuset_t mask;
-        CPU_ZERO(&mask);
-        if (pthread_getaffinity_np(reinterpret_cast<pthread_t>(static_cast<uintptr_t>(_id)), sizeof(mask), &mask) != 0)
-            return {};
-        return cpu_set_to_vector(mask);
-    #else
-        return {};
-    #endif
-    }
-
-    namespace this_thread {
-        thread::id get_id() noexcept {
-            fast_task::detail::internal_interrupt_unsafe_region region;
-            return thread::id(reinterpret_cast<uintptr_t>(pthread_self()));
-        }
-
-        bool set_affinity(std::span<const uint32_t> cpus) {
-            fast_task::detail::internal_interrupt_unsafe_region region;
-            if (cpus.empty())
-                return false;
-    #if PLATFORM_LINUX
-            cpu_set_t mask;
+    namespace {
+        bool apply_posix_affinity(pthread_t target, std::span<const uint32_t> cpus) {
+    #if PLATFORM_LINUX || PLATFORM_FREEBSD
+        #if PLATFORM_LINUX
+            using cpu_mask_t = cpu_set_t;
+        #else
+            using cpu_mask_t = cpuset_t;
+        #endif
+            cpu_mask_t mask;
             if (!fill_cpu_set(cpus, mask))
                 return false;
-            return pthread_setaffinity_np(pthread_self(), sizeof(mask), &mask) == 0;
-    #elif PLATFORM_FREEBSD
-            cpuset_t mask;
-            if (!fill_cpu_set(cpus, mask))
-                return false;
-            return pthread_setaffinity_np(pthread_self(), sizeof(mask), &mask) == 0;
+            return pthread_setaffinity_np(target, sizeof(mask), &mask) == 0;
     #elif PLATFORM_NETBSD
             cpuset_t* mask = cpuset_create();
             if (!mask)
@@ -700,51 +639,80 @@ namespace fast_task::native {
                 if (cpuset_set(static_cast<cpuid_t>(cpu), mask) == 0)
                     any = true;
             }
-            const int rc = any ? pthread_setaffinity_np(pthread_self(), cpuset_size(mask), mask) : -1;
+            const int rc = any ? pthread_setaffinity_np(target, cpuset_size(mask), mask) : -1;
             cpuset_destroy(mask);
             return rc == 0;
     #else
+            (void)target;
             (void)cpus;
             return false;
     #endif
         }
 
-        std::vector<uint32_t> get_affinity() {
-            fast_task::detail::internal_interrupt_unsafe_region region;
-    #if PLATFORM_LINUX
-            cpu_set_t mask;
+        std::vector<uint32_t> read_posix_affinity(pthread_t target) {
+    #if PLATFORM_LINUX || PLATFORM_FREEBSD
+        #if PLATFORM_LINUX
+            using cpu_mask_t = cpu_set_t;
+        #else
+            using cpu_mask_t = cpuset_t;
+        #endif
+            cpu_mask_t mask;
             CPU_ZERO(&mask);
-            if (pthread_getaffinity_np(pthread_self(), sizeof(mask), &mask) != 0)
-                return {};
-            return cpu_set_to_vector(mask);
-    #elif PLATFORM_FREEBSD
-            cpuset_t mask;
-            CPU_ZERO(&mask);
-            if (pthread_getaffinity_np(pthread_self(), sizeof(mask), &mask) != 0)
+            if (pthread_getaffinity_np(target, sizeof(mask), &mask) != 0)
                 return {};
             return cpu_set_to_vector(mask);
     #else
+            (void)target;
             return {};
     #endif
         }
+    }
+
+    bool thread::set_affinity(std::span<const uint32_t> cpus) {
+        if (!_thread || cpus.empty())
+            return false;
+        return apply_posix_affinity(reinterpret_cast<pthread_t>(_thread), cpus);
+    }
+
+    std::vector<uint32_t> thread::get_affinity() const {
+        if (!_thread)
+            return {};
+        return read_posix_affinity(reinterpret_cast<pthread_t>(_thread));
+    }
+
+    namespace this_thread {
+        thread::id get_id() noexcept {
+            return thread::id(reinterpret_cast<uintptr_t>(pthread_self()));
+        }
+
+        bool set_affinity(std::span<const uint32_t> cpus) {
+            if (cpus.empty())
+                return false;
+            return apply_posix_affinity(pthread_self(), cpus);
+        }
+
+        std::vector<uint32_t> get_affinity() {
+            return read_posix_affinity(pthread_self());
+        }
 
         void yield() noexcept {
-            fast_task::detail::internal_interrupt_unsafe_region region;
             sched_yield();
         }
 
         void sleep_for(std::chrono::milliseconds ms) {
             if (ms.count() <= 0)
                 return;
-            fast_task::detail::internal_interrupt_unsafe_region region;
             sleep_until(fast_task::deadline_after(ms));
         }
 
         void sleep_until(fast_task::time_point time) {
-            if (fast_task::is_no_deadline(time))
-                return;
             fast_task::detail::internal_interrupt_unsafe_region region;
             while (true) {
+                if (fast_task::is_no_deadline(time)) {
+                    timespec ts{3600, 0};
+                    nanosleep(&ts, nullptr);
+                    continue;
+                }
                 const auto now = fast_task::clock::now();
                 if (now >= time)
                     return;

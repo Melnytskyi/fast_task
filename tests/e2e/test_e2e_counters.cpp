@@ -582,12 +582,16 @@ TEST(E2ECounters, EnabledTaskThrowingExceptionUpdatesCountersCleanly) {
     EXPECT_TRUE(wait_workers(pool, 1));
 
     std::exception_ptr captured;
-    auto t = fast_task::task::create(
-        [] { throw std::runtime_error("e2e counter exception"); },
-        [&captured](const std::exception_ptr& e) { captured = e; }
+    fast_task::set_unhandled_exception_handler(
+        [](std::exception_ptr e, void* ud) noexcept {
+            *static_cast<std::exception_ptr*>(ud) = std::move(e);
+        },
+        &captured
     );
+    auto t = fast_task::task::create([] { throw std::runtime_error("e2e counter exception"); });
     pool.post(t);
     t.await_task();
+    fast_task::reset_unhandled_exception_handler();
 
     EXPECT_NE(captured, nullptr);
     EXPECT_TRUE(wait_idle_for(pool));
@@ -777,7 +781,6 @@ TEST(E2ECounters, DisabledCombinedWithFixedWorkersPriorityFifoBusySpinAndSemapho
                 done.fetch_add(1, std::memory_order_relaxed);
                 sem.release();
             },
-            nullptr,
             prio
         ));
     }

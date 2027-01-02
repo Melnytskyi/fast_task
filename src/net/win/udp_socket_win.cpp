@@ -7,38 +7,37 @@
 #ifdef _WIN32
 
 #include "udp_win_internal.hpp"
+#include "../../io_error_internal.hpp"
 
 namespace fast_task::net {
     udp_socket::udp_socket() = default;
-    udp_socket::udp_socket(udp_socket&&) = default;
-    udp_socket& udp_socket::operator=(udp_socket&&) = default;
+    udp_socket::udp_socket(udp_socket&&) noexcept = default;
+    udp_socket& udp_socket::operator=(udp_socket&&) noexcept = default;
     udp_socket::~udp_socket() = default;
 
     udp_socket udp_socket::bind(const address& ip_port, const udp_configuration& config) {
         auto res = bind(as_expected, ip_port, config);
         if (!res)
-            throw std::system_error(res.error());
+            throw io_exception(res.error());
         return std::move(*res);
     }
 
-#if __cplusplus >= 202002
-    polyfill::expected<udp_socket, std::error_code> udp_socket::bind(as_expected_t, const address& ip_port, const udp_configuration& config) {
+    polyfill::expected<udp_socket, io_error> udp_socket::bind(as_expected_t, const address& ip_port, const udp_configuration& config) {
         sockaddr_storage bind_addr{};
         int bind_len = 0;
         if (!copy_sockaddr(ip_port, bind_addr, bind_len))
-            return polyfill::unexpected(std::error_code(WSAEINVAL, std::system_category()));
+            return polyfill::unexpected(io_error::invalid_argument);
         unique_socket sock(WSASocketW(AF_INET6, SOCK_DGRAM, IPPROTO_UDP, NULL, 0, WSA_FLAG_OVERLAPPED));
         if (!sock)
-            return polyfill::unexpected(std::error_code(::WSAGetLastError(), std::system_category()));
+            return polyfill::unexpected(fast_task::detail::io_error_from_win32(static_cast<uint32_t>(::WSAGetLastError())));
         udp_socket s;
         s.handle = std::make_unique<udp_handle>(sock.release());
         if (!s.handle->set_configuration(config))
-            return polyfill::unexpected(std::error_code(::WSAGetLastError(), std::system_category()));
+            return polyfill::unexpected(fast_task::detail::io_error_from_win32(static_cast<uint32_t>(::WSAGetLastError())));
         if (::bind(s.handle->get_socket(), reinterpret_cast<const sockaddr*>(&bind_addr), bind_len) == SOCKET_ERROR)
-            return polyfill::unexpected(std::error_code(::WSAGetLastError(), std::system_category()));
+            return polyfill::unexpected(fast_task::detail::io_error_from_win32(static_cast<uint32_t>(::WSAGetLastError())));
         return s;
     }
-#endif
 
     address udp_socket::local_address() {
         if (!handle)

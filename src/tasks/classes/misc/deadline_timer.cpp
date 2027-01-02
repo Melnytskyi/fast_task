@@ -254,12 +254,36 @@ namespace fast_task {
             }
         }
 
+        struct sleep_snapshot {
+            task waiter;
+            uint16_t awake_check = 0;
+        };
+
+        static void dispatch_sleep_snapshots(std::vector<sleep_snapshot>& snaps) {
+            for (auto& s : snaps) {
+                if (s.waiter && try_mark_task_awaked(get_data(s.waiter), s.awake_check, true))
+                    transfer_task(std::move(s.waiter));
+            }
+            snaps.clear();
+        }
+
+        static void snapshot_sleep_entries_locked(waiter_entry* list, std::vector<sleep_snapshot>& out) {
+            for (waiter_entry* e = list; e; e = e->next) {
+                if (e->kind == entry_kind::sleep_waiter) {
+                    auto* se = static_cast<sleep_entry*>(e);
+                    if (se->waiter)
+                        out.push_back(sleep_snapshot{se->waiter, se->awake_check});
+                }
+            }
+        }
+
         static void dispatch_list(waiter_entry* list, status outcome) {
             while (list) {
                 waiter_entry* next = list->next;
                 list->prev = nullptr;
                 list->next = nullptr;
-                dispatch_entry(list, outcome);
+                if (list->kind != entry_kind::sleep_waiter)
+                    dispatch_entry(list, outcome);
                 list = next;
             }
         }
@@ -268,6 +292,7 @@ namespace fast_task {
             auto* ticket = static_cast<wheel_ticket*>(raw);
             handle* h = ticket->owner;
             waiter_entry* drained = nullptr;
+            std::vector<sleep_snapshot> sleeps;
             bool is_shutdown = false;
             {
                 fast_task::lock_guard<native::spin_lock> lock(h->no_race);
@@ -275,8 +300,14 @@ namespace fast_task {
                     h->active_ticket = nullptr;
                     is_shutdown = h->shutdown;
                     drained = h->drain_all_locked();
+                    try {
+                        snapshot_sleep_entries_locked(drained, sleeps);
+                    } catch (...) {
+                    }
                 }
             }
+            if (!sleeps.empty())
+                dispatch_sleep_snapshots(sleeps);
             if (drained) {
                 try {
                     dispatch_list(drained, is_shutdown ? status::shutdown : status::timed_out);
@@ -326,6 +357,7 @@ namespace fast_task {
         size_t res = 0;
         bool has_waiters = false;
         status outcome = status::canceled;
+        std::vector<handle::sleep_snapshot> sleeps;
         {
             fast_task::lock_guard<native::spin_lock> lock(hh->no_race);
             if (!(hh->shutdown || hh->time_point > fast_task::clock::now()))
@@ -334,8 +366,13 @@ namespace fast_task {
             res = hh->entry_count + hh->waiting_count.load(std::memory_order_acquire);
             drained = hh->drain_all_locked();
             for (handle::waiter_entry* e = drained; e; e = e->next) {
-                if (e->kind == handle::entry_kind::sleep_waiter)
-                    hh->canceled_sleep_ids.push_back(static_cast<handle::sleep_entry*>(e)->waiter.get_id());
+                if (e->kind == handle::entry_kind::sleep_waiter) {
+                    auto* se = static_cast<handle::sleep_entry*>(e);
+                    if (se->waiter) {
+                        hh->canceled_sleep_ids.push_back(se->waiter.get_id());
+                        sleeps.push_back(handle::sleep_snapshot{se->waiter, se->awake_check});
+                    }
+                }
             }
             old_ticket = hh->active_ticket;
             hh->active_ticket = nullptr;
@@ -347,6 +384,7 @@ namespace fast_task {
         handle::cancel_ticket(old_ticket);
         if (has_waiters)
             futex::wake_on_address_with(&hh->wait_seq, &dt_release_waiter_bit, SIZE_MAX);
+        handle::dispatch_sleep_snapshots(sleeps);
         handle::dispatch_list(drained, outcome);
         return res;
     }
@@ -355,6 +393,8 @@ namespace fast_task {
         if (!hh)
             return false;
         handle::waiter_entry* one = nullptr;
+        handle::sleep_snapshot sleep_snap{};
+        bool has_sleep = false;
         bool wake_futex = false;
         bool return_true = false;
         status outcome = status::canceled;
@@ -369,15 +409,24 @@ namespace fast_task {
                     wake_futex = (prev & DT_WAITER_BIT) != 0;
                     return_true = true;
                 } else if (handle::waiter_entry* e = hh->pop_front_locked()) {
-                    if (e->kind == handle::entry_kind::sleep_waiter)
-                        hh->canceled_sleep_ids.push_back(static_cast<handle::sleep_entry*>(e)->waiter.get_id());
-                    one = e;
+                    if (e->kind == handle::entry_kind::sleep_waiter) {
+                        auto* se = static_cast<handle::sleep_entry*>(e);
+                        if (se->waiter) {
+                            hh->canceled_sleep_ids.push_back(se->waiter.get_id());
+                            sleep_snap = handle::sleep_snapshot{se->waiter, se->awake_check};
+                            has_sleep = true;
+                        }
+                    } else {
+                        one = e;
+                    }
                     return_true = true;
                 }
             }
         }
         if (wake_futex)
             futex::wake_on_address_with(&hh->wait_seq, &dt_release_waiter_bit, 1);
+        if (has_sleep && sleep_snap.waiter && try_mark_task_awaked(get_data(sleep_snap.waiter), sleep_snap.awake_check, true))
+            transfer_task(std::move(sleep_snap.waiter));
         if (one)
             handle::dispatch_entry(one, outcome);
         return return_true;
@@ -440,6 +489,7 @@ namespace fast_task {
         size_t count = 0;
         bool has_waiters = false;
         status outcome = status::canceled;
+        std::vector<handle::sleep_snapshot> sleeps;
         {
             fast_task::lock_guard<native::spin_lock> lock(hh->no_race);
             hh->time_point = point;
@@ -448,8 +498,13 @@ namespace fast_task {
             count = hh->entry_count + hh->waiting_count.load(std::memory_order_acquire);
             drained = hh->drain_all_locked();
             for (handle::waiter_entry* e = drained; e; e = e->next) {
-                if (e->kind == handle::entry_kind::sleep_waiter)
-                    hh->canceled_sleep_ids.push_back(static_cast<handle::sleep_entry*>(e)->waiter.get_id());
+                if (e->kind == handle::entry_kind::sleep_waiter) {
+                    auto* se = static_cast<handle::sleep_entry*>(e);
+                    if (se->waiter) {
+                        hh->canceled_sleep_ids.push_back(se->waiter.get_id());
+                        sleeps.push_back(handle::sleep_snapshot{se->waiter, se->awake_check});
+                    }
+                }
             }
             old_ticket = hh->active_ticket;
             hh->active_ticket = nullptr;
@@ -461,6 +516,7 @@ namespace fast_task {
         handle::cancel_ticket(old_ticket);
         if (has_waiters)
             futex::wake_on_address_with(&hh->wait_seq, &dt_release_waiter_bit, SIZE_MAX);
+        handle::dispatch_sleep_snapshots(sleeps);
         handle::dispatch_list(drained, outcome);
         return count;
     }
@@ -487,13 +543,16 @@ namespace fast_task {
         h->waiting_count.fetch_add(1, std::memory_order_relaxed);
 
         struct FT_API_LOCAL waiting_guard {
+            fast_task::unique_lock<native::spin_lock>& lock;
             std::atomic_size_t& count;
             uint64_t& pending_single;
             ~waiting_guard() {
+                if (!lock.owns_lock())
+                    lock.lock();
                 if (count.fetch_sub(1, std::memory_order_acq_rel) == 1)
                     pending_single = 0;
             }
-        } wguard{h->waiting_count, h->pending_single_cancels};
+        } wguard{lock, h->waiting_count, h->pending_single_cancels};
 
         for (;;) {
             if (h->shutdown)

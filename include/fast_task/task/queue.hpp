@@ -10,9 +10,7 @@
 #include "task.hpp"
 
 
-#if FT_HAS_CXX20
     #include "../coroutine/core.hpp"
-#endif
 
 namespace fast_task {
     class FT_API queue {
@@ -44,7 +42,6 @@ namespace fast_task {
         bool enter_wait(const task&, enter_state& task);
         bool enter_wait_until(const task&, enter_state& task, enter_state& timer_state, fast_task::time_point);
 
-#if FT_HAS_CXX20
     private:
         struct wait_awaiter {
             enter_state state;
@@ -73,7 +70,7 @@ namespace fast_task {
             bool suspended = false;
 
             bool await_ready() noexcept {
-                if (fast_task::is_no_deadline(time_point) || fast_task::clock::now() >= time_point) {
+                if (!fast_task::is_no_deadline(time_point) && fast_task::clock::now() >= time_point) {
                     timed_out_early = true;
                     return true;
                 }
@@ -116,7 +113,6 @@ namespace fast_task {
         [[nodiscard]] auto async_wait_for(const std::chrono::duration<Rep, Period>& duration) {
             return async_wait_until(fast_task::deadline_after(duration));
         }
-#endif
     };
 }
 

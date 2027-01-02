@@ -21,11 +21,10 @@ namespace fast_task {
     namespace {
         void manual_noop_start(void*) {}
 
-        const task_vtable manual_wait_vtable{
+        constexpr task_vtable manual_wait_vtable{
             nullptr,
             nullptr,
             &manual_noop_start,
-            nullptr,
             nullptr,
             false
         };
@@ -178,8 +177,11 @@ namespace fast_task {
             return false;
         const uint64_t mask = static_cast<uint64_t>(task_object::state_f::time_end) |
                               static_cast<uint64_t>(task_object::state_f::awaked);
-        return (obj->control.fetch_and(~mask, std::memory_order_acq_rel) &
-                static_cast<uint64_t>(task_object::state_f::time_end)) != 0;
+        const uint64_t prev = obj->control.fetch_and(~mask, std::memory_order_acq_rel);
+#if FT_HARDENING_LEVEL >= FT_HARDENING_EXTENSIVE
+        assert((prev & mask) != 0 && "has_wait_timed_out called with neither time_end nor awaked set (corrupted wake state)");
+#endif
+        return (prev & static_cast<uint64_t>(task_object::state_f::time_end)) != 0;
     }
 
     bool task::is_cancellation_requested() const noexcept {
@@ -365,8 +367,7 @@ namespace fast_task {
     void task::reset_awake() const {
         if (!obj)
             return;
-        obj->set_time_end(false);
-        obj->set_awaked(false);
+        obj->reset_wait_flags();
     }
 
     void task::start() const {
@@ -435,23 +436,82 @@ namespace fast_task {
     }
 
     namespace {
+        struct FT_API_LOCAL coro_retry_hook_table {
+            static constexpr size_t shards = 64;
+            native::spin_lock locks[shards]{};
+            std::atomic<uint64_t> next_id{1};
+
+            native::spin_lock& lock_for(const task_object* td) noexcept {
+                const size_t h = (reinterpret_cast<uintptr_t>(td) >> 7) & (shards - 1);
+                return locks[h];
+            }
+        };
+
+        coro_retry_hook_table& hook_table() noexcept {
+            static coro_retry_hook_table tbl{};
+            return tbl;
+        }
+
         struct FT_API_LOCAL coro_retry_override : public to_start_override {
-            std::atomic<bool (*)(void*)> fn{nullptr};
+            bool (*fn)(void*) = nullptr;
             void* ctx = nullptr;
+            uint64_t id = 0;
+            bool in_callback = false;
+            bool removed_while_busy = false;
             to_start_override* prev_override = nullptr;
 
-            coro_retry_override(bool (*f)(void*), void* c, to_start_override* prev) noexcept
-                : fn(f), ctx(c), prev_override(prev) {}
+            coro_retry_override(bool (*f)(void*), void* c, uint64_t hook_id, to_start_override* prev) noexcept
+                : fn(f), ctx(c), id(hook_id), prev_override(prev) {}
+
+            bool is_coro_retry() const noexcept override {
+                return true;
+            }
 
             bool callback(task_object* cb) override {
-                auto f = fn.load(std::memory_order_acquire);
-                if (f && !f(ctx))
+                bool (*f)(void*) = nullptr;
+                void* c = nullptr;
+                to_start_override* prev = nullptr;
+                {
+                    fast_task::lock_guard guard(hook_table().lock_for(cb));
+                    f = fn;
+                    c = ctx;
+                    prev = prev_override;
+                    in_callback = true;
+                }
+                const bool proceed = f ? f(c) : true;
+                to_start_override* next_to_call = nullptr;
+                bool delete_self = false;
+                {
+                    fast_task::lock_guard guard(hook_table().lock_for(cb));
+                    in_callback = false;
+                    if (removed_while_busy) {
+                        delete_self = true;
+                    } else if (proceed) {
+                        next_to_call = prev_override;
+                        to_start_override* p = nullptr;
+                        to_start_override* cur = cb->on_start_override.load(std::memory_order_acquire);
+                        while (cur) {
+                            if (cur == this) {
+                                if (p)
+                                    p->set_next_override(next_to_call);
+                                else
+                                    cb->on_start_override.store(next_to_call, std::memory_order_release);
+                                delete_self = true;
+                                break;
+                            }
+                            p = cur;
+                            cur = cur->next_override();
+                        }
+                    }
+                    if (delete_self)
+                        pool_delete_small(this);
+                }
+                if (!proceed)
                     return false;
-                auto* prev = prev_override;
-                cb->on_start_override.store(prev, std::memory_order_release);
-                pool_delete_small(this);
-                if (prev)
-                    return prev->callback(cb);
+                if (next_to_call)
+                    return next_to_call->callback(cb);
+                if (prev && delete_self)
+                    return true;
                 if (cb->vtable && cb->vtable->on_start)
                     cb->vtable->on_start(cb->user_data());
                 return true;
@@ -465,6 +525,14 @@ namespace fast_task {
                     prev->on_destruct(prev);
             }
 
+            to_start_override* next_override() const noexcept override {
+                return prev_override;
+            }
+
+            void set_next_override(to_start_override* p) noexcept override {
+                prev_override = p;
+            }
+
             ~coro_retry_override() override = default;
         };
     }
@@ -473,26 +541,50 @@ namespace fast_task {
         if (!t)
             return {};
         auto& td = get_data(t);
+        auto& tbl = hook_table();
+        const uint64_t id = tbl.next_id.fetch_add(1, std::memory_order_relaxed);
+        fast_task::lock_guard guard(tbl.lock_for(&td));
         auto* prev = td.on_start_override.load(std::memory_order_acquire);
-        auto* ov = pool_new_small<coro_retry_override>(fn, ctx, prev);
-        while (!td.on_start_override.compare_exchange_weak(prev, ov, std::memory_order_acq_rel, std::memory_order_acquire))
-            ov->prev_override = prev;
-        return coro_resume_hook_token{ov};
+        auto* ov = pool_new_small<coro_retry_override>(fn, ctx, id, prev);
+        td.on_start_override.store(ov, std::memory_order_release);
+        return coro_resume_hook_token{ov, id};
     }
 
     void uninstall_coro_resume_hook(const task& t, coro_resume_hook_token tok) noexcept {
-        if (!t || !tok.handle)
+        if (!t || !tok.handle || tok.id == 0)
             return;
         auto& td = get_data(t);
-        auto* target = static_cast<coro_retry_override*>(tok.handle);
-        to_start_override* expected = target;
-        if (td.on_start_override.compare_exchange_strong(expected, target->prev_override, std::memory_order_acq_rel, std::memory_order_acquire))
-            pool_delete_small(target);
-        else
-            target->fn.store(nullptr, std::memory_order_release);
+        fast_task::lock_guard guard(hook_table().lock_for(&td));
+        to_start_override* prev = nullptr;
+        to_start_override* cur = td.on_start_override.load(std::memory_order_acquire);
+        while (cur) {
+            if (cur == tok.handle && cur->is_coro_retry()) {
+                auto* target = static_cast<coro_retry_override*>(cur);
+                if (target->id == tok.id) {
+                    target->fn = nullptr;
+                    target->ctx = nullptr;
+                    to_start_override* next = target->prev_override;
+                    if (prev)
+                        prev->set_next_override(next);
+                    else
+                        td.on_start_override.store(next, std::memory_order_release);
+                    if (target->in_callback)
+                        target->removed_while_busy = true;
+                    else
+                        pool_delete_small(target);
+                }
+                return;
+            }
+            prev = cur;
+            cur = cur->next_override();
+        }
     }
 
     namespace detail {
+        void mark_task_wait_ready(const task& t) noexcept {
+            if (t)
+                get_data(t).mark_wait_ready();
+        }
         task make_manual_wait_task() {
             task res(nullptr, &manual_wait_vtable, false, false);
             auto& d = get_data(res);

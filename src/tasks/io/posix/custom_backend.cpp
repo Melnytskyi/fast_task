@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <unistd.h>
 
+#include <fast_task/io_error.hpp>
 #include <fast_task/task/scheduler.hpp>
 #include <tasks/io/linux/linux_state.hpp>
 
@@ -163,8 +164,15 @@ namespace fast_task::io::detail {
             try {
                 file_pool_submit(*b, fp, h, lane ? blocking_lane::slow : blocking_lane::fast);
                 return 0;
-            } catch (const std::system_error& se) {
-                return -se.code().value();
+            } catch (const io_exception& ex) {
+                switch (ex.error()) {
+                case io_error::canceled:      return -ECANCELED;
+                case io_error::would_block:   return -EAGAIN;
+                case io_error::not_supported: return -ENOSYS;
+                case io_error::no_memory:     return -ENOMEM;
+                case io_error::invalid_argument: return -EINVAL;
+                default:                      return -EIO;
+                }
             } catch (...) {
                 return -ENOMEM;
             }
@@ -185,6 +193,7 @@ namespace fast_task::io::detail {
         }
 
         struct custom_reactor_state final : linux_io_backend {
+            scheduler::io::custom_backend_vtable vtable_copy{};
             const scheduler::io::custom_backend_vtable* vtable;
             file_pool_state& bpool;
             bool initialized = false;
@@ -195,7 +204,7 @@ namespace fast_task::io::detail {
                 blocking_pool_lane_config fast_lane,
                 blocking_pool_lane_config slow_lane
             )
-                : vtable(vt), bpool(get_global_blocking_pool()) {
+                : vtable_copy(*vt), vtable(&vtable_copy), bpool(get_global_blocking_pool()) {
                 wakeup_eventfd = wakeup_fd;
                 bpool.configure(fast_lane, slow_lane);
                 bpool.bound_backend.store(this, std::memory_order_release);
@@ -240,7 +249,7 @@ namespace fast_task::io::detail {
             }
 
             void wake() noexcept override {
-                wake_eventfd(wakeup_eventfd);
+                wake_eventfd(wakeup_write_fd >= 0 ? wakeup_write_fd : wakeup_eventfd);
                 if (vtable && vtable->wake)
                     vtable->wake(vtable->user_data);
             }

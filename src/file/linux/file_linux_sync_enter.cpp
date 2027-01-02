@@ -54,7 +54,7 @@ namespace fast_task::file {
         (void)io_deadline_node::disarm(awaiter_deadline);
     }
 
-    void file_enter_state::finish(io_errors err) noexcept {
+    void file_enter_state::finish(io_error err) noexcept {
         if (awaiter_deadline)
             awaiter_timed_out = io_deadline_node::disarm(awaiter_deadline);
         error = err;
@@ -84,7 +84,7 @@ namespace fast_task::file {
 
     void file_enter_state::resubmit() noexcept {
         if (is_cancel_requested()) {
-            finish(io_errors::operation_canceled);
+            finish(io_error::canceled);
             return;
         }
         const uint64_t new_offset = (offset == UINT64_MAX) ? UINT64_MAX : (offset + fullifed_bytes);
@@ -98,7 +98,7 @@ namespace fast_task::file {
                 .offset = new_offset,
             });
         } catch (...) {
-            finish(io_errors::unknown_error);
+            finish(io_error::unknown);
         }
     }
 
@@ -107,15 +107,15 @@ namespace fast_task::file {
         if (buffer_size > fullifed_bytes)
             resubmit();
         else
-            finish(io_errors::no_error);
+            finish(io_error::none);
     }
 
     void file_enter_state::handle_error(int err) noexcept {
         if (err == 0) {
             if (is_read && !required_full)
-                finish(io_errors::no_error);
+                finish(io_error::none);
             else
-                finish(io_errors::eof);
+                finish(io_error::eof);
             return;
         }
         if (is_retryable_errno(err)) {
@@ -127,7 +127,7 @@ namespace fast_task::file {
 
     bool file_enter_state::start_after_begin(const task& t, uint32_t initial_bytes, bool already_begun, fast_task::time_point dl) {
         if (buffer_size == 0) {
-            error = io_errors::no_error;
+            error = io_error::none;
             if (out_bytes)
                 *out_bytes = 0;
             if (already_begun && pending_state)
@@ -136,7 +136,7 @@ namespace fast_task::file {
         }
         if (!already_begun) {
             if (pending_state && !pending_state->begin_op()) {
-                error = io_errors::operation_canceled;
+                error = io_error::canceled;
                 if (out_bytes)
                     *out_bytes = 0;
                 return true;
@@ -149,7 +149,7 @@ namespace fast_task::file {
             if (awaiter_deadline == io_deadline_node::already_expired_sentinel()) {
                 awaiter_deadline = nullptr;
                 awaiter_timed_out = true;
-                error = io_errors::operation_canceled;
+                error = io_error::canceled;
                 if (out_bytes)
                     *out_bytes = fullifed_bytes;
                 if (has_pending_op && pending_state) {
@@ -183,12 +183,12 @@ namespace fast_task::file {
 
     namespace {
         struct file_enter_header {
-            io_errors error = io_errors::no_error;
+            io_error error = io_error::none;
             uint32_t fullifed_bytes = 0;
         };
     }
 
-    void store_sync_file_enter_result(opaque_file_state& state, io_errors err, uint32_t bytes) noexcept {
+    void store_sync_file_enter_result(opaque_file_state& state, io_error err, uint32_t bytes) noexcept {
         state.release();
         new (state.data) file_enter_header{err, bytes};
         state.destruct = &internal::sync_file_state_noop_dtor;
@@ -197,9 +197,9 @@ namespace fast_task::file {
     static_assert(sizeof(file_enter_state) <= sizeof(opaque_file_state::data), "file_enter_state exceeds opaque_file_state");
     static_assert(alignof(file_enter_state) <= alignof(opaque_file_state), "file_enter_state alignment exceeds opaque_file_state");
 
-    io_errors opaque_file_state::get_error() const noexcept {
+    io_error opaque_file_state::get_error() const noexcept {
         if (!destruct)
-            return io_errors::no_error;
+            return io_error::none;
         if (destruct == &internal::sync_file_state_noop_dtor)
             return std::launder(reinterpret_cast<const file_enter_header*>(data))->error;
         return std::launder(reinterpret_cast<const file_enter_state*>(data))->error;

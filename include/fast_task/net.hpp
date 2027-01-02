@@ -6,6 +6,9 @@
 
 #ifndef FAST_TASK_NET
 #define FAST_TASK_NET
+#include "coroutine/core.hpp"
+#include "io_error.hpp"
+#include "polyfill/expected.hpp"
 #include "shared.hpp"
 #include "task/enter_state.hpp"
 #include "task/task.hpp"
@@ -15,13 +18,7 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <vector>
-
-#if FT_HAS_CXX20
-    #include "coroutine/core.hpp"
-    #include "polyfill/expected.hpp"
-#endif
 
 namespace fast_task::file {
     class file_handle;
@@ -98,13 +95,11 @@ namespace fast_task::net {
         }
 
         tcp_error get_error() const noexcept;
-        std::error_code get_error_code() const noexcept;
+        io_error get_io_error() const noexcept;
     };
 }
 
-#if FT_HAS_CXX20
-    #include "net/detail/awaiters.hpp"
-#endif
+#include "net/detail/awaiters.hpp"
 
 namespace fast_task::net {
     class FT_API address {
@@ -160,7 +155,6 @@ namespace fast_task::net {
         static bool enter_resolve_multiple(const task& t, opaque_network_state& state, std::vector<address>& res, std::string_view host, std::string_view service, address::family preferred_family = address::family::none, fast_task::time_point deadline = (fast_task::time_point::max)());
         static bool enter_resolve_multiple(const task& t, opaque_network_state& state, std::vector<address>& res, std::string_view host, std::string_view service, uint16_t port, address::family preferred_family = address::family::none, fast_task::time_point deadline = (fast_task::time_point::max)());
 
-#if FT_HAS_CXX20
         static auto async_resolve(std::string_view host, std::string_view service, address::family preferred_family = address::family::none) {
             return detail::make_net_value<address, true>(
                 [host_s = std::string(host), service_s = std::string(service), preferred_family](const task& t, opaque_network_state& st, address& r, fast_task::time_point dl) {
@@ -200,7 +194,6 @@ namespace fast_task::net {
         static auto async_resolve_multiple(std::string_view host, uint16_t port, address::family preferred_family = address::family::none) {
             return async_resolve_multiple(host, std::string_view{}, port, preferred_family);
         }
-#endif
     };
 
     class FT_API tcp_socket {
@@ -210,16 +203,14 @@ namespace fast_task::net {
 
     public:
         tcp_socket();
-        tcp_socket(tcp_socket&&);
-        tcp_socket& operator=(tcp_socket&&);
+        tcp_socket(tcp_socket&&) noexcept;
+        tcp_socket& operator=(tcp_socket&&) noexcept;
         ~tcp_socket();
 
         static tcp_socket connect(const address& ip_port, const tcp_configuration& config = {});
         static tcp_socket connect(const address& ip_port, uint8_t* data, int32_t& size, const tcp_configuration& config = {});
-#if FT_HAS_CXX20
-        static polyfill::expected<tcp_socket, std::error_code> connect(as_expected_t, const address& ip_port, const tcp_configuration& config = {});
-        static polyfill::expected<tcp_socket, std::error_code> connect(as_expected_t, const address& ip_port, uint8_t* data, int32_t& size, const tcp_configuration& config = {});
-#endif
+        static polyfill::expected<tcp_socket, io_error> connect(as_expected_t, const address& ip_port, const tcp_configuration& config = {});
+        static polyfill::expected<tcp_socket, io_error> connect(as_expected_t, const address& ip_port, uint8_t* data, int32_t& size, const tcp_configuration& config = {});
 
         int32_t recv(std::span<uint8_t> data);
         int32_t send(std::span<const uint8_t> data);
@@ -258,7 +249,6 @@ namespace fast_task::net {
         bool enter_reset(const task& t, opaque_network_state& state, fast_task::time_point deadline = (fast_task::time_point::max)());
         bool enter_close(const task& t, opaque_network_state& state, fast_task::time_point deadline = (fast_task::time_point::max)());
 
-#if FT_HAS_CXX20
         static auto async_connect(const address& ip_port, const tcp_configuration& config = {}) {
             return detail::make_net_optional<tcp_socket>(
                 [ip_port, config](const task& t, opaque_network_state& st, std::optional<tcp_socket>& r, fast_task::time_point dl) {
@@ -386,7 +376,6 @@ namespace fast_task::net {
                 }
             );
         }
-#endif
     };
 
     class FT_API tcp_listener {
@@ -395,16 +384,14 @@ namespace fast_task::net {
 
     public:
         tcp_listener();
-        tcp_listener(tcp_listener&&);
-        tcp_listener& operator=(tcp_listener&&);
+        tcp_listener(tcp_listener&&) noexcept;
+        tcp_listener& operator=(tcp_listener&&) noexcept;
         ~tcp_listener();
 
         static tcp_listener bind(const address& ip_port, const tcp_configuration& config = {});
         tcp_socket accept();
-#if FT_HAS_CXX20
-        static polyfill::expected<tcp_listener, std::error_code> bind(as_expected_t, const address& ip_port, const tcp_configuration& config = {});
-        polyfill::expected<tcp_socket, std::error_code> accept(as_expected_t);
-#endif
+        static polyfill::expected<tcp_listener, io_error> bind(as_expected_t, const address& ip_port, const tcp_configuration& config = {});
+        polyfill::expected<tcp_socket, io_error> accept(as_expected_t);
 
         void close();
         bool is_open() const noexcept;
@@ -413,7 +400,6 @@ namespace fast_task::net {
         bool enter_accept(const task& t, opaque_network_state& state, std::optional<tcp_socket>& res, fast_task::time_point deadline = (fast_task::time_point::max)());
         bool enter_close(const task& t, opaque_network_state& state, fast_task::time_point deadline = (fast_task::time_point::max)());
 
-#if FT_HAS_CXX20
         inline auto async_accept() {
             return detail::make_net_optional<tcp_socket>(
                 [this](const task& t, opaque_network_state& st, std::optional<tcp_socket>& r, fast_task::time_point dl) {
@@ -429,7 +415,6 @@ namespace fast_task::net {
                 }
             );
         }
-#endif
     };
 
     struct FT_API udp_configuration {
@@ -454,14 +439,12 @@ namespace fast_task::net {
 
     public:
         udp_socket();
-        udp_socket(udp_socket&&);
-        udp_socket& operator=(udp_socket&&);
+        udp_socket(udp_socket&&) noexcept;
+        udp_socket& operator=(udp_socket&&) noexcept;
         ~udp_socket();
 
         static udp_socket bind(const address& ip_port, const udp_configuration& config = {});
-#if FT_HAS_CXX20
-        static polyfill::expected<udp_socket, std::error_code> bind(as_expected_t, const address& ip_port, const udp_configuration& config = {});
-#endif
+        static polyfill::expected<udp_socket, io_error> bind(as_expected_t, const address& ip_port, const udp_configuration& config = {});
 
         bool join_multicast_group(const address& multicast_group);
         bool leave_multicast_group(const address& multicast_group);
@@ -481,7 +464,6 @@ namespace fast_task::net {
         bool enter_sendv(const task& t, opaque_network_state& state, uint32_t& bytes_sent, std::span<const std::span<const uint8_t>> data, const address& to, fast_task::time_point deadline = (fast_task::time_point::max)());
         bool enter_close(const task& t, opaque_network_state& state, fast_task::time_point deadline = (fast_task::time_point::max)());
 
-#if FT_HAS_CXX20
         inline auto async_recv(std::span<uint8_t> data, address& sender) {
             return detail::make_net_value<uint32_t>(
                 [this, data, &sender](const task& t, opaque_network_state& st, uint32_t& r, fast_task::time_point dl) {
@@ -521,7 +503,6 @@ namespace fast_task::net {
                 }
             );
         }
-#endif
     };
 
     // Slightly faster than regular udp_socket for connected UDP communication,
@@ -531,14 +512,12 @@ namespace fast_task::net {
 
     public:
         udp_peer();
-        udp_peer(udp_peer&&);
-        udp_peer& operator=(udp_peer&&);
+        udp_peer(udp_peer&&) noexcept;
+        udp_peer& operator=(udp_peer&&) noexcept;
         ~udp_peer();
 
         static udp_peer connect(const address& ip_port, const udp_configuration& config = {});
-#if FT_HAS_CXX20
-        static polyfill::expected<udp_peer, std::error_code> connect(as_expected_t, const address& ip_port, const udp_configuration& config = {});
-#endif
+        static polyfill::expected<udp_peer, io_error> connect(as_expected_t, const address& ip_port, const udp_configuration& config = {});
 
         uint32_t recv(std::span<uint8_t> data);
         uint32_t send(std::span<const uint8_t> data);
@@ -556,7 +535,6 @@ namespace fast_task::net {
         bool enter_sendv(const task& t, opaque_network_state& state, uint32_t& bytes_sent, std::span<const std::span<const uint8_t>> data, fast_task::time_point deadline = (fast_task::time_point::max)());
         bool enter_close(const task& t, opaque_network_state& state, fast_task::time_point deadline = (fast_task::time_point::max)());
 
-#if FT_HAS_CXX20
         inline auto async_recv(std::span<uint8_t> data) {
             return detail::make_net_value<uint32_t>(
                 [this, data](const task& t, opaque_network_state& st, uint32_t& r, fast_task::time_point dl) {
@@ -596,7 +574,6 @@ namespace fast_task::net {
                 }
             );
         }
-#endif
     };
 
     // Optional explicit network subsystem initialization (also called lazily on first

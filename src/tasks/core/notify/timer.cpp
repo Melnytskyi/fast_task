@@ -101,6 +101,8 @@ namespace fast_task {
         bool armed_local = false;
         if (!arm_timer_node_no_notify(node, tick, payload, replacing, &armed_local))
             return false;
+        if (armed_local)
+            std::atomic_thread_fence(std::memory_order_seq_cst);
         if (!armed_local || glob.driver.parked.load(std::memory_order_acquire))
             notify_driver_of_timer(tick);
         return true;
@@ -248,7 +250,9 @@ namespace fast_task {
     }
 
     void io_deadline_node::on_fire(void* raw) noexcept {
+        static thread_local char tl_marker;
         auto* d = static_cast<io_deadline_node*>(raw);
+        d->firing_tid.store(static_cast<unsigned long>(reinterpret_cast<uintptr_t>(&tl_marker)), std::memory_order_release);
         d->phase.store(1, std::memory_order_seq_cst);
         if (void* t = d->target.load(std::memory_order_acquire)) {
             d->timed_out.store(true, std::memory_order_release);
@@ -256,6 +260,7 @@ namespace fast_task {
                 d->cancel_fn(t);
         }
         d->phase.store(0, std::memory_order_release);
+        d->firing_tid.store(0, std::memory_order_release);
         release_ref(d);
     }
 
@@ -298,8 +303,13 @@ namespace fast_task {
         if (d == already_expired_sentinel())
             return true;
         d->target.store(nullptr, std::memory_order_seq_cst);
-        while (d->phase.load(std::memory_order_acquire) != 0)
+        static thread_local char tl_marker;
+        const unsigned long self_tid = static_cast<unsigned long>(reinterpret_cast<uintptr_t>(&tl_marker));
+        while (d->phase.load(std::memory_order_acquire) != 0) {
+            if (d->firing_tid.load(std::memory_order_acquire) == self_tid)
+                break;
             std::this_thread::yield();
+        }
         const bool fired = d->timed_out.load(std::memory_order_acquire);
         const auto res = cancel_timer_node(d->node);
         if (res == remove_result::removed)

@@ -600,7 +600,7 @@ int main(void) {
     {
         atomic_int child_acc = 0;
         ft_task_t* child = ft_task_create(
-            child_increment_fn, (void*)&child_acc, NULL, NULL, FT_PRIORITY_NORMAL, false
+            child_increment_fn, (void*)&child_acc, NULL, FT_PRIORITY_NORMAL, false
         );
         FT_CHECK(child != NULL);
         FT_CHECK(ft_worker_pool_post(pool, child) == FT_STATUS_OK);
@@ -623,7 +623,6 @@ int main(void) {
             .on_await = NULL,
             .on_cancel = NULL,
             .on_start = pt_workflow_on_start,
-            .on_exception = NULL,
             .on_destruct = pt_workflow_on_destruct,
             .heap_allocated = false
         };
@@ -664,7 +663,6 @@ int main(void) {
             .on_await = NULL,
             .on_cancel = NULL,
             .on_start = pt_sync_on_start,
-            .on_exception = NULL,
             .on_destruct = pt_sync_on_destruct,
             .heap_allocated = false
         };
@@ -704,7 +702,6 @@ int main(void) {
             .on_await = NULL,
             .on_cancel = NULL,
             .on_start = sm_sbo_on_start,
-            .on_exception = NULL,
             .on_destruct = sm_sbo_on_destruct,
             .heap_allocated = false
         };
@@ -738,7 +735,6 @@ int main(void) {
             .on_await = NULL,
             .on_cancel = cps_on_cancel,
             .on_start = cps_dispatcher_on_start,
-            .on_exception = NULL,
             .on_destruct = cps_on_destruct,
             .heap_allocated = false
         };
@@ -777,7 +773,7 @@ int main(void) {
         FT_CHECK(local_addr != NULL && ft_net_address_port(local_addr) != 0);
 
         ft_task_t* srv = ft_task_create(
-            tcp_ping_server_fn, listener, NULL, NULL, FT_PRIORITY_HIGH, false
+            tcp_ping_server_fn, listener, NULL, FT_PRIORITY_HIGH, false
         );
         FT_CHECK(ft_worker_pool_post(pool, srv) == FT_STATUS_OK);
 
@@ -796,7 +792,6 @@ int main(void) {
             .on_await = NULL,
             .on_cancel = NULL,
             .on_start = tcp_cps_on_start,
-            .on_exception = NULL,
             .on_destruct = tcp_cps_on_destruct,
             .heap_allocated = false
         };
@@ -829,7 +824,6 @@ int main(void) {
             .on_await = NULL,
             .on_cancel = NULL,
             .on_start = cg_coro_on_start,
-            .on_exception = NULL,
             .on_destruct = cg_coro_on_destruct,
             .heap_allocated = false
         };

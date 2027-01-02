@@ -41,6 +41,7 @@ namespace fast_task::io {
         scheduler::io::backend::posix_poll posix_poll{};
         scheduler::io::backend::thread_pool thread_pool{};
         scheduler::io::backend::custom custom{};
+        scheduler::io::custom_backend_vtable custom_vtable_copy{};
     };
 
     namespace detail {
@@ -144,6 +145,7 @@ namespace fast_task::io {
 #endif
 
         io_runtime_config snapshot_io_config() noexcept;
+        void notify_auto_fallback_backend(active_backend_kind actual_kind) noexcept;
         void stop_dedicated_pollers() noexcept;
     }
 }

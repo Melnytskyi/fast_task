@@ -132,7 +132,8 @@ namespace fast_task {
 #if PLATFORM_WINDOWS
         interrupt::get_timer().guard_zones.fetch_add(1, std::memory_order_acq_rel);
 #else
-        interrupt::get_timer().guard_zones.fetch_add(1, std::memory_order_relaxed);
+        auto& gz = interrupt::get_timer().guard_zones;
+        gz.store(gz.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
         std::atomic_signal_fence(std::memory_order_acq_rel);
 #endif
     }
@@ -142,7 +143,8 @@ namespace fast_task {
         interrupt::get_timer().guard_zones.fetch_sub(1, std::memory_order_acq_rel);
 #else
         std::atomic_signal_fence(std::memory_order_acq_rel);
-        interrupt::get_timer().guard_zones.fetch_sub(1, std::memory_order_relaxed);
+        auto& gz = interrupt::get_timer().guard_zones;
+        gz.store(gz.load(std::memory_order_relaxed) - 1, std::memory_order_relaxed);
 #endif
     }
 }
@@ -324,8 +326,11 @@ namespace fast_task::interrupt {
             return;
         }
         if (!h->processor_started) {
-            h->processor_started = true;
-            h->processor_thread = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0, &interrupt_processor_main, h, 0, nullptr));
+            HANDLE th = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0, &interrupt_processor_main, h, 0, nullptr));
+            if (th != nullptr) {
+                h->processor_thread = th;
+                h->processor_started = true;
+            }
         }
         h->await_timers.push_back(result);
         WakeAllConditionVariable(&h->timer_signal);
@@ -747,11 +752,11 @@ namespace fast_task::interrupt {
             timer.timer_created = true;
         }
 
-        struct itimerspec its;
-        its.it_value.tv_sec = new_value->it_value.tv_sec;
-        its.it_value.tv_nsec = new_value->it_value.tv_usec * 1000;
-        its.it_interval.tv_sec = new_value->it_interval.tv_sec;
-        its.it_interval.tv_nsec = new_value->it_interval.tv_usec * 1000;
+        struct itimerspec its{};
+        its.it_value.tv_sec = new_value->it_value.tv_sec + new_value->it_value.tv_usec / 1000000;
+        its.it_value.tv_nsec = (new_value->it_value.tv_usec % 1000000) * 1000;
+        its.it_interval.tv_sec = new_value->it_interval.tv_sec + new_value->it_interval.tv_usec / 1000000;
+        its.it_interval.tv_nsec = (new_value->it_interval.tv_usec % 1000000) * 1000;
 
         auto& t = get_timer();
         #if PLATFORM_LINUX && defined(__aarch64__)

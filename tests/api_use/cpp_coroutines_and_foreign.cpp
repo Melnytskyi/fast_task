@@ -157,13 +157,12 @@ struct foreign_task_coro {
 
     void start_on(fast_task::scheduler::worker_pool& pool) {
         /* Wrap initial handle resume inside a lightweight stackless callback task */
-        static fast_task::task_vtable start_vt{
+        static constexpr fast_task::task_vtable start_vt{
             nullptr,
             nullptr,
             [](void* addr) {
                 std::coroutine_handle<>::from_address(addr).resume();
             },
-            nullptr,
             nullptr,
             false
         };
@@ -216,7 +215,7 @@ struct fast_task::foreign_coro_traits<foreign_exec_coro::promise_type> {
     static constexpr bool enabled = true;
 
     static fast_task::task make_bridge_task(std::coroutine_handle<foreign_exec_coro::promise_type> h) {
-        static fast_task::task_vtable vt{
+        static constexpr fast_task::task_vtable vt{
             nullptr,
             nullptr,
             [](void* addr) {
@@ -225,7 +224,6 @@ struct fast_task::foreign_coro_traits<foreign_exec_coro::promise_type> {
                 p.resume_count.fetch_add(1, std::memory_order_release);
                 p.target_pool->post(fast_task::task::create([handle] { handle.resume(); }));
             },
-            nullptr,
             nullptr,
             false
         };
@@ -250,13 +248,12 @@ struct custom_foreign_task_bridge {
     }
 
     bool await_suspend(std::coroutine_handle<> h) {
-        static fast_task::task_vtable resume_vt{
+        static constexpr fast_task::task_vtable resume_vt{
             nullptr,
             nullptr,
             [](void* addr) {
                 std::coroutine_handle<>::from_address(addr).resume();
             },
-            nullptr,
             nullptr,
             false
         };

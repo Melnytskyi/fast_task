@@ -99,8 +99,19 @@ typedef enum ft_log_level {
 
 typedef void (*ft_log_callback_t)(ft_log_level_t level, const char* component, const char* message, void* user_data);
 
-FT_API void ft_set_log_callback(ft_log_callback_t cb, void* user_data);
-FT_API void ft_reset_log_callback(void);
+/* 24-byte (3 * sizeof(void*)) lock-free log sink storage.
+ * Set callback and user_data, call ft_log_sink_init(sink) once, then pass it
+ * to ft_set_log_sink(sink). Do not mutate fields while installed; keep sink
+ * and user_data alive until in-flight log calls quiesce. */
+typedef struct ft_log_sink {
+    void* _vtable_storage;
+    ft_log_callback_t callback;
+    void* user_data;
+} ft_log_sink_t;
+
+FT_API void ft_log_sink_init(ft_log_sink_t* sink);
+FT_API void ft_set_log_sink(ft_log_sink_t* sink);
+FT_API void ft_reset_log_sink(void);
 
 FT_API void ft_interrupt_unsafe_enter(void);
 FT_API void ft_interrupt_unsafe_leave(void);
@@ -203,21 +214,27 @@ enum { FT_TASK_SBO_SIZE = 64 };
 typedef struct ft_task_vtable {
     void (*on_await)(void* state);
     void (*on_cancel)(void* state);
+    /* Must not throw user exceptions when compiled as C++; on POSIX, compile
+       suspended stackful C tasks with -fasynchronous-unwind-tables (default on
+       Linux/macOS/BSD) or exit cooperatively before task destruction. */
     void (*on_start)(void* state);
-    void (*on_exception)(void* state, const char* what);
     void (*on_destruct)(void* state);
     bool heap_allocated;
 } ft_task_vtable_t;
 
 typedef struct ft_coro_resume_hook_token {
     void* handle;
+    uint64_t id;
 } ft_coro_resume_hook_token_t;
+
+typedef void (*ft_unhandled_exception_handler_t)(const char* what, void* user_data);
+FT_API void ft_set_unhandled_exception_handler(ft_unhandled_exception_handler_t handler, void* user_data);
+FT_API void ft_reset_unhandled_exception_handler(void);
 
 FT_API ft_task_t* ft_task_create(
     void (*fn)(void* user_data),
     void* user_data,
     void (*destroy_user_data)(void* user_data),
-    void (*on_exception)(void* user_data, const char* what),
     ft_task_priority_t priority,
     bool is_on_scheduler
 );
@@ -225,7 +242,6 @@ FT_API ft_task_t* ft_task_run(
     void (*fn)(void* user_data),
     void* user_data,
     void (*destroy_user_data)(void* user_data),
-    void (*on_exception)(void* user_data, const char* what),
     ft_task_priority_t priority,
     bool is_on_scheduler
 );
@@ -1022,16 +1038,45 @@ typedef struct ft_file_flags {
     bool at_end;
 } ft_file_flags_t;
 
-typedef enum ft_file_io_error {
-    FT_FILE_ERR_NONE = 0,
-    FT_FILE_ERR_EOF = 1,
-    FT_FILE_ERR_NO_MEMORY = 2,
-    FT_FILE_ERR_INVALID_USER_BUFFER = 3,
-    FT_FILE_ERR_NO_QUOTA = 4,
-    FT_FILE_ERR_UNKNOWN = 5,
-    FT_FILE_ERR_OPERATION_CANCELED = 6,
-    FT_FILE_ERR_MAX_ENUM = 0x7FFFFFFF
-} ft_file_io_error_t;
+typedef enum ft_io_error {
+    FT_IO_ERR_NONE = 0,
+    FT_IO_ERR_EOF,
+    FT_IO_ERR_NOT_FOUND,
+    FT_IO_ERR_PERMISSION_DENIED,
+    FT_IO_ERR_ALREADY_EXISTS,
+    FT_IO_ERR_IS_DIRECTORY,
+    FT_IO_ERR_NOT_A_DIRECTORY,
+    FT_IO_ERR_INVALID_ARGUMENT,
+    FT_IO_ERR_INVALID_HANDLE,
+    FT_IO_ERR_INVALID_BUFFER,
+    FT_IO_ERR_NO_MEMORY,
+    FT_IO_ERR_NO_SPACE,
+    FT_IO_ERR_QUOTA_EXCEEDED,
+    FT_IO_ERR_WOULD_BLOCK,
+    FT_IO_ERR_INTERRUPTED,
+    FT_IO_ERR_TIMED_OUT,
+    FT_IO_ERR_CANCELED,
+    FT_IO_ERR_CONNECTION_REFUSED,
+    FT_IO_ERR_CONNECTION_RESET,
+    FT_IO_ERR_CONNECTION_ABORTED,
+    FT_IO_ERR_BROKEN_PIPE,
+    FT_IO_ERR_NOT_CONNECTED,
+    FT_IO_ERR_ALREADY_CONNECTED,
+    FT_IO_ERR_ADDRESS_IN_USE,
+    FT_IO_ERR_ADDRESS_NOT_AVAILABLE,
+    FT_IO_ERR_NETWORK_UNREACHABLE,
+    FT_IO_ERR_HOST_UNREACHABLE,
+    FT_IO_ERR_HOST_NOT_FOUND,
+    FT_IO_ERR_DNS_FAILURE,
+    FT_IO_ERR_MESSAGE_TOO_LARGE,
+    FT_IO_ERR_ADDRESS_FAMILY_NOT_SUPPORTED,
+    FT_IO_ERR_NOT_SUPPORTED,
+    FT_IO_ERR_TOO_MANY_OPEN_FILES,
+    FT_IO_ERR_UNKNOWN,
+    FT_IO_ERR_MAX_ENUM = 0x7FFFFFFF
+} ft_io_error_t;
+
+FT_API const char* ft_io_error_string(ft_io_error_t err);
 
 FT_API void ft_file_share_mode_init(ft_file_share_mode_t* share);
 FT_API void ft_file_flags_init(ft_file_flags_t* flags);
@@ -1069,7 +1114,7 @@ FT_API ft_file_io_op_t* ft_file_make_read(ft_file_t* file, uint32_t size, bool i
 FT_API ft_file_io_op_t* ft_file_make_write(ft_file_t* file, const uint8_t* data, uint32_t size, bool is_append, bool has_offset, uint64_t offset, ft_status_t* out_status);
 FT_API void ft_file_io_op_destroy(ft_file_io_op_t* op);
 FT_API bool ft_file_io_op_is_done(const ft_file_io_op_t* op);
-FT_API bool ft_file_io_op_get_error(ft_file_io_op_t* op, ft_file_io_error_t* out_err);
+FT_API bool ft_file_io_op_get_error(ft_file_io_op_t* op, ft_io_error_t* out_err);
 FT_API ft_status_t ft_file_io_op_get_read(ft_file_io_op_t* op, uint8_t* dst, size_t dst_cap, size_t* out_len);
 FT_API ft_status_t ft_file_io_op_get_write(ft_file_io_op_t* op);
 FT_API ft_status_t ft_file_io_op_enter_wait(ft_file_io_op_t* op, const ft_task_t* task, ft_enter_state_t* state, bool* out_ready);
@@ -1153,7 +1198,7 @@ FT_API bool ft_ipv6_supported(void);
 FT_API void ft_tcp_configuration_init(ft_tcp_configuration_t* cfg);
 FT_API void ft_udp_configuration_init(ft_udp_configuration_t* cfg);
 FT_API ft_tcp_error_t ft_net_state_get_error(const ft_net_state_t* state);
-FT_API int ft_net_state_get_error_code(const ft_net_state_t* state);
+FT_API ft_io_error_t ft_net_state_get_error_code(const ft_net_state_t* state);
 
 FT_API ft_net_address_t* ft_net_address_any(uint16_t port);
 FT_API ft_net_address_t* ft_net_address_from_string(const char* ip_port, ft_status_t* out_status);

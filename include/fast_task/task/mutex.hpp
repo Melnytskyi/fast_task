@@ -10,10 +10,8 @@
 #include "fwd.hpp"
 
 
-#if FT_HAS_CXX20
     #include "../coroutine/core.hpp"
     #include "../coroutine/detail/lock_misc.hpp"
-#endif
 
 namespace fast_task {
     class FT_API mutex {
@@ -48,7 +46,6 @@ namespace fast_task {
             return try_lock_until(fast_task::deadline_after(duration));
         }
 
-#if FT_HAS_CXX20
         [[nodiscard]] auto async_lock() {
             return detail::async_lock(*this);
         }
@@ -74,7 +71,6 @@ namespace fast_task {
         [[nodiscard]] auto async_try_scoped_lock_for(const std::chrono::duration<Rep, Period>& duration) {
             return detail::async_try_scoped_lock_until(*this, fast_task::deadline_after(duration));
         }
-#endif
     };
 
     using timed_mutex = mutex;
@@ -105,7 +101,6 @@ namespace fast_task {
             return try_lock_until(fast_task::deadline_after(duration));
         }
 
-#if FT_HAS_CXX20
         [[nodiscard]] auto async_lock() {
             return detail::async_lock(*this);
         }
@@ -131,7 +126,6 @@ namespace fast_task {
         [[nodiscard]] auto async_try_scoped_lock_for(const std::chrono::duration<Rep, Period>& duration) {
             return detail::async_try_scoped_lock_until(*this, fast_task::deadline_after(duration));
         }
-#endif
     };
 
     class FT_API recursive_mutex {
@@ -160,7 +154,6 @@ namespace fast_task {
             return try_lock_until(fast_task::deadline_after(duration));
         }
 
-#if FT_HAS_CXX20
         [[nodiscard]] auto async_lock() {
             return detail::async_lock(*this);
         }
@@ -173,10 +166,8 @@ namespace fast_task {
         [[nodiscard]] auto async_try_lock_for(const std::chrono::duration<Rep, Period>& duration) {
             return detail::async_try_lock_until(*this, fast_task::deadline_after(duration));
         }
-#endif
     };
 
-#if FT_HAS_CXX20
     namespace detail {
         template <class RwMutex>
         struct rw_read_lock_awaiter {
@@ -314,7 +305,6 @@ namespace fast_task {
             }
         };
     }
-#endif
 
     class FT_API rw_mutex {
         friend struct detail::rw_try_write_lock_until_awaiter<rw_mutex>;
@@ -429,7 +419,6 @@ namespace fast_task {
         bool try_write_lock_for(const std::chrono::duration<Rep, Period>& duration) {
             return try_write_lock_until(fast_task::deadline_after(duration));
         }
-#if FT_HAS_CXX20
         [[nodiscard]] auto async_read_lock() {
             return detail::rw_read_lock_awaiter<rw_mutex>{{}, *this};
         }
@@ -463,7 +452,6 @@ namespace fast_task {
         [[nodiscard]] auto async_scoped_write_lock() {
             return detail::rw_scoped_write_lock_awaiter<rw_mutex>{{{}, *this}};
         }
-#endif
     };
 
     class FT_API slim_rw_mutex {
@@ -542,7 +530,6 @@ namespace fast_task {
             return try_write_lock_until(fast_task::deadline_after(duration));
         }
 
-#if FT_HAS_CXX20
         [[nodiscard]] auto async_read_lock() {
             return detail::rw_read_lock_awaiter<slim_rw_mutex>{{}, *this};
         }
@@ -576,7 +563,6 @@ namespace fast_task {
         [[nodiscard]] auto async_scoped_write_lock() {
             return detail::rw_scoped_write_lock_awaiter<slim_rw_mutex>{{{}, *this}};
         }
-#endif
     };
 
     class FT_API read_lock {

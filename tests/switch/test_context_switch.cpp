@@ -58,8 +58,7 @@ TEST_F(ContextSwitchTest, InterruptCounterTracked) {
             while (!fast_task::this_task::check_cancellation())
                 fast_task::this_task::yield();
             cancelled = true;
-        },
-        nullptr
+        }
     );
     t_ref = t;
     fast_task::scheduler::start(t);
@@ -80,7 +79,7 @@ namespace {
         fast_task::enter_state state;
     };
 
-    fast_task::task_vtable transfer_end_vt{
+    constexpr fast_task::task_vtable transfer_end_vt{
         nullptr,
         nullptr,
         [](void* ptr) {
@@ -99,7 +98,6 @@ namespace {
             } else
                 fast_task::this_task::the_coroutine_ended(fast_task::scheduler::current_context_task());
         },
-        nullptr,
         nullptr,
         false
     };

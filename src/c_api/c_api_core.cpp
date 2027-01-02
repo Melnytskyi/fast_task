@@ -59,6 +59,9 @@ namespace fast_task::c_api_detail {
         } catch (const std::logic_error& e) {
             set_last_error(e.what());
             return FT_STATUS_LOGIC_ERROR;
+        } catch (const fast_task::io_exception& e) {
+            set_last_error(e.what());
+            return FT_STATUS_IO_ERROR;
         } catch (const std::system_error& e) {
             set_last_error(e.what());
             return FT_STATUS_IO_ERROR;
@@ -180,42 +183,20 @@ namespace fast_task::c_api_detail {
     const char* last_error_cstr() noexcept {
         return tls_last_error.c_str();
     }
-    struct FT_API_LOCAL c_log_bridge {
-        fast_task::native::spin_lock lock;
-        ft_log_callback_t cb = nullptr;
-        void* user_data = nullptr;
+    struct FT_API_LOCAL c_log_sink_adapter final : fast_task::log_sink {
+        ft_log_callback_t callback;
+        void* user_data;
+
+        c_log_sink_adapter(ft_log_callback_t cb, void* ud) noexcept
+            : callback(cb), user_data(ud) {}
+
+        void operator()(fast_task::log_level lvl, const char* comp, const char* msg) noexcept override {
+            if (callback)
+                callback(static_cast<ft_log_level_t>(lvl), comp, msg, user_data);
+        }
     };
-
-    c_log_bridge& log_bridge() noexcept {
-        static c_log_bridge b;
-        return b;
-    }
-
-    void c_log_trampoline(fast_task::log_level lvl, const char* comp, const char* msg, void*) noexcept {
-        ft_log_callback_t fn = nullptr;
-        void* ud = nullptr;
-        {
-            fast_task::interrupt_unsafe_region ir;
-            std::lock_guard<fast_task::native::spin_lock> guard(log_bridge().lock);
-            fn = log_bridge().cb;
-            ud = log_bridge().user_data;
-        }
-        if (fn)
-            fn(static_cast<ft_log_level_t>(lvl), comp, msg, ud);
-    }
-
-    void invoke_c_vtable_exception(void (*fn)(void*, const char*), void* user_state, const std::exception_ptr& ep) noexcept {
-        if (!fn)
-            return;
-        try {
-            if (ep)
-                std::rethrow_exception(ep);
-        } catch (const std::exception& e) {
-            fn(user_state, e.what());
-        } catch (...) {
-            fn(user_state, "Unknown C++ exception");
-        }
-    }
+    static_assert(sizeof(c_log_sink_adapter) == sizeof(ft_log_sink_t), "ft_log_sink_t size mismatch");
+    static_assert(alignof(c_log_sink_adapter) == alignof(ft_log_sink_t), "ft_log_sink_t alignment mismatch");
 
     struct FT_API_LOCAL c_vtable_wrap_sbo {
         void* user_state = nullptr;
@@ -237,14 +218,14 @@ namespace fast_task::c_api_detail {
     }
 
     template <typename WrapT>
-    void c_vtable_on_await_thunk(void* ptr) {
+    void c_vtable_on_await_thunk(void* ptr) noexcept {
         auto* w = static_cast<WrapT*>(ptr);
         if (w->c_vt.on_await)
             w->c_vt.on_await(unwrap_c_vtable_state<WrapT>(ptr));
     }
 
     template <typename WrapT>
-    void c_vtable_on_cancel_thunk(void* ptr) {
+    void c_vtable_on_cancel_thunk(void* ptr) noexcept {
         auto* w = static_cast<WrapT*>(ptr);
         if (w->c_vt.on_cancel)
             w->c_vt.on_cancel(unwrap_c_vtable_state<WrapT>(ptr));
@@ -257,20 +238,14 @@ namespace fast_task::c_api_detail {
             w->c_vt.on_start(unwrap_c_vtable_state<WrapT>(ptr));
     }
 
-    template <typename WrapT>
-    void c_vtable_on_exception_thunk(void* ptr, const std::exception_ptr& ep) {
-        auto* w = static_cast<WrapT*>(ptr);
-        invoke_c_vtable_exception(w->c_vt.on_exception, unwrap_c_vtable_state<WrapT>(ptr), ep);
-    }
-
-    void c_vtable_sbo_destruct_thunk(void* ptr) {
+    void c_vtable_sbo_destruct_thunk(void* ptr) noexcept {
         auto* w = static_cast<c_vtable_wrap_sbo*>(ptr);
         if (w->c_vt.on_destruct)
             w->c_vt.on_destruct(w->user_state);
         w->~c_vtable_wrap_sbo();
     }
 
-    void c_vtable_heap_destruct_thunk(void* ptr) {
+    void c_vtable_heap_destruct_thunk(void* ptr) noexcept {
         auto* w = static_cast<c_vtable_inplace_heap*>(ptr);
         if (w->c_vt.on_destruct)
             w->c_vt.on_destruct(w->bytes);
@@ -283,7 +258,6 @@ namespace fast_task::c_api_detail {
         vt.on_await = (mask & 1u) ? &c_vtable_on_await_thunk<WrapT> : nullptr;
         vt.on_cancel = (mask & 2u) ? &c_vtable_on_cancel_thunk<WrapT> : nullptr;
         vt.on_start = (mask & 4u) ? &c_vtable_on_start_thunk<WrapT> : nullptr;
-        vt.on_exception = (mask & 8u) ? &c_vtable_on_exception_thunk<WrapT> : nullptr;
         if constexpr (std::is_same_v<WrapT, c_vtable_wrap_sbo>)
             vt.on_destruct = &c_vtable_sbo_destruct_thunk;
         else
@@ -294,29 +268,59 @@ namespace fast_task::c_api_detail {
 
     template <typename WrapT>
     const fast_task::task_vtable* select_static_c_vtable(const ft_task_vtable_t* vtable) noexcept {
-        static constexpr fast_task::task_vtable table[16] = {
-            make_static_c_vtable<WrapT>(0),  make_static_c_vtable<WrapT>(1),
-            make_static_c_vtable<WrapT>(2),  make_static_c_vtable<WrapT>(3),
-            make_static_c_vtable<WrapT>(4),  make_static_c_vtable<WrapT>(5),
-            make_static_c_vtable<WrapT>(6),  make_static_c_vtable<WrapT>(7),
-            make_static_c_vtable<WrapT>(8),  make_static_c_vtable<WrapT>(9),
-            make_static_c_vtable<WrapT>(10), make_static_c_vtable<WrapT>(11),
-            make_static_c_vtable<WrapT>(12), make_static_c_vtable<WrapT>(13),
-            make_static_c_vtable<WrapT>(14), make_static_c_vtable<WrapT>(15),
+        static constexpr fast_task::task_vtable table[8] = {
+            make_static_c_vtable<WrapT>(0), make_static_c_vtable<WrapT>(1),
+            make_static_c_vtable<WrapT>(2), make_static_c_vtable<WrapT>(3),
+            make_static_c_vtable<WrapT>(4), make_static_c_vtable<WrapT>(5),
+            make_static_c_vtable<WrapT>(6), make_static_c_vtable<WrapT>(7),
         };
         const uint8_t mask =
             (vtable->on_await ? 1u : 0u) |
             (vtable->on_cancel ? 2u : 0u) |
-            (vtable->on_start ? 4u : 0u) |
-            (vtable->on_exception ? 8u : 0u);
+            (vtable->on_start ? 4u : 0u);
         return &table[mask];
+    }
+
+    struct unhandled_bridge_state {
+        fast_task::native::spin_lock lock{};
+        ft_unhandled_exception_handler_t cb = nullptr;
+        void* user_data = nullptr;
+    };
+
+    unhandled_bridge_state& unhandled_bridge() noexcept {
+        static unhandled_bridge_state state{};
+        return state;
+    }
+
+    void c_unhandled_trampoline(std::exception_ptr ep, void*) noexcept {
+        ft_unhandled_exception_handler_t cb = nullptr;
+        void* ud = nullptr;
+        {
+            fast_task::interrupt_unsafe_region ir;
+            std::lock_guard<fast_task::native::spin_lock> guard(unhandled_bridge().lock);
+            cb = unhandled_bridge().cb;
+            ud = unhandled_bridge().user_data;
+        }
+        if (!cb)
+            std::terminate();
+        const char* msg = "Unknown C++ exception";
+        if (ep) {
+            try {
+                std::rethrow_exception(ep);
+            } catch (const std::exception& e) {
+                msg = e.what();
+                cb(msg, ud);
+                return;
+            } catch (...) {
+            }
+        }
+        cb(msg, ud);
     }
 
     fast_task::task make_c_task_impl(
         void (*fn)(void*),
         void* user_data,
         void (*destroy_user_data)(void*),
-        void (*on_exception)(void*, const char*),
         ft_task_priority_t priority,
         bool is_on_scheduler
     ) {
@@ -324,10 +328,8 @@ namespace fast_task::c_api_detail {
         st->fn = fn;
         st->user_data = user_data;
         st->destroy_user_data = destroy_user_data;
-        st->on_exception = on_exception;
         return fast_task::task::create(
             [st]() { st->run(); },
-            [st](const std::exception_ptr& ep) { st->handle_ex(ep); },
             to_cpp_prio(priority),
             is_on_scheduler
         );
@@ -366,6 +368,7 @@ const char* ft_status_string(ft_status_t status) {
     case FT_STATUS_IO_ERROR: return "io_error";
     case FT_STATUS_RUNTIME_ERROR: return "runtime_error";
     case FT_STATUS_OUT_OF_MEMORY: return "out_of_memory";
+    case FT_STATUS_BUFFER_TOO_SMALL: return "buffer_too_small";
     default: return "unknown_error";
     }
 }
@@ -378,27 +381,20 @@ ft_time_point_ns ft_deadline_after_ns(int64_t duration_ns) {
     return tp_to_ns(fast_task::deadline_after(std::chrono::nanoseconds(duration_ns)));
 }
 
-void ft_set_log_callback(ft_log_callback_t cb, void* user_data) {
-    {
-        fast_task::interrupt_unsafe_region ir;
-        std::lock_guard<fast_task::native::spin_lock> guard(log_bridge().lock);
-        log_bridge().cb = cb;
-        log_bridge().user_data = cb ? user_data : nullptr;
-    }
-    if (cb)
-        fast_task::set_log_callback(&c_log_trampoline, nullptr);
-    else
-        fast_task::set_log_callback(nullptr, nullptr);
+void ft_log_sink_init(ft_log_sink_t* sink) {
+    if (!sink)
+        return;
+    const ft_log_callback_t cb = sink->callback;
+    void* const ud = cb ? sink->user_data : nullptr;
+    ::new (static_cast<void*>(sink)) c_log_sink_adapter(cb, ud);
 }
 
-void ft_reset_log_callback(void) {
-    {
-        fast_task::interrupt_unsafe_region ir;
-        std::lock_guard<fast_task::native::spin_lock> guard(log_bridge().lock);
-        log_bridge().cb = nullptr;
-        log_bridge().user_data = nullptr;
-    }
-    fast_task::reset_log_callback();
+void ft_set_log_sink(ft_log_sink_t* sink) {
+    fast_task::set_log_sink(sink ? std::launder(reinterpret_cast<fast_task::log_sink*>(sink)) : nullptr);
+}
+
+void ft_reset_log_sink(void) {
+    fast_task::reset_log_sink();
 }
 
 void ft_interrupt_unsafe_enter(void) {
@@ -434,16 +430,38 @@ void ft_net_state_release(ft_net_state_t* state) {
 }
 
 /* Tasks & this_task */
+void ft_set_unhandled_exception_handler(ft_unhandled_exception_handler_t handler, void* user_data) {
+    {
+        fast_task::interrupt_unsafe_region ir;
+        std::lock_guard<fast_task::native::spin_lock> guard(unhandled_bridge().lock);
+        unhandled_bridge().cb = handler;
+        unhandled_bridge().user_data = handler ? user_data : nullptr;
+    }
+    if (handler)
+        fast_task::set_unhandled_exception_handler(&c_unhandled_trampoline, nullptr);
+    else
+        fast_task::reset_unhandled_exception_handler();
+}
+
+void ft_reset_unhandled_exception_handler(void) {
+    {
+        fast_task::interrupt_unsafe_region ir;
+        std::lock_guard<fast_task::native::spin_lock> guard(unhandled_bridge().lock);
+        unhandled_bridge().cb = nullptr;
+        unhandled_bridge().user_data = nullptr;
+    }
+    fast_task::reset_unhandled_exception_handler();
+}
+
 ft_task_t* ft_task_create(
     void (*fn)(void* user_data),
     void* user_data,
     void (*destroy_user_data)(void* user_data),
-    void (*on_exception)(void* user_data, const char* what),
     ft_task_priority_t priority,
     bool is_on_scheduler
 ) {
     try {
-        return new ft_task{make_c_task_impl(fn, user_data, destroy_user_data, on_exception, priority, is_on_scheduler)};
+        return new ft_task{make_c_task_impl(fn, user_data, destroy_user_data, priority, is_on_scheduler)};
     } catch (...) {
         (void)translate_exception();
         return nullptr;
@@ -454,12 +472,11 @@ ft_task_t* ft_task_run(
     void (*fn)(void* user_data),
     void* user_data,
     void (*destroy_user_data)(void* user_data),
-    void (*on_exception)(void* user_data, const char* what),
     ft_task_priority_t priority,
     bool is_on_scheduler
 ) {
     try {
-        auto t = make_c_task_impl(fn, user_data, destroy_user_data, on_exception, priority, is_on_scheduler);
+        auto t = make_c_task_impl(fn, user_data, destroy_user_data, priority, is_on_scheduler);
         t.start();
         return new ft_task{std::move(t)};
     } catch (...) {
@@ -469,16 +486,16 @@ ft_task_t* ft_task_run(
 }
 
 ft_task_t* ft_task_create_simple(void (*fn)(void* user_data), void* user_data) {
-    return ft_task_create(fn, user_data, nullptr, nullptr, FT_PRIORITY_HIGH, true);
+    return ft_task_create(fn, user_data, nullptr, FT_PRIORITY_HIGH, true);
 }
 
 ft_task_t* ft_task_run_simple(void (*fn)(void* user_data), void* user_data) {
-    return ft_task_run(fn, user_data, nullptr, nullptr, FT_PRIORITY_HIGH, true);
+    return ft_task_run(fn, user_data, nullptr, FT_PRIORITY_HIGH, true);
 }
 
 ft_task_t* ft_task_create_empty(bool is_on_scheduler) {
     try {
-        return new ft_task{fast_task::task::create(nullptr, nullptr, fast_task::task_priority::high, is_on_scheduler)};
+        return new ft_task{fast_task::task::create(nullptr, fast_task::task_priority::high, is_on_scheduler)};
     } catch (...) {
         (void)translate_exception();
         return nullptr;
@@ -691,24 +708,24 @@ ft_coro_resume_hook_token_t ft_install_coro_resume_hook(const ft_task_t* task, b
     if (!task) {
         if (out_status)
             *out_status = FT_STATUS_INVALID_ARGUMENT;
-        return ft_coro_resume_hook_token_t{nullptr};
+        return ft_coro_resume_hook_token_t{nullptr, 0};
     }
     try {
         auto tok = fast_task::install_coro_resume_hook(task->value, fn, ctx);
         if (out_status)
             *out_status = FT_STATUS_OK;
-        return ft_coro_resume_hook_token_t{tok.handle};
+        return ft_coro_resume_hook_token_t{tok.handle, tok.id};
     } catch (...) {
         ft_status_t st = translate_exception();
         if (out_status)
             *out_status = st;
-        return ft_coro_resume_hook_token_t{nullptr};
+        return ft_coro_resume_hook_token_t{nullptr, 0};
     }
 }
 
 void ft_uninstall_coro_resume_hook(const ft_task_t* task, ft_coro_resume_hook_token_t tok) {
     if (task)
-        fast_task::uninstall_coro_resume_hook(task->value, fast_task::coro_resume_hook_token{tok.handle});
+        fast_task::uninstall_coro_resume_hook(task->value, fast_task::coro_resume_hook_token{tok.handle, tok.id});
 }
 
 size_t ft_this_task_id(void) {
@@ -743,10 +760,10 @@ void ft_this_task_set_pool(ft_worker_pool_t* pool) {
 }
 
 ft_worker_pool_t* ft_this_task_current_pool(void) {
-    auto& p = fast_task::this_task::current_pool();
-    if (&p == &fast_task::scheduler::worker_pool::global())
-        return ft_worker_pool_global();
     try {
+        auto& p = fast_task::this_task::current_pool();
+        if (&p == &fast_task::scheduler::worker_pool::global())
+            return ft_worker_pool_global();
         return new ft_worker_pool{false, true, &p, nullptr};
     } catch (...) {
         (void)translate_exception();
@@ -863,7 +880,9 @@ ft_status_t ft_worker_pool_configure_global(const ft_worker_pool_options_t* opti
         auto cpp_opts = to_cpp_pool_opts(options, hook_state);
         fast_task::scheduler::worker_pool::configure_global(std::move(cpp_opts));
         if (hook_state) {
+            static auto* immortal_global_hooks_lock = new fast_task::native::mutex();
             static auto* immortal_global_hooks = new std::vector<std::unique_ptr<c_worker_hook_state>>();
+            fast_task::lock_guard guard(*immortal_global_hooks_lock);
             immortal_global_hooks->push_back(std::move(hook_state));
         }
     });
@@ -963,7 +982,12 @@ ft_status_t ft_worker_pool_set_max_workers(ft_worker_pool_t* pool, uint16_t max)
 ft_worker_pool_stats_t ft_worker_pool_stats(const ft_worker_pool_t* pool) {
     if (!pool || !pool->ptr)
         return ft_worker_pool_stats_t{};
-    return from_cpp_stats(pool->ptr->stats());
+    try {
+        return from_cpp_stats(pool->ptr->stats());
+    } catch (...) {
+        (void)translate_exception();
+        return ft_worker_pool_stats_t{};
+    }
 }
 
 bool ft_worker_pool_wait_idle(ft_worker_pool_t* pool, ft_time_point_ns deadline) {

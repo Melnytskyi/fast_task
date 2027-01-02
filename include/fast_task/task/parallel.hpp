@@ -30,8 +30,9 @@ namespace fast_task {
             if (pool) {
                 const auto st = pool->stats();
                 const size_t pool_workers = st.target_workers ? st.target_workers : (st.active_workers + st.foreign_workers);
-                if (pool_workers > 0)
-                    cap = std::min<size_t>(cap, pool_workers);
+                if (pool_workers == 0)
+                    return 1;
+                cap = std::min<size_t>(cap, pool_workers);
             }
             return std::min<size_t>(cap, max_chunks);
         }
@@ -53,7 +54,7 @@ namespace fast_task {
 
         const size_t total = static_cast<size_t>(end - begin);
         const size_t grain = std::max<size_t>(1, min_grain);
-        const size_t max_chunks = (total + grain - 1) / grain;
+        const size_t max_chunks = ((total - 1) / grain) + 1;
         const size_t desired_workers = detail::parallel_worker_count(max_chunks, pool);
 
         if (desired_workers <= 1) {
@@ -116,8 +117,7 @@ namespace fast_task {
         } catch (...) {
             st->has_ex.store(true, std::memory_order_release);
             st->done.count_down(static_cast<std::ptrdiff_t>(helper_count - spawned));
-            if (std::uncaught_exceptions() == 0)
-                st->done.wait();
+            st->done.wait();
             throw;
         }
 
@@ -148,7 +148,7 @@ namespace fast_task {
 
         const size_t total = static_cast<size_t>(end - begin);
         const size_t grain = std::max<size_t>(1, min_grain);
-        const size_t max_chunks = (total + grain - 1) / grain;
+        const size_t max_chunks = ((total - 1) / grain) + 1;
         const size_t desired_workers = detail::parallel_worker_count(max_chunks, pool);
 
         if (desired_workers <= 1)
@@ -224,8 +224,7 @@ namespace fast_task {
         } catch (...) {
             st->has_ex.store(true, std::memory_order_release);
             st->done.count_down(static_cast<std::ptrdiff_t>(helper_count - spawned));
-            if (std::uncaught_exceptions() == 0)
-                st->done.wait();
+            st->done.wait();
             throw;
         }
 

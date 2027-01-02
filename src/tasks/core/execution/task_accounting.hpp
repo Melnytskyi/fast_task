@@ -403,6 +403,7 @@ namespace fast_task {
         cancel_and_free_task_timer(td);
         if (auto* ov = td.on_start_override.exchange(nullptr, std::memory_order_acq_rel))
             ov->on_destruct(ov);
+        release_fiber_header(td);
         if (td.vtable && td.vtable->on_destruct) {
             const uint64_t prev_ctrl = td.control.fetch_or(
                 static_cast<uint64_t>(task_object::state_f::is_destructed),
@@ -419,7 +420,6 @@ namespace fast_task {
                 }
             }
         }
-        release_fiber_header(td);
         uint32_t acc_pool_slot = task_object::unassigned_pool_slot;
         const bool claimed = td.claim_completion_for_end(&acc_pool_slot);
         if (claimed && acc_pool_slot != task_object::unassigned_pool_slot)

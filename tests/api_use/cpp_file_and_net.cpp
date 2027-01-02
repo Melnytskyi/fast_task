@@ -26,7 +26,6 @@
 #include <cstdlib>
 #include <filesystem>
 #include <string>
-#include <system_error>
 #include <vector>
 
 #define FT_CHECK(cond)                                                                             \

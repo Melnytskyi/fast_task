@@ -9,7 +9,7 @@
 #include "file_win_state.hpp"
 
 #include <cerrno>
-#include <system_error>
+#include <fast_task/io_error.hpp>
 
 namespace fast_task::file {
     void File_::iocp_callback([[maybe_unused]] void*, io::io_request* overlapped, unsigned long dwBytesTransferred) noexcept {
@@ -55,7 +55,7 @@ namespace fast_task::file {
         }
     }
 
-    void File_::finish(io_errors err, bool had_in_flight_ref) noexcept {
+    void File_::finish(io_error err, bool had_in_flight_ref) noexcept {
         error = err;
         file_pending_state* ps = pending_state;
         if (advance_cursor && ps && fullifed_bytes > 0) {
@@ -83,7 +83,7 @@ namespace fast_task::file {
         const bool skip_iocp = pending_state && pending_state->skip_iocp_on_success;
         for (;;) {
             if (cancel_requested.load(std::memory_order_acquire) || io::io_reactor::is_stopped()) {
-                finish(io_errors::operation_canceled, true);
+                finish(io_error::canceled, true);
                 return;
             }
             const uint64_t new_offset = (offset == UINT64_MAX) ? UINT64_MAX : (offset + fullifed_bytes);
@@ -99,11 +99,11 @@ namespace fast_task::file {
                 const uint32_t transferred = static_cast<uint32_t>(overlapped.InternalHigh);
                 fullifed_bytes += transferred;
                 if (transferred == 0 && is_read) {
-                    finish(required_full ? io_errors::eof : io_errors::no_error, true);
+                    finish(required_full ? io_error::eof : io_error::none, true);
                     return;
                 }
                 if (fullifed_bytes >= buffer_size) {
-                    finish(io_errors::no_error, true);
+                    finish(io_error::none, true);
                     return;
                 }
                 continue;
@@ -119,14 +119,14 @@ namespace fast_task::file {
 
     void File_::handle_progress(uint32_t len) noexcept {
         if (len == 0 && is_read) {
-            finish(required_full ? io_errors::eof : io_errors::no_error, true);
+            finish(required_full ? io_error::eof : io_error::none, true);
             return;
         }
         fullifed_bytes += len;
         if (buffer_size > fullifed_bytes)
             resubmit();
         else
-            finish(io_errors::no_error, true);
+            finish(io_error::none, true);
     }
 
     void File_::handle_win_error(DWORD err, uint32_t len) noexcept {
@@ -134,10 +134,10 @@ namespace fast_task::file {
             return;
         if (err == ERROR_HANDLE_EOF) {
             if (is_read && !required_full) {
-                finish(io_errors::no_error, true);
+                finish(io_error::none, true);
             } else {
                 fullifed_bytes += len;
-                finish(io_errors::eof, true);
+                finish(io_error::eof, true);
             }
             return;
         }
@@ -149,10 +149,10 @@ namespace fast_task::file {
             return;
         if (st == static_cast<NTSTATUS>(0xC0000011L)) { // STATUS_END_OF_FILE
             if (is_read && !required_full) {
-                finish(io_errors::no_error, true);
+                finish(io_error::none, true);
             } else {
                 fullifed_bytes += len;
-                finish(io_errors::eof, true);
+                finish(io_error::eof, true);
             }
             return;
         }
@@ -196,21 +196,21 @@ namespace fast_task::file {
         if (buffer_size == 0) {
             if (already_begun && pending_state)
                 pending_state->end_op();
-            finish(io_errors::no_error, false);
+            finish(io_error::none, false);
             return;
         }
         if (io::io_reactor::is_disabled()) {
             if (already_begun && pending_state)
                 pending_state->end_op();
-            throw std::system_error(ENOSYS, std::generic_category(), "IO backend is disabled");
+            throw io_exception(io_error::not_supported, "IO backend is disabled");
         }
         if (!already_begun && pending_state && !pending_state->begin_op()) {
-            finish(io_errors::operation_canceled, false);
+            finish(io_error::canceled, false);
             return;
         }
         if (pending_state && !io::ensure_handle_registered(handle, pending_state, pending_state->iocp_epoch)) {
             pending_state->end_op();
-            finish(io_errors::operation_canceled, false);
+            finish(io_error::canceled, false);
             return;
         }
         add_ref(); // in-flight reference held until finish()
@@ -227,11 +227,11 @@ namespace fast_task::file {
             const uint32_t transferred = static_cast<uint32_t>(overlapped.InternalHigh);
             fullifed_bytes += transferred;
             if (transferred == 0 && is_read) {
-                finish(required_full ? io_errors::eof : io_errors::no_error, true);
+                finish(required_full ? io_error::eof : io_error::none, true);
                 return;
             }
             if (fullifed_bytes >= buffer_size) {
-                finish(io_errors::no_error, true);
+                finish(io_error::none, true);
                 return;
             }
             resubmit();
@@ -241,7 +241,7 @@ namespace fast_task::file {
         if (err != ERROR_IO_PENDING) {
             io::on_win_op_finished();
             if (is_read && err == ERROR_HANDLE_EOF && !required_full) {
-                finish(io_errors::no_error, true);
+                finish(io_error::none, true);
                 return;
             }
             in_flight.store(false, std::memory_order_release);
@@ -273,7 +273,7 @@ namespace fast_task::file {
         return fullifed.load(std::memory_order_acquire);
     }
 
-    io_errors File_::get_error_raw() const noexcept {
+    io_error File_::get_error_raw() const noexcept {
         return error;
     }
 

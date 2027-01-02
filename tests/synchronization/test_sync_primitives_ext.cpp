@@ -594,18 +594,20 @@ TEST_F(SyncPrimitivesExtTest, ConditionVariableImmediateEnterWaitUntilReleasesPo
 
 #ifdef NDEBUG
 TEST(CooperativeDestructorLogTest, ReleaseLockedDestructorWithoutWaitersLogsWithoutAbort) {
-    std::atomic<int> warnings{0};
-    auto log_cb = +[](fast_task::log_level lvl, const char*, const char*, void* udata) noexcept {
-        if (lvl >= fast_task::log_level::warning)
-            static_cast<std::atomic<int>*>(udata)->fetch_add(1, std::memory_order_relaxed);
-    };
-    fast_task::set_log_callback(log_cb, &warnings);
+    struct count_sink final : fast_task::log_sink {
+        std::atomic<int> warnings{0};
+        void operator()(fast_task::log_level lvl, const char*, const char*) noexcept override {
+            if (lvl >= fast_task::log_level::warning)
+                warnings.fetch_add(1, std::memory_order_relaxed);
+        }
+    } sink;
+    fast_task::set_log_sink(&sink);
     {
         fast_task::mutex m;
         ASSERT_TRUE(m.try_lock());
         // Intentionally destroy m while locked with no active waiters.
     }
-    fast_task::reset_log_callback();
-    EXPECT_GE(warnings.load(), 1);
+    fast_task::reset_log_sink();
+    EXPECT_GE(sink.warnings.load(), 1);
 }
 #endif

@@ -12,10 +12,10 @@
 #include <tasks/util/macro.hpp>
 
 namespace fast_task::detail {
-    extern FT_API_LOCAL std::atomic<bool> log_sink_active;
+    extern FT_API_LOCAL std::atomic<log_sink*> active_log_sink;
 
     inline bool should_log() noexcept {
-        return log_sink_active.load(std::memory_order_acquire);
+        return active_log_sink.load(std::memory_order_acquire) != nullptr;
     }
 
     void FT_API_LOCAL log_emit(log_level level, const char* component, const char* message) noexcept;

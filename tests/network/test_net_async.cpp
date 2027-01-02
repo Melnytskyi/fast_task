@@ -967,11 +967,7 @@ TEST_F(NetAsyncTest, TcpConfigDefaultsAndRecvTimeout) {
             (void)co_await sock->async_close().as_expected();
             if (res.has_value())
                 co_return false;
-#ifdef _WIN32
-            co_return res.error().value() == WSAETIMEDOUT;
-#else
-            co_return res.error().value() == ETIMEDOUT;
-#endif
+            co_return res.error() == fast_task::io_error::timed_out;
         };
 
         auto srv = server();
@@ -999,14 +995,14 @@ TEST_F(NetAsyncTest, ResolveTempStringLifetimeAndErrorReporting) {
         auto mismatch = co_await address::async_resolve(
             "127.0.0.1", "8080", address::family::ipv6
         ).as_expected();
-        if (mismatch.has_value() || !mismatch.error())
+        if (mismatch.has_value() || mismatch.error() == fast_task::io_error::none)
             co_return false;
 
         bool threw = false;
         try {
             (void)co_await address::async_resolve("127.0.0.1", "8080", address::family::ipv6);
-        } catch (const std::system_error& ex) {
-            threw = static_cast<bool>(ex.code());
+        } catch (const fast_task::io_exception& ex) {
+            threw = ex.error() != fast_task::io_error::none;
         }
         co_return threw;
     };
@@ -1043,7 +1039,7 @@ TEST_F(NetAsyncTest, AwaiterWithTimeoutAndAsExpectedModifiers) {
             if (timed.has_value())
                 co_return false;
 
-            // Combining .with_timeout().as_expected() also preserves expected<optional<T>, error_code>.
+            // Combining .with_timeout().as_expected() also preserves expected<optional<T>, io_error>.
             auto timed_exp = co_await sock.async_recv(std::span(buf)).with_deadline(fast_task::clock::now() - 1ms).as_expected();
             if (!timed_exp.has_value() || timed_exp->has_value())
                 co_return false;

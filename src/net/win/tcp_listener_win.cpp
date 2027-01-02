@@ -7,6 +7,7 @@
 #ifdef _WIN32
 
 #include "net_win_common.hpp"
+#include "../../io_error_internal.hpp"
 
 namespace fast_task::net {
     class FT_API_LOCAL tcp_listener::manager : public detail::small_64_pooled {
@@ -85,32 +86,31 @@ namespace fast_task::net {
     };
 
     tcp_listener::tcp_listener() = default;
-    tcp_listener::tcp_listener(tcp_listener&&) = default;
-    tcp_listener& tcp_listener::operator=(tcp_listener&&) = default;
+    tcp_listener::tcp_listener(tcp_listener&&) noexcept = default;
+    tcp_listener& tcp_listener::operator=(tcp_listener&&) noexcept = default;
     tcp_listener::~tcp_listener() = default;
 
     tcp_listener tcp_listener::bind(const address& ip_port, const tcp_configuration& config) {
         auto res = bind(as_expected, ip_port, config);
         if (!res)
-            throw std::system_error(res.error());
+            throw io_exception(res.error());
         return std::move(*res);
     }
 
-#if __cplusplus >= 202002
-    polyfill::expected<tcp_listener, std::error_code> tcp_listener::bind(as_expected_t, const address& ip_port, const tcp_configuration& config) {
+    polyfill::expected<tcp_listener, io_error> tcp_listener::bind(as_expected_t, const address& ip_port, const tcp_configuration& config) {
         sockaddr_storage bind_addr{};
         int bind_len = 0;
         if (!copy_sockaddr(ip_port, bind_addr, bind_len))
-            return polyfill::unexpected(std::error_code(WSAEINVAL, std::system_category()));
+            return polyfill::unexpected(io_error::invalid_argument);
         unique_socket listenSocket(::WSASocketW(AF_INET6, SOCK_STREAM, IPPROTO_TCP, NULL, 0, WSA_FLAG_OVERLAPPED));
         if (!listenSocket)
-            return polyfill::unexpected(std::error_code(::WSAGetLastError(), std::system_category()));
+            return polyfill::unexpected(fast_task::detail::io_error_from_win32(static_cast<uint32_t>(::WSAGetLastError())));
         auto mgr = std::make_unique<manager>(listenSocket.release());
         if (!mgr->set_configuration(config))
-            return polyfill::unexpected(std::error_code(::WSAGetLastError(), std::system_category()));
+            return polyfill::unexpected(fast_task::detail::io_error_from_win32(static_cast<uint32_t>(::WSAGetLastError())));
         const SOCKET sock = mgr->get_socket();
         if (::bind(sock, reinterpret_cast<const sockaddr*>(&bind_addr), bind_len) == SOCKET_ERROR)
-            return polyfill::unexpected(std::error_code(::WSAGetLastError(), std::system_category()));
+            return polyfill::unexpected(fast_task::detail::io_error_from_win32(static_cast<uint32_t>(::WSAGetLastError())));
 #ifdef TCP_FASTOPEN
         if (config.use_fast_open) {
             DWORD enable_tfo = 1;
@@ -118,12 +118,11 @@ namespace fast_task::net {
         }
 #endif
         if (::listen(sock, SOMAXCONN) == SOCKET_ERROR)
-            return polyfill::unexpected(std::error_code(::WSAGetLastError(), std::system_category()));
+            return polyfill::unexpected(fast_task::detail::io_error_from_win32(static_cast<uint32_t>(::WSAGetLastError())));
         tcp_listener new_listener;
         new_listener.handle = std::move(mgr);
         return new_listener;
     }
-#endif
 
     bool tcp_listener::is_open() const noexcept {
         return handle && handle->get_socket() != INVALID_SOCKET;

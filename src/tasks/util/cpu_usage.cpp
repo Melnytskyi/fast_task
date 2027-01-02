@@ -7,10 +7,10 @@
 #include <tasks/util/cpu_usage.hpp>
 
 static double calculate_cpu_load(fast_task::util::cpu::usage_prev_stat& prev_stat, uint64_t idle_ticks, uint64_t total_ticks) {
-    uint64_t total_ticks_since_last_time = total_ticks - prev_stat.total_ticks;
-    uint64_t idle_ticks_since_last_time = idle_ticks - prev_stat.idle_ticks;
+    const uint64_t total_ticks_since_last_time = (total_ticks >= prev_stat.total_ticks) ? (total_ticks - prev_stat.total_ticks) : 0;
+    const uint64_t idle_ticks_since_last_time = (idle_ticks >= prev_stat.idle_ticks) ? (idle_ticks - prev_stat.idle_ticks) : 0;
 
-    double result = (total_ticks_since_last_time > 0)
+    double result = (total_ticks_since_last_time > 0 && idle_ticks_since_last_time <= total_ticks_since_last_time)
                         ? (1.0 - ((double)idle_ticks_since_last_time) / total_ticks_since_last_time)
                         : 0.0;
 

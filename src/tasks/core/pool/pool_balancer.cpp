@@ -131,10 +131,11 @@ namespace fast_task {
             wanted = next.first;
             next_ms = next.second;
         });
-        apply_target(pool, limits.target, wanted);
 
         window.last_ns = now;
         window.last_completions = completions;
         schedule_next(window, now, next_ms);
+        guard.unlock();
+        apply_target(pool, limits.target, wanted);
     }
 }

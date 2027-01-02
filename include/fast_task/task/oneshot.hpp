@@ -22,11 +22,9 @@
 #include <stdexcept>
 #include <utility>
 
-#if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)
     #include "../coroutine/core.hpp"
     #include <concepts>
     #include <coroutine>
-#endif
 
 namespace fast_task {
     template <class T>
@@ -196,12 +194,13 @@ namespace fast_task {
         }
 
         bool enter_wait_until(const task& t, enter_state& state, enter_state& timer_state, fast_task::time_point time_point) {
-            if (is_ready())
+            if (is_ready()) {
+                detail::mark_task_wait_ready(t);
                 return true;
+            }
             return futex::enter_wait_on_address_until(t, &state_, &check_ready, state, timer_state, time_point) != futex::enter_result::parked;
         }
 
-#if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)
     private:
         struct recv_awaiter {
             enter_state state;
@@ -260,7 +259,6 @@ namespace fast_task {
         [[nodiscard]] auto async_get() {
             return get_awaiter{{}, this};
         }
-#endif
     };
 
     template <class T>
@@ -360,7 +358,6 @@ namespace fast_task {
             return !state_ || state_->enter_wait_until(t, s, timer_state, tp);
         }
 
-#if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)
         [[nodiscard]] auto async_recv() {
             return typename oneshot<T>::recv_awaiter{{}, state_.get(), state_};
         }
@@ -368,7 +365,6 @@ namespace fast_task {
         [[nodiscard]] auto async_get() {
             return typename oneshot<T>::get_awaiter{{}, state_.get(), state_};
         }
-#endif
     };
 
     template <class T>

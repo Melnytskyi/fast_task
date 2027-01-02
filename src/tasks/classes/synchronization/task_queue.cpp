@@ -315,8 +315,14 @@ namespace fast_task {
             task_finalize_cancelled_unstarted(td);
             return;
         }
-        if (dispatch_now)
-            route_task(std::move(queueing_task), true);
+        if (dispatch_now) {
+            try {
+                route_task(std::move(queueing_task), true);
+            } catch (...) {
+                __TaskQueue_add_task_leave(handle);
+                throw;
+            }
+        }
     }
 
     void queue::add(task& queueing_task) {
@@ -355,8 +361,15 @@ namespace fast_task {
     }
 
     void queue::set_max_at_execution(size_t val) {
-        fast_task::lock_guard lock(handle->no_race);
-        handle->at_execution_max = val;
+        std::list<task> to_dispatch;
+        std::list<task> to_cancel;
+        {
+            fast_task::lock_guard lock(handle->no_race);
+            handle->at_execution_max = val;
+            if (handle->is_running)
+                drain_ready_tasks_locked(handle, to_dispatch, to_cancel);
+        }
+        finish_drained_tasks(to_dispatch, to_cancel);
     }
 
     size_t queue::get_max_at_execution() {
@@ -374,7 +387,7 @@ namespace fast_task {
         fast_task::unique_lock lock(handle->no_race);
         while (handle->now_at_execution != 0 || !handle->tasks.empty()) {
             if (!handle->end_of_queue.wait_until(lock, time_point))
-                return false;
+                return handle->now_at_execution == 0 && handle->tasks.empty();
         }
         return true;
     }
@@ -417,11 +430,12 @@ namespace fast_task {
     }
 
     bool queue::enter_wait_until(const task& task, enter_state& st, enter_state& timer_state, fast_task::time_point time_point) {
-        get_data(task).set_time_end(false);
         {
             fast_task::lock_guard lock(handle->no_race);
-            if (handle->now_at_execution == 0 && handle->tasks.empty())
+            if (handle->now_at_execution == 0 && handle->tasks.empty()) {
+                get_data(task).mark_wait_ready();
                 return true;
+            }
         }
         return futex::enter_wait_on_address_until(task, &handle->wait_futex, &queue_wait_check_callback, st, timer_state, time_point) != futex::enter_result::parked;
     }

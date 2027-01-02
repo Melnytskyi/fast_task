@@ -4,43 +4,13 @@
 // (See accompanying file LICENSE or copy at
 // http://www.boost.org/LICENSE_1_0.txt)
 
-#include <cassert>
 #include <fast_task/native/spin_lock.hpp>
+#include <tasks/util/cpu_relax.hpp>
 #include <tasks/util/interrupt.hpp>
 #include <thread>
 
-#if defined(__x86_64__) || defined(__i386__) || defined(_M_IX86) || defined(_M_X64)
-    #define __IS_X86_OR_X64
-#endif
-
 namespace fast_task::native {
-    namespace {
-        // One pause instruction. On a contended lock the flag line sits in
-        // another core's cache; pausing between the read attempts keeps the
-        // store buffer free and stops the pipeline from speculating into a
-        // loop that has no side effects.
-        inline void spin_pause() noexcept {
-#ifdef _WIN32
-    #ifdef __IS_X86_OR_X64
-            _mm_pause();
-    #else
-            std::this_thread::yield();
-    #endif
-#else
-    #if (defined(__GNUC__) || defined(__clang__)) && defined(__IS_X86_OR_X64)
-            __builtin_ia32_pause();
-    #else
-            std::this_thread::yield();
-    #endif
-#endif
-        }
-    }
-
-    spin_lock::spin_lock() = default;
-
-    spin_lock::~spin_lock() = default;
-
-    void spin_lock::lock() {
+    void spin_lock::lock() noexcept {
         fast_task::detail::ir_lock();
         if (!flag.test(std::memory_order_relaxed) &&
             !flag.test_and_set(std::memory_order_acquire))
@@ -49,7 +19,7 @@ namespace fast_task::native {
         do {
             if (spins <= 64) {
                 for (unsigned i = 0; i < spins; ++i)
-                    spin_pause();
+                    fast_task::cpu_relax();
                 spins <<= 1;
             } else {
                 std::this_thread::yield();
@@ -57,7 +27,7 @@ namespace fast_task::native {
         } while (flag.test(std::memory_order_relaxed) || flag.test_and_set(std::memory_order_acquire));
     }
 
-    bool spin_lock::try_lock() {
+    bool spin_lock::try_lock() noexcept {
         if (flag.test(std::memory_order_relaxed))
             return false;
         fast_task::detail::ir_lock();
@@ -68,7 +38,7 @@ namespace fast_task::native {
         return true;
     }
 
-    void spin_lock::unlock() {
+    void spin_lock::unlock() noexcept {
         flag.clear(std::memory_order_release);
         fast_task::detail::ir_unlock();
     }

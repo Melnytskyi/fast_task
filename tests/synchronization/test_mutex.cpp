@@ -128,21 +128,26 @@ TEST_F(TaskMutexTest, AsyncLock) {
     EXPECT_EQ(order.load(), 2);
 }
 
-TEST_F(TaskMutexTest, TryLockUntilNoDeadlineReturnsFalseImmediately) {
+TEST_F(TaskMutexTest, TryLockUntilNoDeadlineWaitsUntilUnlocked) {
     fast_task::mutex mtx;
     mtx.lock();
 
-    bool locked = true;
-    std::chrono::steady_clock::duration elapsed{};
-    run_task([&] {
-        const auto start = std::chrono::steady_clock::now();
-        locked = mtx.try_lock_until(fast_task::no_deadline);
-        elapsed = std::chrono::steady_clock::now() - start;
+    std::atomic<bool> locked{false};
+    std::atomic<bool> started{false};
+    auto t = fast_task::task::run([&] {
+        started.store(true, std::memory_order_release);
+        locked.store(mtx.try_lock_until(fast_task::no_deadline), std::memory_order_release);
+        if (locked.load(std::memory_order_acquire))
+            mtx.unlock();
     });
 
+    while (!started.load(std::memory_order_acquire))
+        std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    EXPECT_FALSE(locked.load(std::memory_order_acquire));
     mtx.unlock();
-    EXPECT_FALSE(locked);
-    EXPECT_LT(elapsed, std::chrono::milliseconds(100));
+    t.await_task();
+    EXPECT_TRUE(locked.load(std::memory_order_acquire));
 }
 
 TEST_F(TaskMutexTest, FutexHeadWaiterTimeoutWhileSecondRemains) {

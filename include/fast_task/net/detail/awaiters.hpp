@@ -9,11 +9,11 @@
 
 #include "../../clock.hpp"
 #include "../../coroutine/core.hpp"
+#include "../../io_error.hpp"
 #include "../../polyfill/expected.hpp"
 #include <chrono>
 #include <concepts>
 #include <optional>
-#include <system_error>
 #include <type_traits>
 #include <utility>
 
@@ -33,7 +33,7 @@ namespace fast_task::net {
                 return fn(t, st, res, dl);
             }
 
-            Result take(std::error_code&) {
+            Result take(io_error&) {
                 return std::move(res);
             }
         };
@@ -48,10 +48,10 @@ namespace fast_task::net {
                 return fn(t, st, res, dl);
             }
 
-            Result take(std::error_code& ec) {
+            Result take(io_error& err) {
                 if (!res.has_value()) {
-                    if (!ec)
-                        ec = std::make_error_code(std::errc::io_error);
+                    if (err == io_error::none)
+                        err = io_error::unknown;
                     return Result{};
                 }
                 return std::move(*res);
@@ -85,7 +85,7 @@ namespace fast_task::net {
                 Timed,
                 std::conditional_t<std::is_void_v<Result>, bool, std::optional<Result>>,
                 Result>;
-            using final_ret_t = std::conditional_t<Expect, polyfill::expected<raw_ret_t, std::error_code>, raw_ret_t>;
+            using final_ret_t = std::conditional_t<Expect, polyfill::expected<raw_ret_t, io_error>, raw_ret_t>;
 
         public:
             explicit net_lazy_awaiter(Starter s, fast_task::time_point dl = (fast_task::time_point::max)())
@@ -116,19 +116,27 @@ namespace fast_task::net {
 
             final_ret_t await_resume() {
                 if constexpr (Timed) {
-                    if (timed_out_early_ || net_state_timed_out(state_)) {
+                    if (timed_out_early_) {
                         if constexpr (std::is_void_v<Result>)
                             return false;
                         else
                             return std::nullopt;
                     }
                 }
-                std::error_code ec = state_.get_error_code();
-                if (ec) {
+                io_error err = state_.get_io_error();
+                if constexpr (Timed) {
+                    if (err == io_error::canceled && net_state_timed_out(state_)) {
+                        if constexpr (std::is_void_v<Result>)
+                            return false;
+                        else
+                            return std::nullopt;
+                    }
+                }
+                if (err != io_error::none) {
                     if constexpr (Expect)
-                        return polyfill::unexpected(ec);
+                        return polyfill::unexpected(err);
                     else
-                        throw std::system_error(ec);
+                        throw io_exception(err);
                 }
                 if constexpr (std::is_void_v<Result>) {
                     if constexpr (Timed)
@@ -138,12 +146,12 @@ namespace fast_task::net {
                     else
                         return;
                 } else {
-                    Result v = starter_.take(ec);
-                    if (ec) {
+                    Result v = starter_.take(err);
+                    if (err != io_error::none) {
                         if constexpr (Expect)
-                            return polyfill::unexpected(ec);
+                            return polyfill::unexpected(err);
                         else
-                            throw std::system_error(ec);
+                            throw io_exception(err);
                     }
                     if constexpr (Timed)
                         return raw_ret_t{std::move(v)};

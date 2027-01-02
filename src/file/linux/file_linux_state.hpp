@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "../file_internal.hpp"
+#include "../../io_error_internal.hpp"
 #include <fast_task/interrupt.hpp>
 #include <fast_task/task.hpp>
 #include <tasks/core/execution/context_switch.hpp>
@@ -45,23 +46,8 @@
 #include <tasks/io/worker_io.hpp>
 
 namespace fast_task::file {
-    inline io_errors errno_to_io_error(int err) noexcept {
-        switch (err) {
-        case 0:
-            return io_errors::eof;
-        case ENOMEM:
-            return io_errors::no_enough_memory;
-        case ENOBUFS:
-        case EFAULT:
-            return io_errors::invalid_user_buffer;
-        case EDQUOT:
-        case ENOSPC:
-            return io_errors::no_enough_quota;
-        case ECANCELED:
-            return io_errors::operation_canceled;
-        default:
-            return io_errors::unknown_error;
-        }
+    inline io_error errno_to_io_error(int err) noexcept {
+        return err == 0 ? io_error::eof : fast_task::detail::io_error_from_errno(err);
     }
 
     inline bool is_retryable_errno(int err) noexcept {
@@ -148,8 +134,8 @@ namespace fast_task::file {
             }
         }
 
-        void finish_direct_read(int fd, uint64_t offset, char* buf, uint32_t size, bool required_full, uint32_t& out_bytes, io_errors& out_err) const noexcept {
-            out_err = io_errors::no_error;
+        void finish_direct_read(int fd, uint64_t offset, char* buf, uint32_t size, bool required_full, uint32_t& out_bytes, io_error& out_err) const noexcept {
+            out_err = io_error::none;
             while (out_bytes < size) {
                 const uint32_t rem = size - out_bytes;
                 ssize_t n;
@@ -161,7 +147,7 @@ namespace fast_task::file {
                 if (n > 0) {
                     out_bytes += static_cast<uint32_t>(n);
                 } else if (n == 0) {
-                    out_err = (!required_full) ? io_errors::no_error : io_errors::eof;
+                    out_err = (!required_full) ? io_error::none : io_error::eof;
                     return;
                 } else {
                     const int err = errno;
@@ -173,8 +159,8 @@ namespace fast_task::file {
             }
         }
 
-        void finish_direct_write(int fd, uint64_t offset, const char* buf, uint32_t size, uint32_t& out_bytes, io_errors& out_err) const noexcept {
-            out_err = io_errors::no_error;
+        void finish_direct_write(int fd, uint64_t offset, const char* buf, uint32_t size, uint32_t& out_bytes, io_error& out_err) const noexcept {
+            out_err = io_error::none;
             while (out_bytes < size) {
                 const uint32_t rem = size - out_bytes;
                 ssize_t n;
@@ -202,7 +188,7 @@ namespace fast_task::file {
                 if (n > 0) {
                     out_bytes += static_cast<uint32_t>(n);
                 } else if (n == 0) {
-                    out_err = io_errors::eof;
+                    out_err = io_error::eof;
                     return;
                 } else {
                     const int err = errno;
@@ -373,7 +359,7 @@ namespace fast_task::file {
         bool has_pending_op = false;
         bool advance_cursor = false;
         int8_t ref_shard_idx = -1;
-        io_errors error = io_errors::no_error;
+        io_error error = io_error::none;
 
         static void iocp_callback(io::io_request* overlapped, int32_t res, uint32_t) noexcept;
 
@@ -393,7 +379,7 @@ namespace fast_task::file {
             }
         }
 
-        void finish(io_errors err, bool had_in_flight_ref) noexcept;
+        void finish(io_error err, bool had_in_flight_ref) noexcept;
         void resubmit() noexcept;
         void handle_progress(uint32_t len) noexcept;
         void handle_error(int err) noexcept;
@@ -417,7 +403,7 @@ namespace fast_task::file {
         void cancel() noexcept;
         void cancel_and_drain() noexcept;
         bool is_done() const noexcept;
-        io_errors get_error_raw() const noexcept;
+        io_error get_error_raw() const noexcept;
         uint32_t bytes_transferred() const noexcept;
         std::vector<uint8_t> take_buffer();
         std::vector<uint8_t> copy_buffer() const;
@@ -441,7 +427,7 @@ namespace fast_task::file {
         bool required_full = false;
         bool has_pending_op = false;
         bool advance_cursor = false;
-        io_errors error = io_errors::no_error;
+        io_error error = io_error::none;
         io_deadline_node* awaiter_deadline = nullptr;
         bool awaiter_timed_out = false;
         std::atomic<bool> cancelled_by_dtor{false};
@@ -450,14 +436,14 @@ namespace fast_task::file {
         file_enter_state(file_pending_state* ps, int fd, char* buf, uint32_t size, uint64_t off, bool read_op, bool req_full, uint32_t* out_b, bool adv_cursor = false) noexcept;
         ~file_enter_state() noexcept;
 
-        void finish(io_errors err) noexcept;
+        void finish(io_error err) noexcept;
         void resubmit() noexcept;
         void handle_progress(uint32_t len) noexcept;
         void handle_error(int err) noexcept;
         bool start_after_begin(const task& t, uint32_t initial_bytes, bool already_begun, fast_task::time_point deadline = fast_task::time_point::max());
     };
 
-    void store_sync_file_enter_result(opaque_file_state& state, io_errors err, uint32_t bytes) noexcept;
+    void store_sync_file_enter_result(opaque_file_state& state, io_error err, uint32_t bytes) noexcept;
 }
 
 #endif /* !_WIN32 */

@@ -220,7 +220,9 @@ namespace fast_task::scheduler {
                         if (!pool->is_global) {
                             skip_spawn = true;
                         } else if (!pool->explicitly_configured || (pool->config.initial_workers == 0 && pool->threads.min_limit() == 0)) {
-                            if (auto* loc = get_loc(); loc && loc->owner_pool == pool && !loc->is_task_thread)
+                            if (worker_pool_storage::has_total_host_waiters(pool->load_host_waiters(std::memory_order_acquire)))
+                                skip_spawn = true;
+                            else if (auto* loc = get_loc(); loc && loc->owner_pool == pool && !loc->is_task_thread)
                                 skip_spawn = true;
                         }
                     }

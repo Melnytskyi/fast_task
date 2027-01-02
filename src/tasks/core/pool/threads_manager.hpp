@@ -155,6 +155,7 @@ namespace fast_task {
         }
 
         void detach(bool spawned, bool count_live, bool count_active) noexcept {
+            bool notify_shutdown = false;
             if (count_live) {
                 {
                     fast_task::lock_guard lock(dormant_lock_);
@@ -162,25 +163,27 @@ namespace fast_task {
                     if (spawned) {
                         if (count_active) {
                             active_workers.fetch_sub(1, std::memory_order_acq_rel);
-                            if (total_active_.fetch_sub(1, std::memory_order_acq_rel) == 1)
-                                notify_shutdown_lifecycle();
+                            notify_shutdown = (total_active_.fetch_sub(1, std::memory_order_acq_rel) == 1);
                         }
                     } else {
                         foreign_workers.fetch_sub(1, std::memory_order_acq_rel);
                     }
                 }
+                if (notify_shutdown)
+                    notify_shutdown_lifecycle();
                 lifecycle_wait.bump();
                 return;
             }
             if (spawned) {
                 if (count_active) {
                     active_workers.fetch_sub(1, std::memory_order_acq_rel);
-                    if (total_active_.fetch_sub(1, std::memory_order_acq_rel) == 1)
-                        notify_shutdown_lifecycle();
+                    notify_shutdown = (total_active_.fetch_sub(1, std::memory_order_acq_rel) == 1);
                 }
             } else {
                 foreign_workers.fetch_sub(1, std::memory_order_acq_rel);
             }
+            if (notify_shutdown)
+                notify_shutdown_lifecycle();
             lifecycle_wait.bump();
         }
 
@@ -193,6 +196,7 @@ namespace fast_task {
         }
 
         park_result park() noexcept {
+            bool notify_shutdown = false;
             {
                 fast_task::lock_guard lock(dormant_lock_);
                 uint16_t active = active_workers.load(std::memory_order_acquire);
@@ -202,9 +206,10 @@ namespace fast_task {
                 if (!active_workers.compare_exchange_weak(active, static_cast<uint16_t>(active - 1), std::memory_order_acq_rel))
                     return park_result::retry;
                 dormant_workers.fetch_add(1, std::memory_order_acq_rel);
-                if (total_active_.fetch_sub(1, std::memory_order_acq_rel) == 1)
-                    notify_shutdown_lifecycle();
+                notify_shutdown = (total_active_.fetch_sub(1, std::memory_order_acq_rel) == 1);
             }
+            if (notify_shutdown)
+                notify_shutdown_lifecycle();
             lifecycle_wait.bump();
             return park_result::parked;
         }

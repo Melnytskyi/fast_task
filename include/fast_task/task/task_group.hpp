@@ -44,7 +44,7 @@ namespace fast_task {
 
         template <class Fn>
         void run(Fn&& fn, task_priority priority = task_priority::normal) {
-            task t = task::create(std::forward<Fn>(fn), nullptr, priority);
+            task t = task::create(std::forward<Fn>(fn), priority);
             {
                 fast_task::lock_guard<mutex> guard(mut_);
                 tasks_.push_back(t);
@@ -53,15 +53,19 @@ namespace fast_task {
                 scheduler::start(t);
             } catch (...) {
                 fast_task::lock_guard<mutex> guard(mut_);
-                if (!tasks_.empty() && tasks_.back() == t)
-                    tasks_.pop_back();
+                for (auto it = tasks_.rbegin(); it != tasks_.rend(); ++it) {
+                    if (*it == t) {
+                        tasks_.erase(std::next(it).base());
+                        break;
+                    }
+                }
                 throw;
             }
         }
 
         template <class Fn>
         void run(scheduler::worker_pool& pool, Fn&& fn, task_priority priority = task_priority::normal) {
-            task t = task::create(std::forward<Fn>(fn), nullptr, priority);
+            task t = task::create(std::forward<Fn>(fn), priority);
             {
                 fast_task::lock_guard<mutex> guard(mut_);
                 tasks_.push_back(t);
@@ -70,8 +74,12 @@ namespace fast_task {
                 pool.post(t);
             } catch (...) {
                 fast_task::lock_guard<mutex> guard(mut_);
-                if (!tasks_.empty() && tasks_.back() == t)
-                    tasks_.pop_back();
+                for (auto it = tasks_.rbegin(); it != tasks_.rend(); ++it) {
+                    if (*it == t) {
+                        tasks_.erase(std::next(it).base());
+                        break;
+                    }
+                }
                 throw;
             }
         }
@@ -99,8 +107,19 @@ namespace fast_task {
                 fast_task::lock_guard<mutex> guard(mut_);
                 to_wait.swap(tasks_);
             }
-            if (!to_wait.empty())
-                task::await_multiple(to_wait, true);
+            if (!to_wait.empty()) {
+                try {
+                    task::await_multiple(to_wait, true);
+                } catch (...) {
+                    for (auto& t : to_wait)
+                        t.notify_cancel();
+                    try {
+                        task::await_multiple(to_wait, false);
+                    } catch (...) {
+                    }
+                    throw;
+                }
+            }
         }
 
         size_t size() const {

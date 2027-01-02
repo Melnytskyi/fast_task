@@ -34,7 +34,7 @@ namespace fast_task::util {
 
     void hill_climb::set_thread_count(uint32_t thread_count) {
         last_thread_count = thread_count;
-        std::uniform_int_distribution<uint32_t> distribution(sample_interval_ms_low, sample_interval_ms_high + 1);
+        std::uniform_int_distribution<uint32_t> distribution(sample_interval_ms_low, sample_interval_ms_high);
         current_sample_ms = distribution(_random_interval_generator);
         seconds_elapsed_since_last_change = 0;
         completions_since_last_change = 0;
@@ -245,8 +245,8 @@ namespace fast_task::util {
         new_thread_wave_magnitude = std::min(new_thread_wave_magnitude, max_thread_wave_magnitude);
         new_thread_wave_magnitude = std::max(new_thread_wave_magnitude, (uint32_t)1);
 
-        const uint32_t max_control = max_threads > new_thread_wave_magnitude ? max_threads - new_thread_wave_magnitude : 0;
-        current_control_setting = std::min(double(max_control), current_control_setting);
+        const uint32_t max_control = max_threads > new_thread_wave_magnitude ? max_threads - new_thread_wave_magnitude : min_threads;
+        current_control_setting = std::min(double(std::max(min_threads, max_control)), current_control_setting);
         current_control_setting = std::max(double(min_threads), current_control_setting);
 
         //
@@ -301,7 +301,7 @@ namespace fast_task::util {
         samples.resize(samples_to_measure);
         thread_counts.resize(samples_to_measure);
 
-        std::uniform_int_distribution<uint32_t> distribution(sample_interval_ms_low, sample_interval_ms_high + 1);
+        std::uniform_int_distribution<uint32_t> distribution(sample_interval_ms_low, sample_interval_ms_high);
         current_sample_ms = distribution(_random_interval_generator);
     }
 }

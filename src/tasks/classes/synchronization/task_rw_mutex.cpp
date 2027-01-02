@@ -108,11 +108,12 @@ namespace fast_task {
         interrupt_unsafe_region region;
 
         while (true) {
-            uint64_t previous = values.state.fetch_add(private_values::READER_ONE, std::memory_order_acq_rel);
-            if ((previous & (private_values::WRITER_LOCKED | private_values::HAS_WRITER_WAITERS)) == 0)
-                return;
-
-            reader_left(values, values.state.fetch_sub(private_values::READER_ONE, std::memory_order_acq_rel));
+            if ((values.state.load(std::memory_order_relaxed) & (private_values::WRITER_LOCKED | private_values::HAS_WRITER_WAITERS)) == 0) {
+                uint64_t previous = values.state.fetch_add(private_values::READER_ONE, std::memory_order_acq_rel);
+                if ((previous & (private_values::WRITER_LOCKED | private_values::HAS_WRITER_WAITERS)) == 0)
+                    return;
+                reader_left(values, values.state.fetch_sub(private_values::READER_ONE, std::memory_order_acq_rel));
+            }
 
             futex::wait_on_address(
                 &values.state,
@@ -156,11 +157,9 @@ namespace fast_task {
 
     void rw_mutex::read_unlock() {
         interrupt_unsafe_region region;
-        uint64_t previous = values.state.fetch_sub(private_values::READER_ONE, std::memory_order_acq_rel);
-        if ((previous & private_values::READER_COUNT_MASK) == 0) {
-            values.state.fetch_add(private_values::READER_ONE, std::memory_order_relaxed);
+        if ((values.state.load(std::memory_order_relaxed) & private_values::READER_COUNT_MASK) == 0)
             throw std::logic_error("Tried unlock non owned mutex");
-        }
+        uint64_t previous = values.state.fetch_sub(private_values::READER_ONE, std::memory_order_acq_rel);
         reader_left(values, previous);
     }
 
@@ -349,9 +348,10 @@ namespace fast_task {
 
     bool rw_mutex::enter_read_wait_until(const task& task_obj, enter_state& state, enter_state& timer_state, fast_task::time_point time_point) {
         interrupt_unsafe_region region;
-        get_data(task_obj).set_time_end(false);
-        if (rw_try_read_fast(values.state, private_values::READER_ONE, private_values::WRITER_LOCKED | private_values::HAS_WRITER_WAITERS))
+        if (rw_try_read_fast(values.state, private_values::READER_ONE, private_values::WRITER_LOCKED | private_values::HAS_WRITER_WAITERS)) {
+            get_data(task_obj).mark_wait_ready();
             return true;
+        }
         return futex::enter_wait_on_address_lock_until(
             task_obj, &values.state, &rw_mutex::read_probe, &rw_read_lock_cb,
             state, timer_state, time_point, this, {private_values::READER_KEY},
@@ -372,9 +372,10 @@ namespace fast_task {
 
     bool rw_mutex::enter_write_wait_until(const task& task_obj, enter_state& state, enter_state& timer_state, fast_task::time_point time_point) {
         interrupt_unsafe_region region;
-        get_data(task_obj).set_time_end(false);
-        if (rw_write_lock_cb_impl(&values.state, task_obj, {0}, &values.writer_owner))
+        if (rw_write_lock_cb_impl(&values.state, task_obj, {0}, &values.writer_owner)) {
+            get_data(task_obj).mark_wait_ready();
             return true;
+        }
         return futex::enter_wait_on_address_lock_until(
             task_obj, &values.state, &rw_mutex::write_probe, &rw_write_lock_cb_impl,
             state, timer_state, time_point, &values.writer_owner, {private_values::WRITER_KEY},
@@ -579,11 +580,12 @@ namespace fast_task {
     }
 
     bool slim_rw_mutex::enter_read_wait_until(const task& task_obj, enter_state& st, enter_state& timer_state, fast_task::time_point time_point) {
-        get_data(task_obj).set_time_end(false);
         uint64_t cur = state.load(std::memory_order_relaxed);
         while ((cur & (WRITER_LOCKED | HAS_WRITER_WAITERS)) == 0) {
-            if (state.compare_exchange_weak(cur, cur + READER_ONE, std::memory_order_acquire, std::memory_order_relaxed))
+            if (state.compare_exchange_weak(cur, cur + READER_ONE, std::memory_order_acquire, std::memory_order_relaxed)) {
+                get_data(task_obj).mark_wait_ready();
                 return true;
+            }
         }
         return futex::enter_wait_on_address_lock_until(
             task_obj,
@@ -618,11 +620,12 @@ namespace fast_task {
     }
 
     bool slim_rw_mutex::enter_write_wait_until(const task& task_obj, enter_state& st, enter_state& timer_state, fast_task::time_point time_point) {
-        get_data(task_obj).set_time_end(false);
         uint64_t cur = 0;
         while ((cur & OWNERSHIP_MASK) == 0) {
-            if (state.compare_exchange_weak(cur, cur | WRITER_LOCKED, std::memory_order_acquire, std::memory_order_relaxed))
+            if (state.compare_exchange_weak(cur, cur | WRITER_LOCKED, std::memory_order_acquire, std::memory_order_relaxed)) {
+                get_data(task_obj).mark_wait_ready();
                 return true;
+            }
         }
         return futex::enter_wait_on_address_lock_until(
             task_obj,

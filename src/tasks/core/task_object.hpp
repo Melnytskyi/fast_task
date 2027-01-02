@@ -10,6 +10,9 @@ namespace fast_task {
         virtual bool callback(task_object*) = 0;
         virtual void on_destruct(to_start_override*) = 0; //called when task is destructed and requires to_start_override to be freed
         virtual void mark_started() noexcept {}
+        virtual bool is_coro_retry() const noexcept { return false; }
+        virtual to_start_override* next_override() const noexcept { return nullptr; }
+        virtual void set_next_override(to_start_override*) noexcept {}
 
         virtual ~to_start_override() = default;
     };
@@ -168,6 +171,8 @@ namespace fast_task {
         bool get_awaked() const noexcept;
         void set_awaked(bool state) noexcept;
         void reset_wait_flags() noexcept;
+        void mark_wait_ready() noexcept;
+        void mark_wait_timed_out() noexcept;
         bool get_pool_assigned() const noexcept;
         uint32_t get_pool_slot() const noexcept;
         uint8_t get_pool_index() const noexcept;

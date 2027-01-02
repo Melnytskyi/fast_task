@@ -18,11 +18,7 @@
     #include <tasks/io/linux/linux_state.hpp>
 #endif
 
-namespace fast_task {
-    void native_futex_wait(std::atomic_uint32_t* address, uint32_t expected_value);
-    bool native_futex_wait_until(std::atomic<uint32_t>* address, uint32_t expected_value, fast_task::time_point time_point);
-    void native_futex_wake(std::atomic_uint32_t* address, uint32_t count);
-}
+#include <tasks/util/os_futex.hpp>
 
 namespace fast_task::io {
     namespace {
@@ -431,6 +427,10 @@ namespace fast_task::io {
     }
 
     void io_reactor::wake_all() noexcept {
+        if (const auto* ops = glob.io.ops.load(std::memory_order_acquire); ops && ops->wake_all) {
+            ops->wake_all();
+            return;
+        }
         if (auto lease = detail::acquire_backend(glob.io, false))
             lease->wake();
     }

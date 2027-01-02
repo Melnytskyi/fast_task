@@ -17,8 +17,7 @@ TEST_F(TaskCancellationTest, CheckCancellationReturnsTrue) {
         while (!fast_task::this_task::check_cancellation())
             fast_task::this_task::yield();
         caught = true;
-    },
-                                     nullptr);
+    });
     fast_task::scheduler::start(t);
     while (!started.load())
         fast_task::native::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -74,8 +73,7 @@ TEST_F(TaskCancellationTest, NotifyCancelFromOutside) {
             while (!fast_task::this_task::check_cancellation())
                 fast_task::this_task::yield();
             was_cancelled = true;
-        },
-        nullptr
+        }
     );
 
     fast_task::scheduler::start(t);
@@ -98,8 +96,7 @@ TEST_F(TaskCancellationTest, AwaitNotifyCancelReturnsWhenCancelled) {
             while (!fast_task::this_task::check_cancellation())
                 fast_task::this_task::yield();
             passed = true;
-        },
-        nullptr
+        }
     );
     fast_task::scheduler::start(t);
     while (!started.load())

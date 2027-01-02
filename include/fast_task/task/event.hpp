@@ -14,18 +14,15 @@
 #include <atomic>
 #include <cstdint>
 
-#if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)
     #include "../coroutine/core.hpp"
     #include <concepts>
     #include <coroutine>
-#endif
 
 namespace fast_task {
     namespace detail {
         inline constexpr uint8_t event_set_bit = 1u << 0;
         inline constexpr uint8_t event_waiter_bit = 1u << 1;
 
-#if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)
         template <class Event>
         struct event_wait_awaiter {
             enter_state state;
@@ -60,7 +57,7 @@ namespace fast_task {
                     acquired = true;
                     return true;
                 }
-                if (fast_task::is_no_deadline(deadline) || fast_task::clock::now() >= deadline) {
+                if (!fast_task::is_no_deadline(deadline) && fast_task::clock::now() >= deadline) {
                     acquired = false;
                     return true;
                 }
@@ -86,7 +83,6 @@ namespace fast_task {
                 return !task_obj || !task_obj.has_wait_timed_out();
             }
         };
-#endif
     }
 
     // 1-byte futex-backed manual-reset event.
@@ -166,13 +162,13 @@ namespace fast_task {
         }
 
         bool enter_wait_until(const task& t, enter_state& state, enter_state& timer_state, fast_task::time_point time_point) {
-            t.reset_awake();
-            if (is_set())
+            if (is_set()) {
+                detail::mark_task_wait_ready(t);
                 return true;
+            }
             return futex::enter_wait_on_address_until(t, &state_, &check_set, state, timer_state, time_point) != futex::enter_result::parked;
         }
 
-#if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)
         [[nodiscard]] auto async_wait() {
             return detail::event_wait_awaiter<manual_reset_event>{{}, *this};
         }
@@ -185,7 +181,6 @@ namespace fast_task {
         [[nodiscard]] auto async_wait_for(const std::chrono::duration<Rep, Period>& duration) {
             return async_wait_until(fast_task::deadline_after(duration));
         }
-#endif
     };
 
     // 1-byte futex-backed auto-reset event.
@@ -295,13 +290,13 @@ namespace fast_task {
         }
 
         bool enter_wait_until(const task& t, enter_state& state, enter_state& timer_state, fast_task::time_point time_point) {
-            t.reset_awake();
-            if (try_wait())
+            if (try_wait()) {
+                detail::mark_task_wait_ready(t);
                 return true;
+            }
             return futex::enter_wait_on_address_lock_until(t, &state_, &check_set, &claim_set, state, timer_state, time_point, nullptr, {0}, &rollback_set) != futex::enter_result::parked;
         }
 
-#if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)
         [[nodiscard]] auto async_wait() {
             return detail::event_wait_awaiter<auto_reset_event>{{}, *this};
         }
@@ -314,7 +309,6 @@ namespace fast_task {
         [[nodiscard]] auto async_wait_for(const std::chrono::duration<Rep, Period>& duration) {
             return async_wait_until(fast_task::deadline_after(duration));
         }
-#endif
     };
 }
 

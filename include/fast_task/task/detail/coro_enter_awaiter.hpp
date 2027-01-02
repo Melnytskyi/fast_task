@@ -12,7 +12,6 @@
 #include "../enter_state.hpp"
 #include "../task.hpp"
 
-#if FT_HAS_CXX20
     #include "../../coroutine/foreign.hpp"
     #include <coroutine>
     #include <exception>
@@ -38,22 +37,25 @@ namespace fast_task::detail {
         task task_obj{};
         coro_resume_hook_token hook_tok{};
         std::exception_ptr ex{};
-        bool done = false;
 
         template <class... Args>
         explicit coro_enter_awaiter(Args&&... args)
             : policy(std::forward<Args>(args)...) {}
 
+        ~coro_enter_awaiter() noexcept {
+            if (hook_tok.handle && task_obj) {
+                uninstall_coro_resume_hook(task_obj, hook_tok);
+                hook_tok = {};
+            }
+            state.release();
+            timer_state.release();
+        }
+
         bool try_step(bool timed_out_flag) noexcept {
             try {
-                if (policy.try_resolve(timed_out_flag)) {
-                    done = true;
-                    return true;
-                }
-                return false;
+                return policy.try_resolve(timed_out_flag);
             } catch (...) {
                 ex = std::current_exception();
-                done = true;
                 return true;
             }
         }
@@ -134,6 +136,5 @@ namespace fast_task::detail {
         }
     };
 } // namespace fast_task::detail
-#endif /* FT_HAS_CXX20 */
 
 #endif /* FAST_TASK_INCLUDE_TASK_DETAIL_CORO_ENTER_AWAITER */

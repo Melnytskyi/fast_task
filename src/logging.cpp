@@ -8,85 +8,48 @@
 #include <cstdarg>
 #include <cstdio>
 #include <fast_task/logging.hpp>
-#include <fast_task/native/spin_lock.hpp>
-#include <mutex>
-#include <tasks/util/interrupt.hpp>
 #include <tasks/util/log.hpp>
 
 namespace fast_task {
     namespace {
 #ifndef NDEBUG
-        void default_stderr_log(log_level level, const char* component, const char* message, void*) noexcept {
-            const char* lvl = (level == log_level::error) ? "error" : "warning";
-            std::fprintf(
-                stderr,
-                "fast_task [%s] %s: %s\n",
-                lvl,
-                component ? component : "core",
-                message ? message : ""
-            );
-        }
-#endif
-
-        constexpr log_callback_t default_callback() noexcept {
-#ifdef NDEBUG
-            return nullptr;
-#else
-            return &default_stderr_log;
-#endif
-        }
-
-        constexpr bool default_log_enabled() noexcept {
-#ifdef NDEBUG
-            return false;
-#else
-            return true;
-#endif
-        }
-
-        struct log_sink_storage {
-            native::spin_lock lock;
-            log_callback_t cb = default_callback();
-            void* user_data = nullptr;
+        struct stderr_log_sink final : log_sink {
+            void operator()(log_level level, const char* component, const char* message) noexcept override {
+                const char* lvl = (level == log_level::error) ? "error" : "warning";
+                std::fprintf(
+                    stderr,
+                    "fast_task [%s] %s: %s\n",
+                    lvl,
+                    component ? component : "core",
+                    message ? message : ""
+                );
+            }
         };
 
-        log_sink_storage& global_sink() noexcept {
-            static log_sink_storage sink;
-            return sink;
+        log_sink* default_sink() noexcept {
+            static stderr_log_sink sink;
+            return &sink;
         }
+#else
+        constexpr log_sink* default_sink() noexcept {
+            return nullptr;
+        }
+#endif
     }
 
     namespace detail {
-        std::atomic<bool> log_sink_active{default_log_enabled()};
+        std::atomic<log_sink*> active_log_sink{default_sink()};
 
         void log_emit(log_level level, const char* component, const char* message) noexcept {
-            if (!should_log())
+            log_sink* s = active_log_sink.load(std::memory_order_acquire);
+            if (!s)
                 return;
-            log_callback_t cb = nullptr;
-            void* ud = nullptr;
-            {
-                internal_interrupt_unsafe_region ir;
-                std::lock_guard<native::spin_lock> guard(global_sink().lock);
-                cb = global_sink().cb;
-                ud = global_sink().user_data;
-            }
-            if (!cb)
-                return;
-            cb(level, component ? component : "core", message ? message : "", ud);
+            (*s)(level, component ? component : "core", message ? message : "");
         }
 
         void log_printf(log_level level, const char* component, const char* fmt, ...) noexcept {
-            if (!should_log() || !fmt)
-                return;
-            log_callback_t cb = nullptr;
-            void* ud = nullptr;
-            {
-                internal_interrupt_unsafe_region ir;
-                std::lock_guard<native::spin_lock> guard(global_sink().lock);
-                cb = global_sink().cb;
-                ud = global_sink().user_data;
-            }
-            if (!cb)
+            log_sink* s = active_log_sink.load(std::memory_order_acquire);
+            if (!s || !fmt)
                 return;
 
             char buf[512];
@@ -99,19 +62,15 @@ namespace fast_task {
                 buf[0] = '\0';
             else
                 buf[sizeof(buf) - 1] = '\0';
-            cb(level, component ? component : "core", buf, ud);
+            (*s)(level, component ? component : "core", buf);
         }
     }
 
-    void set_log_callback(log_callback_t cb, void* user_data) noexcept {
-        detail::internal_interrupt_unsafe_region ir;
-        std::lock_guard<native::spin_lock> guard(global_sink().lock);
-        global_sink().cb = cb;
-        global_sink().user_data = cb ? user_data : nullptr;
-        detail::log_sink_active.store(cb != nullptr, std::memory_order_release);
+    void set_log_sink(log_sink* sink) noexcept {
+        detail::active_log_sink.store(sink, std::memory_order_release);
     }
 
-    void reset_log_callback() noexcept {
-        set_log_callback(default_callback(), nullptr);
+    void reset_log_sink() noexcept {
+        set_log_sink(default_sink());
     }
 }

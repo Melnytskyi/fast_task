@@ -50,7 +50,7 @@ namespace fast_task::file {
         }
     }
 
-    void File_::finish(io_errors err, bool had_in_flight_ref) noexcept {
+    void File_::finish(io_error err, bool had_in_flight_ref) noexcept {
         error = err;
         file_pending_state* ps = pending_state;
         const bool dec_op = has_pending_op;
@@ -78,7 +78,7 @@ namespace fast_task::file {
 
     void File_::resubmit() noexcept {
         if (is_cancel_requested()) {
-            finish(io_errors::operation_canceled, true);
+            finish(io_error::canceled, true);
             return;
         }
         const uint64_t new_offset = (offset == UINT64_MAX) ? UINT64_MAX : (offset + fullifed_bytes);
@@ -92,7 +92,7 @@ namespace fast_task::file {
                 .offset = new_offset,
             });
         } catch (...) {
-            finish(io_errors::unknown_error, true);
+            finish(io_error::unknown, true);
         }
     }
 
@@ -101,15 +101,15 @@ namespace fast_task::file {
         if (buffer_size > fullifed_bytes)
             resubmit();
         else
-            finish(io_errors::no_error, true);
+            finish(io_error::none, true);
     }
 
     void File_::handle_error(int err) noexcept {
         if (err == 0) {
             if (is_read && !required_full)
-                finish(io_errors::no_error, true);
+                finish(io_error::none, true);
             else
-                finish(io_errors::eof, true);
+                finish(io_error::eof, true);
             return;
         }
         if (is_retryable_errno(err)) {
@@ -177,16 +177,16 @@ namespace fast_task::file {
         if (already_begun)
             has_pending_op = true;
         if (ref_shard_idx == -2) {
-            finish(io_errors::operation_canceled, false);
+            finish(io_error::canceled, false);
             return;
         }
         if (buffer_size == 0 || fullifed_bytes >= buffer_size) {
-            finish(io_errors::no_error, false);
+            finish(io_error::none, false);
             return;
         }
         if (!has_pending_op && pending_state) {
             if (!pending_state->begin_op()) {
-                finish(io_errors::operation_canceled, false);
+                finish(io_error::canceled, false);
                 return;
             }
             has_pending_op = true;
@@ -194,7 +194,7 @@ namespace fast_task::file {
         if (pending_state &&
             buffer_size <= MEMFS_DIRECT_MAX_BYTES &&
             pending_state->fast_io_mode.load(std::memory_order_relaxed) == file_pending_state::mode_memfs_direct) {
-            io_errors err = io_errors::no_error;
+            io_error err = io_error::none;
             if (is_read)
                 pending_state->finish_direct_read(handle, offset, buffer, buffer_size, required_full, fullifed_bytes, err);
             else
@@ -271,7 +271,7 @@ namespace fast_task::file {
         return false;
     }
 
-    io_errors File_::get_error_raw() const noexcept {
+    io_error File_::get_error_raw() const noexcept {
         return error;
     }
 

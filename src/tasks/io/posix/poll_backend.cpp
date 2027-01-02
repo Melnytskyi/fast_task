@@ -45,6 +45,9 @@ namespace fast_task::io::detail {
             file_pool_state& bpool;
             std::mutex waiters_mtx;
             std::vector<poll_entry> waiters;
+            std::vector<pollfd> scratch_pfds;
+            std::vector<poll_entry> scratch_snapshot;
+            std::vector<poll_entry> scratch_fired;
             std::atomic<uint32_t> waiter_count{0};
 
             explicit posix_poll_reactor_state(const posix_poll_options& opts)
@@ -159,12 +162,14 @@ namespace fast_task::io::detail {
                 while (file_pool_drain_completions(*this, bpool, &complete_handle))
                     progressed = true;
 
-                std::vector<pollfd> pfds;
-                std::vector<poll_entry> snapshot;
+                scratch_pfds.clear();
+                scratch_snapshot.clear();
                 {
                     std::lock_guard<std::mutex> lk(waiters_mtx);
-                    snapshot = waiters;
+                    scratch_snapshot = waiters;
                 }
+                auto& pfds = scratch_pfds;
+                auto& snapshot = scratch_snapshot;
                 pfds.reserve(snapshot.size() + (wakeup_eventfd >= 0 ? 1 : 0));
                 if (wakeup_eventfd >= 0)
                     pfds.push_back(pollfd{wakeup_eventfd, POLLIN, 0});
@@ -183,7 +188,8 @@ namespace fast_task::io::detail {
                 if (base_idx == 1 && (pfds[0].revents & POLLIN) != 0)
                     drain_eventfd(wakeup_eventfd);
 
-                std::vector<poll_entry> fired;
+                scratch_fired.clear();
+                auto& fired = scratch_fired;
                 {
                     std::lock_guard<std::mutex> lk(waiters_mtx);
                     for (size_t i = 0; i < snapshot.size(); ++i) {

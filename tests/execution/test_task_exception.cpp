@@ -10,36 +10,48 @@
 
 class TaskExceptionTest : public SchedulerFixture {};
 
-TEST_F(TaskExceptionTest, ExHandleReceivesException) {
-    std::atomic<bool> handler_called{false};
-    std::string message;
+TEST_F(TaskExceptionTest, UnhandledExceptionHandlerReceivesException) {
+    struct Capture {
+        std::atomic<bool> called{false};
+        std::string message;
+    };
+    Capture cap;
 
-    auto t = fast_task::task::create(
-        [] { throw std::runtime_error("oops"); },
-        [&](const std::exception_ptr& ep) {
-            handler_called = true;
+    fast_task::set_unhandled_exception_handler(
+        [](std::exception_ptr ep, void* ud) noexcept {
+            auto* c = static_cast<Capture*>(ud);
+            c->called.store(true);
             try {
                 std::rethrow_exception(ep);
             } catch (const std::exception& e) {
-                message = e.what();
+                c->message = e.what();
             }
-        }
+        },
+        &cap
     );
 
+    auto t = fast_task::task::create([] { throw std::runtime_error("oops"); });
     fast_task::scheduler::start(t);
     t.await_task();
 
-    EXPECT_TRUE(handler_called.load());
-    EXPECT_EQ(message, "oops");
+    fast_task::reset_unhandled_exception_handler();
+
+    EXPECT_TRUE(cap.called.load());
+    EXPECT_EQ(cap.message, "oops");
 }
 
-TEST_F(TaskExceptionTest, NoExHandlerTaskStillCompletes) {
-    auto t = fast_task::task::create(
-        [] { throw std::runtime_error("silent"); }
-    );
+TEST_F(TaskExceptionTest, CaughtInTaskCompletesCleanly) {
+    std::atomic<bool> caught{false};
+    auto t = fast_task::task::create([&] {
+        try {
+            throw std::runtime_error("handled");
+        } catch (const std::runtime_error&) {
+            caught.store(true);
+        }
+    });
     fast_task::scheduler::start(t);
     t.await_task();
-    SUCCEED();
+    EXPECT_TRUE(caught.load());
 }
 
 TEST_F(TaskExceptionTest, ContextSwitchCounterIncreases) {

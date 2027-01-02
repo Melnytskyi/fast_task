@@ -17,29 +17,29 @@ namespace fast_task::native {
     #pragma warning(push)
     #pragma warning(disable : 4251)
 #endif
-        std::atomic_flag flag = ATOMIC_FLAG_INIT;
+        std::atomic_flag flag{};
 
 #ifdef _MSC_VER
     #pragma warning(pop)
 #endif
 
     public:
-        spin_lock();
+        spin_lock() noexcept = default;
         spin_lock(const spin_lock& other) = delete;
         spin_lock(spin_lock&& other) = delete;
         spin_lock& operator=(const spin_lock& other) = delete;
         spin_lock& operator=(spin_lock&& other) = delete;
-        ~spin_lock();
+        ~spin_lock() noexcept = default;
 
-        void lock();
-        bool try_lock();
-        void unlock();
+        void lock() noexcept;
+        bool try_lock() noexcept;
+        void unlock() noexcept;
 
         // Advisory observation of the owner state, used by idle workers that
         // want to know whether they should claim the floating driver. It is
         // inherently racy as a synchronisation primitive and must never be used
         // as one: callers re-validate with try_lock().
-        bool is_locked() const noexcept;
+        [[nodiscard]] bool is_locked() const noexcept;
     };
 }
 

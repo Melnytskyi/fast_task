@@ -465,10 +465,7 @@ namespace fast_task {
                     }
                 }
                 if (arena_list_) {
-                    arena* tail = arena_list_;
-                    while (tail->next)
-                        tail = tail->next;
-                    last_arena_size_ = tail->size + arena_header_stride;
+                    last_arena_size_ = arena_list_->size + arena_header_stride;
                 } else {
                     last_arena_size_ = 0;
                 }

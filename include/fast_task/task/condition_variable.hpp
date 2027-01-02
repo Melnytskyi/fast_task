@@ -11,9 +11,7 @@
 #include "mutex.hpp"
 #include <mutex>
 
-#if FT_HAS_CXX20
     #include "../coroutine/core.hpp"
-#endif
 
 namespace fast_task {
     class FT_API condition_variable {
@@ -94,7 +92,6 @@ namespace fast_task {
             return wait_until(lock, fast_task::deadline_after(duration), std::move(stop_waiting));
         }
 
-#if FT_HAS_CXX20
     private:
         template <class Lock, class AdoptTag>
         struct wait_awaiter {
@@ -147,7 +144,7 @@ namespace fast_task {
             bool timed_out_early = false;
 
             bool await_ready() noexcept {
-                if (fast_task::is_no_deadline(time_point) || fast_task::clock::now() >= time_point) {
+                if (!fast_task::is_no_deadline(time_point) && fast_task::clock::now() >= time_point) {
                     timed_out_early = true;
                     return true;
                 }
@@ -213,7 +210,6 @@ namespace fast_task {
         [[nodiscard]] inline auto async_wait_for(std::unique_lock<mutex>& lock, const std::chrono::duration<Rep, Period>& duration) {
             return async_wait_until(lock, fast_task::deadline_after(duration));
         }
-#endif
     };
 
     class FT_API condition_variable_any {

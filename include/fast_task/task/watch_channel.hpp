@@ -15,15 +15,14 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
 #include <type_traits>
 #include <utility>
 
-#if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)
     #include "../coroutine/core.hpp"
     #include "detail/coro_enter_awaiter.hpp"
     #include <concepts>
     #include <coroutine>
-#endif
 
 namespace fast_task {
     namespace detail {
@@ -34,7 +33,9 @@ namespace fast_task {
 
         inline futex::check_result watch_check_changed(void* addr, void* user_data) noexcept {
             auto& ver = *reinterpret_cast<std::atomic<uint64_t>*>(addr);
-            const uint64_t seen_version = *reinterpret_cast<const uint64_t*>(user_data);
+            const uint64_t seen_version = (sizeof(uintptr_t) >= sizeof(uint64_t))
+                                              ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(user_data))
+                                              : *reinterpret_cast<const uint64_t*>(user_data);
             uint64_t cur = ver.load(std::memory_order_acquire);
             for (;;) {
                 if ((cur & watch_closed_bit) != 0 || (cur >> watch_version_shift) != seen_version)
@@ -117,7 +118,10 @@ namespace fast_task {
                 }
                 if ((raw & detail::watch_closed_bit) != 0)
                     return false;
-                futex::wait_on_address(&state_->version, &detail::watch_check_changed, &seen_version_);
+                void* ud = (sizeof(uintptr_t) >= sizeof(uint64_t))
+                               ? reinterpret_cast<void*>(static_cast<uintptr_t>(seen_version_))
+                               : static_cast<void*>(&seen_version_);
+                futex::wait_on_address(&state_->version, &detail::watch_check_changed, ud);
             }
         }
 
@@ -133,7 +137,10 @@ namespace fast_task {
                 }
                 if ((raw & detail::watch_closed_bit) != 0)
                     return false;
-                bool wait_ok = futex::wait_on_address_until(&state_->version, &detail::watch_check_changed, time_point, &seen_version_);
+                void* ud = (sizeof(uintptr_t) >= sizeof(uint64_t))
+                               ? reinterpret_cast<void*>(static_cast<uintptr_t>(seen_version_))
+                               : static_cast<void*>(&seen_version_);
+                bool wait_ok = futex::wait_on_address_until(&state_->version, &detail::watch_check_changed, time_point, ud);
                 if (!wait_ok) {
                     uint64_t after = state_->version.load(std::memory_order_acquire) >> detail::watch_version_shift;
                     if (after != seen_version_) {
@@ -156,7 +163,10 @@ namespace fast_task {
             uint64_t raw = state_->version.load(std::memory_order_acquire);
             if ((raw & detail::watch_closed_bit) != 0 || (raw >> detail::watch_version_shift) != seen_version_)
                 return true;
-            return futex::enter_wait_on_address(t, &state_->version, &detail::watch_check_changed, state, &seen_version_) != futex::enter_result::parked;
+            void* ud = (sizeof(uintptr_t) >= sizeof(uint64_t))
+                           ? reinterpret_cast<void*>(static_cast<uintptr_t>(seen_version_))
+                           : static_cast<void*>(&seen_version_);
+            return futex::enter_wait_on_address(t, &state_->version, &detail::watch_check_changed, state, ud) != futex::enter_result::parked;
         }
 
         bool enter_changed_until(const task& t, enter_state& state, enter_state& timer_state, fast_task::time_point time_point) {
@@ -165,10 +175,12 @@ namespace fast_task {
             uint64_t raw = state_->version.load(std::memory_order_acquire);
             if ((raw & detail::watch_closed_bit) != 0 || (raw >> detail::watch_version_shift) != seen_version_)
                 return true;
-            return futex::enter_wait_on_address_until(t, &state_->version, &detail::watch_check_changed, state, timer_state, time_point, &seen_version_) != futex::enter_result::parked;
+            void* ud = (sizeof(uintptr_t) >= sizeof(uint64_t))
+                           ? reinterpret_cast<void*>(static_cast<uintptr_t>(seen_version_))
+                           : static_cast<void*>(&seen_version_);
+            return futex::enter_wait_on_address_until(t, &state_->version, &detail::watch_check_changed, state, timer_state, time_point, ud) != futex::enter_result::parked;
         }
 
-#if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)
     private:
         struct changed_policy {
             static constexpr bool timed = false;
@@ -207,7 +219,6 @@ namespace fast_task {
         [[nodiscard]] auto async_changed() {
             return detail::coro_enter_awaiter<changed_policy>(*this);
         }
-#endif
     };
 
     // 1-to-N latest-value broadcast channel.

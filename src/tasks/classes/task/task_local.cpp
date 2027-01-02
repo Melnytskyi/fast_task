@@ -331,9 +331,9 @@ namespace fast_task {
             }
         }
 
-        inline void set_in_obj(task_object* obj, uint64_t key_id, void* val, detail::task_local_dtor_fn dtor, bool is_inline) {
+        inline bool set_in_obj(task_object* obj, uint64_t key_id, void* val, detail::task_local_dtor_fn dtor, bool is_inline) {
             if (!obj || key_id == 0)
-                return;
+                return false;
             task_local_table* tbl = ensure_table(obj);
             uint8_t m = tbl->used_mask;
             while (m != 0) {
@@ -350,10 +350,19 @@ namespace fast_task {
                         tbl->inline_mask = static_cast<uint8_t>(tbl->inline_mask & ~(1u << i));
                     if (old_dtor)
                         old_dtor(old_val);
-                    return;
+                    return true;
                 }
             }
+            if (tbl->overflow && tbl->overflow->find(key_id, is_inline) != nullptr) {
+                tbl->overflow->set(key_id, val, dtor, is_inline);
+                return true;
+            }
+            if (tbl->overflow && tbl->overflow->find(key_id, !is_inline) != nullptr) {
+                tbl->overflow->set(key_id, val, dtor, is_inline);
+                return true;
+            }
             (void)insert_in_table(tbl, key_id, val, dtor, is_inline);
+            return true;
         }
 
         inline bool erase_in_obj(task_object* obj, uint64_t key_id) noexcept {
@@ -426,15 +435,16 @@ namespace fast_task {
             return lookup_in_obj(current_task_obj(), key_id, is_inline);
         }
 
-        void task_local_set(const task& t, uint64_t key_id, void* val, task_local_dtor_fn dtor, bool is_inline) {
+        bool task_local_set(const task& t, uint64_t key_id, void* val, task_local_dtor_fn dtor, bool is_inline) {
             if (!t)
-                return;
-            set_in_obj(&get_data(t), key_id, val, dtor, is_inline);
+                return false;
+            return set_in_obj(&get_data(t), key_id, val, dtor, is_inline);
         }
 
-        void task_local_set_current(uint64_t key_id, void* val, task_local_dtor_fn dtor, bool is_inline) {
+        bool task_local_set_current(uint64_t key_id, void* val, task_local_dtor_fn dtor, bool is_inline) {
             if (auto* obj = current_task_obj())
-                set_in_obj(obj, key_id, val, dtor, is_inline);
+                return set_in_obj(obj, key_id, val, dtor, is_inline);
+            return false;
         }
 
         void* task_local_get_or_emplace(const task& t, uint64_t key_id, bool is_inline,
@@ -465,6 +475,7 @@ namespace fast_task {
             auto* obj = current_task_obj();
             if (!obj || !node)
                 return false;
+            node->owner = obj;
             const uintptr_t raw = reinterpret_cast<uintptr_t>(obj->tls_slot.load(std::memory_order_relaxed));
             if (is_table(raw)) {
                 task_local_table* tbl = as_table(raw);
@@ -478,8 +489,13 @@ namespace fast_task {
         }
 
         void task_local_pop_scoped_current(task_local_scoped_node* node) noexcept {
-            auto* obj = current_task_obj();
-            if (!obj || !node)
+            if (!node)
+                return;
+            auto* obj = static_cast<task_object*>(node->owner);
+            node->owner = nullptr;
+            if (!obj)
+                obj = current_task_obj();
+            if (!obj)
                 return;
             const uintptr_t raw = reinterpret_cast<uintptr_t>(obj->tls_slot.load(std::memory_order_relaxed));
             task_local_scoped_node* cur = nullptr;

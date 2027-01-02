@@ -43,6 +43,11 @@ namespace fast_task {
         futex::check_result cv_never_ready(void*, void*) noexcept {
             return futex::check_result::park;
         }
+
+        futex::check_result cv_mark_and_park(void* addr, void*) noexcept {
+            reinterpret_cast<std::atomic_uint8_t*>(addr)->store(HAS_WAITERS, std::memory_order_release);
+            return futex::check_result::park;
+        }
     } // namespace
 
     bool condition_variable::unlock_mutex_cb(void* mut_, bool more_present, void*) noexcept {
@@ -177,7 +182,7 @@ namespace fast_task {
             futex::enter_wait_on_address(
                 task,
                 &address,
-                &cv_never_ready,
+                &cv_mark_and_park,
                 res->state
             );
         }
@@ -260,9 +265,8 @@ namespace fast_task {
 
     bool condition_variable::enter_wait_until(mutex& mut, const task& task, enter_state& st, enter_state& timer_state, fast_task::time_point time_point) {
         auto& td = get_data(task);
-        td.set_time_end(false);
-        if (fast_task::is_no_deadline(time_point) || fast_task::clock::now() >= time_point) {
-            td.set_time_end(true);
+        if (!fast_task::is_no_deadline(time_point) && fast_task::clock::now() >= time_point) {
+            td.mark_wait_timed_out();
             return true;
         }
         auto* ov = pool_new_medium<cv_relock_override>(&mut, nullptr);
@@ -271,25 +275,37 @@ namespace fast_task {
             ov->prev_override = expected;
         } while (!td.on_start_override.compare_exchange_weak(
             expected, ov, std::memory_order_acq_rel, std::memory_order_acquire));
-        const bool immediate = futex::enter_unlock_and_wait_until(
-            task,
-            &address,
-            &cv_mark_waiters,
-            &cv_never_ready,
-            &mut,
-            &unlock_mutex_cb,
-            &recheck_mutex_cb,
-            st,
-            timer_state,
-            time_point
-        ) != futex::enter_result::parked;
-        if (immediate) {
+        bool immediate = false;
+        try {
+            immediate = futex::enter_unlock_and_wait_until(
+                task,
+                &address,
+                &cv_mark_waiters,
+                &cv_never_ready,
+                &mut,
+                &unlock_mutex_cb,
+                &recheck_mutex_cb,
+                st,
+                timer_state,
+                time_point
+            ) != futex::enter_result::parked;
+        } catch (...) {
             to_start_override* cur_ov = ov;
             if (td.on_start_override.compare_exchange_strong(
                     cur_ov, ov->prev_override, std::memory_order_acq_rel, std::memory_order_acquire))
                 pool_delete_medium(ov);
-            // On CAS failure either on_destruct already deleted the chain (cur_ov == nullptr)
-            // or an outer override still links ov as its prev_override.
+            throw;
+        }
+        if (immediate) {
+            to_start_override* cur_ov = ov;
+            const bool removed = td.on_start_override.compare_exchange_strong(
+                cur_ov, ov->prev_override, std::memory_order_acq_rel, std::memory_order_acquire);
+            if (removed) {
+                pool_delete_medium(ov);
+                return mut.enter_wait(task, st);
+            }
+            // Outer override remains chained; mark relocking=true so cv_relock_override won't double-lock.
+            ov->relocking = true;
             return mut.enter_wait(task, st);
         }
         return false;

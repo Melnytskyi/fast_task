@@ -146,12 +146,12 @@ namespace fast_task::io::detail {
             complete_epoll_handle(st, h, res, 0);
         }
 
-        bool remove_waiter(io_request*& head, std::vector<io_request*>* extras, io_request* target, bool promote_first) noexcept {
+        bool remove_waiter(io_request*& head, std::deque<io_request*>* extras, io_request* target, bool promote_first) noexcept {
             if (head == target) {
                 head = nullptr;
                 if (promote_first && extras && !extras->empty()) {
                     head = extras->front();
-                    extras->erase(extras->begin());
+                    extras->pop_front();
                 }
                 return true;
             }
@@ -386,7 +386,7 @@ namespace fast_task::io::detail {
                         slot->read_handle = nullptr;
                         if (slot->extras && !slot->extras->reads.empty()) {
                             slot->read_handle = slot->extras->reads.front();
-                            slot->extras->reads.erase(slot->extras->reads.begin());
+                            slot->extras->reads.pop_front();
                         }
                         stack_done[stack_count++] = {rh, res};
                     }
@@ -400,7 +400,7 @@ namespace fast_task::io::detail {
                         slot->write_handle = nullptr;
                         if (slot->extras && !slot->extras->writes.empty()) {
                             slot->write_handle = slot->extras->writes.front();
-                            slot->extras->writes.erase(slot->extras->writes.begin());
+                            slot->extras->writes.pop_front();
                         }
                         stack_done[stack_count++] = {wh, res};
                     }
@@ -413,7 +413,7 @@ namespace fast_task::io::detail {
                     if (slot->extras && !slot->extras->polls.empty()) {
                         slot->poll_handle = slot->extras->polls.front();
                         slot->poll_events = poll_mask_to_epoll(linux_io_access::data(slot->poll_handle).mask);
-                        slot->extras->polls.erase(slot->extras->polls.begin());
+                        slot->extras->polls.pop_front();
                     }
                     const int32_t poll_res = linux_io_access::cancel_requested(ph).load(std::memory_order_acquire)
                                                  ? -ECANCELED
@@ -671,13 +671,6 @@ namespace fast_task::io::detail {
                     linux_io_access::clear_in_flight(handle);
                     throw;
                 }
-                if (bulk_mode) {
-                    out_need_notify = true;
-                } else if (allow_spawn) {
-                    fast_task::util::driver_notify_io_submission();
-                } else {
-                    fast_task::util::driver_notify_io_submission_no_spawn();
-                }
                 return true;
             }
 
@@ -708,10 +701,11 @@ namespace fast_task::io::detail {
         epoll_reactor_state::epoll_reactor_state(const epoll_options& opts)
             : fds(opts.fast_fd_table_limit >= 64 ? opts.fast_fd_table_limit : 4096),
               file_pool(get_global_blocking_pool()),
-              event_buf(std::clamp<uint16_t>(opts.max_events_per_wait, 8, 512)),
               max_events_per_wait(std::clamp<uint16_t>(opts.max_events_per_wait, 8, 512)),
               submit_one_fn(opts.file_inline_on_worker ? &epoll_submit_one<true> : &epoll_submit_one<false>),
               poll_fn(max_events_per_wait <= 64 ? &epoll_poll_impl<true> : &epoll_poll_impl<false>) {
+            if (max_events_per_wait > 64)
+                event_buf.resize(max_events_per_wait);
             file_pool.configure(
                 blocking_pool_lane_config{opts.file_pool_threads, opts.max_fast_queue},
                 blocking_pool_lane_config{opts.slow_pool_threads, opts.max_slow_queue}

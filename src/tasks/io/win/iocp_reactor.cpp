@@ -329,8 +329,7 @@ namespace fast_task::io {
     }
 
     void on_win_op_started() noexcept {
-        const uint64_t prev = glob.io.active_ops.load(std::memory_order_relaxed);
-        detail::on_io_op_started();
+        const uint64_t prev = glob.io.active_ops.fetch_add(1, std::memory_order_acq_rel);
         if (prev == 0 && !detail::io_is_dedicated_polling())
             fast_task::util::driver_notify_io_submission();
     }

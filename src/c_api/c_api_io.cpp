@@ -8,6 +8,12 @@
 
 using namespace fast_task::c_api_detail;
 
+static_assert(static_cast<int>(FT_IO_ERR_NONE) == static_cast<int>(fast_task::io_error::none));
+static_assert(static_cast<int>(FT_IO_ERR_EOF) == static_cast<int>(fast_task::io_error::eof));
+static_assert(static_cast<int>(FT_IO_ERR_CANCELED) == static_cast<int>(fast_task::io_error::canceled));
+static_assert(static_cast<int>(FT_IO_ERR_HOST_NOT_FOUND) == static_cast<int>(fast_task::io_error::host_not_found));
+static_assert(static_cast<int>(FT_IO_ERR_UNKNOWN) == static_cast<int>(fast_task::io_error::unknown));
+
 extern "C" {
 
 /* File I/O */
@@ -110,6 +116,10 @@ ft_status_t ft_file_append(ft_file_t* file, const uint8_t* data, uint32_t size) 
     if (!file || (!data && size > 0)) return FT_STATUS_INVALID_ARGUMENT;
     FT_TRY_STATUS(file->value.append(data, size));
 }
+const char* ft_io_error_string(ft_io_error_t err) {
+    return fast_task::to_string(static_cast<fast_task::io_error>(err));
+}
+
 bool ft_file_seek_pos(ft_file_t* file, int64_t offset, ft_file_pointer_offset_t whence, ft_file_pointer_t ptr) {
     const int raw_whence = static_cast<int>(whence);
     const int raw_ptr = static_cast<int>(ptr);
@@ -117,16 +127,42 @@ bool ft_file_seek_pos(ft_file_t* file, int64_t offset, ft_file_pointer_offset_t 
         raw_whence < static_cast<int>(FT_FILE_OFFSET_BEGIN) || raw_whence > static_cast<int>(FT_FILE_OFFSET_END) ||
         raw_ptr < static_cast<int>(FT_FILE_PTR_READ) || raw_ptr > static_cast<int>(FT_FILE_PTR_WRITE))
         return false;
-    return file->value.seek_pos(offset, static_cast<fast_task::file::pointer_offset>(raw_whence), static_cast<fast_task::file::pointer>(raw_ptr));
+    try {
+        return file->value.seek_pos(offset, static_cast<fast_task::file::pointer_offset>(raw_whence), static_cast<fast_task::file::pointer>(raw_ptr));
+    } catch (...) {
+        (void)translate_exception();
+        return false;
+    }
 }
 int64_t ft_file_tell_pos(ft_file_t* file, ft_file_pointer_t ptr) {
     const int raw_ptr = static_cast<int>(ptr);
     if (!file || raw_ptr < static_cast<int>(FT_FILE_PTR_READ) || raw_ptr > static_cast<int>(FT_FILE_PTR_WRITE))
         return -1;
-    return file->value.tell_pos(static_cast<fast_task::file::pointer>(raw_ptr));
+    try {
+        return file->value.tell_pos(static_cast<fast_task::file::pointer>(raw_ptr));
+    } catch (...) {
+        (void)translate_exception();
+        return -1;
+    }
 }
-bool ft_file_flush(ft_file_t* file) { return file && file->value.flush(); }
-int64_t ft_file_size(ft_file_t* file) { return file ? file->value.size() : -1; }
+bool ft_file_flush(ft_file_t* file) {
+    if (!file) return false;
+    try {
+        return file->value.flush();
+    } catch (...) {
+        (void)translate_exception();
+        return false;
+    }
+}
+int64_t ft_file_size(ft_file_t* file) {
+    if (!file) return -1;
+    try {
+        return file->value.size();
+    } catch (...) {
+        (void)translate_exception();
+        return -1;
+    }
+}
 size_t ft_file_get_path(const ft_file_t* file, char* buf, size_t buf_size) {
     if (!file) return 0;
     try {
@@ -159,7 +195,7 @@ ft_file_io_op_t* ft_file_make_read(ft_file_t* file, uint32_t size, bool is_fixed
     }
 }
 ft_file_io_op_t* ft_file_make_write(ft_file_t* file, const uint8_t* data, uint32_t size, bool is_append, bool has_offset, uint64_t offset, ft_status_t* out_status) {
-    if (!file) { if (out_status) *out_status = FT_STATUS_INVALID_ARGUMENT; return nullptr; }
+    if (!file || (!data && size > 0)) { if (out_status) *out_status = FT_STATUS_INVALID_ARGUMENT; return nullptr; }
     try {
         auto* op = new ft_file_io_op{};
         op->is_read = false;
@@ -179,17 +215,28 @@ bool ft_file_io_op_is_done(const ft_file_io_op_t* op) {
     if (!op) return true;
     return op->is_read ? op->read_op->is_done() : op->write_op->is_done();
 }
-bool ft_file_io_op_get_error(ft_file_io_op_t* op, ft_file_io_error_t* out_err) {
+bool ft_file_io_op_get_error(ft_file_io_op_t* op, ft_io_error_t* out_err) {
     if (!op) return false;
     auto err = op->is_read ? op->read_op->get_error() : op->write_op->get_error();
     if (!err.has_value()) return false;
-    if (out_err) *out_err = static_cast<ft_file_io_error_t>(*err);
+    if (out_err) *out_err = static_cast<ft_io_error_t>(*err);
     return true;
 }
 ft_status_t ft_file_io_op_get_read(ft_file_io_op_t* op, uint8_t* dst, size_t dst_cap, size_t* out_len) {
     if (!op || !op->is_read || (!dst && dst_cap > 0)) return FT_STATUS_INVALID_ARGUMENT;
     ft_status_t ret = FT_STATUS_OK;
     ft_status_t st = ft_try_status([&]() {
+        // Peek before consuming so BUFFER_TOO_SMALL / dst==NULL queries allow retrying.
+        if (op->read_op->is_done()) {
+            if (auto peek = op->read_op->try_get(); peek.has_value()) {
+                if (out_len) *out_len = peek->size();
+                if (!dst || dst_cap < peek->size()) {
+                    set_last_error("Destination buffer smaller than read result");
+                    ret = FT_STATUS_BUFFER_TOO_SMALL;
+                    return;
+                }
+            }
+        }
         auto data = op->read_op->get();
         if (out_len) *out_len = data.size();
         if (dst && dst_cap > 0) {
@@ -261,8 +308,8 @@ void ft_udp_configuration_init(ft_udp_configuration_t* cfg) {
 ft_tcp_error_t ft_net_state_get_error(const ft_net_state_t* state) {
     return state ? static_cast<ft_tcp_error_t>(as_cpp_net(state)->get_error()) : FT_TCP_ERR_NONE;
 }
-int ft_net_state_get_error_code(const ft_net_state_t* state) {
-    return state ? as_cpp_net(state)->get_error_code().value() : 0;
+ft_io_error_t ft_net_state_get_error_code(const ft_net_state_t* state) {
+    return state ? static_cast<ft_io_error_t>(as_cpp_net(state)->get_io_error()) : FT_IO_ERR_NONE;
 }
 
 ft_net_address_t* ft_net_address_any(uint16_t port) {
@@ -363,18 +410,18 @@ ft_tcp_socket_t* ft_tcp_socket_connect(const ft_net_address_t* addr, const ft_tc
     return ft_try_create(out_status, [&]() -> ft_tcp_socket_t* {
         auto sock = fast_task::net::tcp_socket::connect(fast_task::as_expected, addr->value, to_cpp_tcp_cfg(config));
         if (!sock.has_value()) {
-            set_last_error(sock.error().message().c_str());
+            set_last_error(fast_task::to_string(sock.error()));
             return nullptr;
         }
         return new ft_tcp_socket{std::move(*sock)};
     });
 }
 ft_tcp_socket_t* ft_tcp_socket_connect_fast(const ft_net_address_t* addr, uint8_t* data, int32_t* in_out_size, const ft_tcp_configuration_t* config, ft_status_t* out_status) {
-    if (!addr || !in_out_size) { set_last_error("Invalid argument to ft_tcp_socket_connect_fast"); if (out_status) *out_status = FT_STATUS_INVALID_ARGUMENT; return nullptr; }
+    if (!addr || !in_out_size || *in_out_size < 0 || (!data && *in_out_size > 0)) { set_last_error("Invalid argument to ft_tcp_socket_connect_fast"); if (out_status) *out_status = FT_STATUS_INVALID_ARGUMENT; return nullptr; }
     return ft_try_create(out_status, [&]() -> ft_tcp_socket_t* {
         auto sock = fast_task::net::tcp_socket::connect(fast_task::as_expected, addr->value, data, *in_out_size, to_cpp_tcp_cfg(config));
         if (!sock.has_value()) {
-            set_last_error(sock.error().message().c_str());
+            set_last_error(fast_task::to_string(sock.error()));
             return nullptr;
         }
         return new ft_tcp_socket{std::move(*sock)};
@@ -508,7 +555,7 @@ ft_tcp_listener_t* ft_tcp_listener_bind(const ft_net_address_t* addr, const ft_t
     return ft_try_create(out_status, [&]() -> ft_tcp_listener_t* {
         auto l = fast_task::net::tcp_listener::bind(fast_task::as_expected, addr->value, to_cpp_tcp_cfg(config));
         if (!l.has_value()) {
-            set_last_error(l.error().message().c_str());
+            set_last_error(fast_task::to_string(l.error()));
             return nullptr;
         }
         return new ft_tcp_listener{std::move(*l)};
@@ -520,7 +567,7 @@ ft_tcp_socket_t* ft_tcp_listener_accept(ft_tcp_listener_t* listener, ft_status_t
     return ft_try_create(out_status, [&]() -> ft_tcp_socket_t* {
         auto s = listener->value.accept(fast_task::as_expected);
         if (!s.has_value()) {
-            set_last_error(s.error().message().c_str());
+            set_last_error(fast_task::to_string(s.error()));
             return nullptr;
         }
         return new ft_tcp_socket{std::move(*s)};
@@ -556,7 +603,7 @@ ft_udp_socket_t* ft_udp_socket_bind(const ft_net_address_t* addr, const ft_udp_c
     return ft_try_create(out_status, [&]() -> ft_udp_socket_t* {
         auto u = fast_task::net::udp_socket::bind(fast_task::as_expected, addr->value, to_cpp_udp_cfg(config));
         if (!u.has_value()) {
-            set_last_error(u.error().message().c_str());
+            set_last_error(fast_task::to_string(u.error()));
             return nullptr;
         }
         return new ft_udp_socket{std::move(*u)};
@@ -594,14 +641,14 @@ ft_net_address_t* ft_udp_socket_local_address(ft_udp_socket_t* sock) {
     try { return new ft_net_address{sock->value.local_address()}; } catch (...) { return nullptr; }
 }
 ft_status_t ft_udp_socket_enter_recv(ft_udp_socket_t* sock, const ft_task_t* task, ft_net_state_t* state, uint32_t* out_bytes, uint8_t* buf, size_t len, ft_net_address_t* sender_out, bool* out_ready) {
-    if (!sock || !task || !state || !out_bytes || !sender_out) return FT_STATUS_INVALID_ARGUMENT;
+    if (!sock || !task || !state || !out_bytes || !sender_out || (!buf && len > 0)) return FT_STATUS_INVALID_ARGUMENT;
     return ft_try_status([&]() {
         bool r = sock->value.enter_recv(task->value, *as_cpp_net(state), *out_bytes, std::span<uint8_t>(buf, len), sender_out->value);
         if (out_ready) *out_ready = r;
     });
 }
 ft_status_t ft_udp_socket_enter_send(ft_udp_socket_t* sock, const ft_task_t* task, ft_net_state_t* state, uint32_t* out_bytes, const uint8_t* buf, size_t len, const ft_net_address_t* to, bool* out_ready) {
-    if (!sock || !task || !state || !out_bytes || !to) return FT_STATUS_INVALID_ARGUMENT;
+    if (!sock || !task || !state || !out_bytes || !to || (!buf && len > 0)) return FT_STATUS_INVALID_ARGUMENT;
     return ft_try_status([&]() {
         bool r = sock->value.enter_send(task->value, *as_cpp_net(state), *out_bytes, std::span<const uint8_t>(buf, len), to->value);
         if (out_ready) *out_ready = r;
@@ -613,7 +660,7 @@ ft_udp_peer_t* ft_udp_peer_connect(const ft_net_address_t* addr, const ft_udp_co
     return ft_try_create(out_status, [&]() -> ft_udp_peer_t* {
         auto u = fast_task::net::udp_peer::connect(fast_task::as_expected, addr->value, to_cpp_udp_cfg(config));
         if (!u.has_value()) {
-            set_last_error(u.error().message().c_str());
+            set_last_error(fast_task::to_string(u.error()));
             return nullptr;
         }
         return new ft_udp_peer{std::move(*u)};

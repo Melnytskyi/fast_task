@@ -7,41 +7,40 @@
 #ifndef _WIN32
 
 #include "udp_linux_internal.hpp"
+#include "../../io_error_internal.hpp"
 
 namespace fast_task::net {
     udp_peer::udp_peer() = default;
-    udp_peer::udp_peer(udp_peer&&) = default;
-    udp_peer& udp_peer::operator=(udp_peer&&) = default;
+    udp_peer::udp_peer(udp_peer&&) noexcept = default;
+    udp_peer& udp_peer::operator=(udp_peer&&) noexcept = default;
     udp_peer::~udp_peer() = default;
 
     udp_peer udp_peer::connect(const address& ip_port, const udp_configuration& config) {
         auto res = connect(as_expected, ip_port, config);
         if (!res)
-            throw std::system_error(res.error());
+            throw io_exception(res.error());
         return std::move(*res);
     }
 
-#if __cplusplus >= 202002
-    polyfill::expected<udp_peer, std::error_code> udp_peer::connect(as_expected_t, const address& ip_port, const udp_configuration& config) {
+    polyfill::expected<udp_peer, io_error> udp_peer::connect(as_expected_t, const address& ip_port, const udp_configuration& config) {
         const bool use_ipv6 = ipv6_supported();
         if (!use_ipv6 && !config.allow_ip4)
-            return polyfill::unexpected(std::error_code(EAFNOSUPPORT, std::system_category()));
+            return polyfill::unexpected(io_error::address_family_not_supported);
         sockaddr_storage peer_addr{};
         socklen_t peer_len = 0;
         if (!copy_sockaddr_for_socket(ip_port, use_ipv6, peer_addr, peer_len))
-            return polyfill::unexpected(std::error_code(EAFNOSUPPORT, std::system_category()));
+            return polyfill::unexpected(io_error::address_family_not_supported);
         int sock = create_posix_socket(use_ipv6 ? AF_INET6 : AF_INET, SOCK_DGRAM, IPPROTO_UDP);
         if (sock == -1)
-            return polyfill::unexpected(std::error_code(errno, std::system_category()));
+            return polyfill::unexpected(fast_task::detail::io_error_from_errno(errno));
         udp_peer p;
         p.handle = std::make_unique<udp_handle>(sock, use_ipv6);
         if (!p.handle->set_configuration(config))
-            return polyfill::unexpected(std::error_code(errno, std::system_category()));
+            return polyfill::unexpected(fast_task::detail::io_error_from_errno(errno));
         if (::connect(sock, reinterpret_cast<const sockaddr*>(&peer_addr), peer_len) == -1)
-            return polyfill::unexpected(std::error_code(errno, std::system_category()));
+            return polyfill::unexpected(fast_task::detail::io_error_from_errno(errno));
         return p;
     }
-#endif
 
     address udp_peer::local_address() {
         if (!handle)

@@ -39,7 +39,7 @@ namespace fast_task {
                 auto h_promise = std::coroutine_handle<promise_type>::from_promise(*this);
                 std::coroutine_handle<> h_frame = h_promise;
 
-                static task_vtable vt = {
+                static constexpr task_vtable vt = {
                     nullptr,
                     nullptr,
                     [](void* handle_addr) {
@@ -56,8 +56,7 @@ namespace fast_task {
                         task_object_guard guard{p};
                         h.resume();
                     },
-                    nullptr,
-                    [](void* handle_addr) {
+                    [](void* handle_addr) noexcept {
                         std::coroutine_handle<>::from_address(handle_addr).destroy();
                     },
                     false
@@ -108,6 +107,8 @@ namespace fast_task {
                         fast_task::task producer_sig;
                         {
                             fast_task::lock_guard guard(state->lock);
+                            if (state->consumer_closed)
+                                return false;
                             state->values.push(std::move(val));
 
                             if (state->consumer_signal) {
@@ -115,7 +116,7 @@ namespace fast_task {
                                 state->consumer_signal.reset();
                             }
 
-                            if (!state->consumer_closed && state->values.size() > 40) {
+                            if (state->values.size() > 40) {
                                 if (!state->producer_signal)
                                     state->producer_signal = fast_task::task::create(nullptr);
                                 producer_sig = state->producer_signal;
@@ -166,27 +167,40 @@ namespace fast_task {
 
         task_generator(std::shared_ptr<gen_state> s, task t) : state(std::move(s)), task_handle(std::move(t)) {}
 
-        ~task_generator() {
+        void close() noexcept {
             if (task_handle) {
                 task_handle.notify_cancel();
-                if (state) {
-                    fast_task::task producer_sig;
-                    {
-                        fast_task::lock_guard guard(state->lock);
-                        state->consumer_closed = true;
-                        if (state->producer_signal) {
-                            producer_sig = std::move(state->producer_signal);
-                            state->producer_signal.reset();
-                        }
+                task_handle.reset();
+            }
+            if (state) {
+                fast_task::task producer_sig;
+                {
+                    fast_task::lock_guard guard(state->lock);
+                    state->consumer_closed = true;
+                    if (state->producer_signal) {
+                        producer_sig = std::move(state->producer_signal);
+                        state->producer_signal.reset();
                     }
-                    if (producer_sig)
-                        producer_sig.end_dummy([](void*) {});
                 }
+                if (producer_sig)
+                    producer_sig.end_dummy([](void*) {});
+                state.reset();
             }
         }
 
+        ~task_generator() {
+            close();
+        }
+
         task_generator(task_generator&&) noexcept = default;
-        task_generator& operator=(task_generator&&) noexcept = default;
+        task_generator& operator=(task_generator&& other) noexcept {
+            if (this != &other) {
+                close();
+                state = std::move(other.state);
+                task_handle = std::move(other.task_handle);
+            }
+            return *this;
+        }
 
         task_generator(const task_generator&) = delete;
         task_generator& operator=(const task_generator&) = delete;

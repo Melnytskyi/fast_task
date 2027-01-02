@@ -46,7 +46,6 @@ namespace fast_task {
         uint32_t local_busy_seq = 0;
         uint64_t self_suspended_no_tasks_epoch = 0;
 
-        std::exception_ptr ex_ptr;
         task curr_task = nullptr;
         pcg32 rand;
         scheduler::worker_context_options options{};

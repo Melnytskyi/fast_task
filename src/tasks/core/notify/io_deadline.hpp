@@ -25,6 +25,7 @@ namespace fast_task {
         std::atomic<uint8_t> phase{0}; // 0=idle, 1=firing
         std::atomic<uint32_t> refs{2}; // 1=caller, 1=timer wheel
         std::atomic<bool> timed_out{false};
+        std::atomic<unsigned long> firing_tid{0};
 
         static io_deadline_node* already_expired_sentinel() noexcept {
             return reinterpret_cast<io_deadline_node*>(uintptr_t(1));

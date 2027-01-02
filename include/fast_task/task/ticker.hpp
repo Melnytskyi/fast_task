@@ -13,9 +13,7 @@
 #include <cstdint>
 #include <stdexcept>
 
-#if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)
     #include "../coroutine/core.hpp"
-#endif
 
 namespace fast_task {
     enum class missed_tick_policy : uint8_t {
@@ -92,7 +90,6 @@ namespace fast_task {
                 this_task::sleep_until(target);
         }
 
-#if FT_HAS_CXX20
     private:
         struct tick_awaiter {
             enter_state state{};
@@ -105,8 +102,8 @@ namespace fast_task {
             }
 
             template <class Promise>
-            bool await_suspend(std::coroutine_handle<Promise> h) {
-                (void)detail::await_task_for(h);
+                requires fast_task::detail::is_fast_task_promise_v<Promise>
+            bool await_suspend(std::coroutine_handle<Promise>) {
                 return !this_task::enter_sleep_until(state, target);
             }
 
@@ -117,7 +114,6 @@ namespace fast_task {
         [[nodiscard]] auto async_tick() {
             return tick_awaiter{{}, *this};
         }
-#endif
     };
 }
 

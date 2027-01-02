@@ -15,9 +15,7 @@
 #include <cstdint>
 #include <stdexcept>
 
-#if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)
     #include "../coroutine/core.hpp"
-#endif
 
 namespace fast_task {
     // Lock-free GCRA (Generic Cell Rate Algorithm) token bucket rate limiter.
@@ -117,7 +115,6 @@ namespace fast_task {
             return acquire_until(fast_task::deadline_after(dur), permits);
         }
 
-#if FT_HAS_CXX20
     private:
         struct acquire_awaiter {
             enter_state state{};
@@ -135,8 +132,8 @@ namespace fast_task {
             }
 
             template <class Promise>
-            bool await_suspend(std::coroutine_handle<Promise> h) {
-                (void)detail::await_task_for(h);
+                requires fast_task::detail::is_fast_task_promise_v<Promise>
+            bool await_suspend(std::coroutine_handle<Promise>) {
                 return !this_task::enter_sleep_until(state, deadline_);
             }
 
@@ -150,7 +147,6 @@ namespace fast_task {
         [[nodiscard]] auto async_acquire(uint32_t permits = 1) {
             return acquire_awaiter(*this, permits);
         }
-#endif
     };
 }
 

@@ -59,20 +59,16 @@ int main() {
         FT_CHECK(sum.load(std::memory_order_relaxed) == 15);
     }
 
-    /* 3) task::create with exception handler + await_multiple */
+    /* 3) task::create with user-side try/catch + rethrow_if_unwind */
     {
         std::atomic<bool> caught{false};
-        fast_task::task bad = fast_task::task::create(
-            [] { throw std::runtime_error("example failure"); },
-            [&caught](const std::exception_ptr& ex) {
-                try {
-                    if (ex)
-                        std::rethrow_exception(ex);
-                } catch (const std::runtime_error&) {
-                    caught.store(true, std::memory_order_release);
-                }
+        fast_task::task bad = fast_task::task::create([&caught] {
+            try {
+                throw std::runtime_error("example failure");
+            } catch (const std::runtime_error&) {
+                caught.store(true, std::memory_order_release);
             }
-        );
+        });
 
         std::atomic<int> ok_val{0};
         fast_task::task good = fast_task::task::create([&ok_val] {

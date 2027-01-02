@@ -184,12 +184,12 @@ namespace fast_task::native {
         bool operator>=(const id& other) const noexcept;
         explicit operator size_t() const noexcept;
 
-    public:
+    private:
         friend class thread;
         friend id this_thread::get_id() noexcept;
         friend struct std::hash<id>;
 
-        id(unsigned long id)
+        explicit id(unsigned long id) noexcept
             : _id(id) {}
 
         unsigned long _id = 0;

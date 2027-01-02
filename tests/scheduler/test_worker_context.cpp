@@ -207,12 +207,18 @@ TEST(WorkerContext, PollDrainedReturnsWhenQueueEmpties) {
 TEST(WorkerContext, NextUntilWakesOnTaskArrival) {
     joined_global context;
 
+    fast_task::manual_reset_event producer_started;
+    fast_task::manual_reset_event entering_wait;
     std::atomic<bool> ran{false};
     std::thread producer([&] {
+        producer_started.set();
+        ASSERT_TRUE(entering_wait.wait_for(std::chrono::seconds(2)));
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
         fast_task::task::create([&] { ran.store(true); }).start();
     });
 
+    ASSERT_TRUE(producer_started.wait_for(std::chrono::seconds(2)));
+    entering_wait.set();
     auto start = fast_task::clock::now();
     bool got = context->next_until(start + std::chrono::seconds(2));
     auto elapsed = fast_task::clock::now() - start;

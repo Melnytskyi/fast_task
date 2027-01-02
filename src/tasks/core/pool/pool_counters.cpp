@@ -14,6 +14,7 @@
 #include <tasks/core/pool/pool_ops_internal.hpp>
 #include <tasks/core/runtime/runtime.hpp>
 #include <tasks/io/io_reactor.hpp>
+#include <tasks/util/cpu_relax.hpp>
 
 namespace fast_task::pool_ops_detail {
     namespace {
@@ -100,8 +101,10 @@ namespace fast_task::pool_ops_detail {
                 constexpr uint32_t cap = (R == registry_kind::global_slots) ? FT_MAX_EXECUTORS : FT_BINDED_MAX_SLOTS;
                 for (;;) {
                     const uint64_t m1 = reg.membership_seq.load(std::memory_order_acquire);
-                    if ((m1 & 1u) != 0)
+                    if ((m1 & 1u) != 0) {
+                        cpu_relax();
                         continue;
+                    }
                     const uint32_t n = reg.active_count.load(std::memory_order_acquire);
                     for (uint32_t pos = 0; pos < n; ++pos) {
                         const uint32_t idx = reg.active_indices[pos].load(std::memory_order_acquire);
@@ -118,8 +121,10 @@ namespace fast_task::pool_ops_detail {
                 const auto& bank = executor_registry_of<R>(base);
                 for (;;) {
                     const uint64_t m1 = bank.membership_seq.load(std::memory_order_acquire);
-                    if ((m1 & 1u) != 0)
+                    if ((m1 & 1u) != 0) {
+                        cpu_relax();
                         continue;
+                    }
                     for (size_t w = 0; w < bank.word_count; ++w) {
                         uint64_t word = bank.occupied_words[w].load(std::memory_order_acquire);
                         while (word != 0) {
@@ -206,8 +211,10 @@ namespace fast_task::pool_ops_detail {
         void sample_exec(const worker_pool_storage& base, exec_snapshot& out) noexcept {
             for (;;) {
                 const uint64_t f1 = base.runtime.fold_seq.load(std::memory_order_acquire);
-                if ((f1 & 1u) != 0)
+                if ((f1 & 1u) != 0) {
+                    cpu_relax();
                     continue;
+                }
                 int64_t sum = base.runtime.retired_exec_delta.load(std::memory_order_acquire);
                 const int64_t retired = sum;
                 uint64_t ext_h = 0x517cc1b727220a95ULL;
@@ -249,8 +256,8 @@ namespace fast_task::pool_ops_detail {
 
             exec_snapshot s2;
             unsigned negative_stable_spins = 0;
-            constexpr unsigned max_negative_stable_spins = 64;
-            constexpr unsigned max_retries = 64;
+            constexpr unsigned max_negative_stable_spins = 4;
+            constexpr unsigned max_retries = 16;
             for (unsigned retries = 0; retries < max_retries; ++retries) {
                 std::atomic_thread_fence(std::memory_order_seq_cst);
                 sample_exec<R>(base, s2);
@@ -264,12 +271,12 @@ namespace fast_task::pool_ops_detail {
                             return static_cast<size_t>(s2.sum);
                         return (threshold == 0) ? 1 : 0;
                     }
-                    std::this_thread::yield();
+                    cpu_relax();
                 } else if (s2.sum > threshold && s2.sum >= 0) {
                     return static_cast<size_t>(s2.sum);
                 } else {
                     negative_stable_spins = 0;
-                    std::this_thread::yield();
+                    cpu_relax();
                 }
                 s1 = s2;
             }
@@ -290,8 +297,10 @@ namespace fast_task::pool_ops_detail {
         uint32_t counter_in_run_enabled(const worker_pool_storage& base) noexcept {
             for (;;) {
                 const uint64_t f1 = base.runtime.fold_seq.load(std::memory_order_acquire);
-                if ((f1 & 1u) != 0)
+                if ((f1 & 1u) != 0) {
+                    cpu_relax();
                     continue;
+                }
                 int64_t sum = base.runtime.retired_in_run.load(std::memory_order_acquire);
                 for (size_t i = 0; i < worker_pool_runtime::external_shard_count; ++i)
                     sum += base.runtime.external_shards[i].in_run_delta.load(std::memory_order_acquire);
@@ -313,8 +322,10 @@ namespace fast_task::pool_ops_detail {
         uint64_t counter_completed_enabled(const worker_pool_storage& base) noexcept {
             for (;;) {
                 const uint64_t f1 = base.runtime.fold_seq.load(std::memory_order_acquire);
-                if ((f1 & 1u) != 0)
+                if ((f1 & 1u) != 0) {
+                    cpu_relax();
                     continue;
+                }
                 uint64_t sum = base.runtime.retired_completed.load(std::memory_order_acquire);
                 for (size_t i = 0; i < worker_pool_runtime::external_shard_count; ++i)
                     sum += base.runtime.external_shards[i].completed.load(std::memory_order_acquire);
@@ -372,7 +383,7 @@ namespace fast_task::pool_ops_detail {
                 return false;
 
             unsigned negative_stable_spins = 0;
-            constexpr unsigned max_negative_stable_spins = 64;
+            constexpr unsigned max_negative_stable_spins = 4;
             for (unsigned retries = 0;;) {
                 if (++retries > max_retries)
                     return false;
@@ -398,12 +409,12 @@ namespace fast_task::pool_ops_detail {
                             break;
                         }
                     }
-                    std::this_thread::yield();
+                    cpu_relax();
                 } else if (s2.sum > target_sum) {
                     return false;
                 } else {
                     negative_stable_spins = 0;
-                    std::this_thread::yield();
+                    cpu_relax();
                 }
                 s1 = s2;
             }

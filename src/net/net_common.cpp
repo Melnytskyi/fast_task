@@ -14,15 +14,15 @@ namespace fast_task::net {
 
     namespace {
         void throw_if_net_error(const opaque_network_state& state) {
-            if (auto ec = state.get_error_code())
-                throw std::system_error(ec);
+            if (auto err = state.get_io_error(); err != io_error::none)
+                throw io_exception(err);
         }
 
-        polyfill::expected<tcp_socket, std::error_code> take_socket_result(std::optional<tcp_socket>& res, const opaque_network_state& state) {
-            if (auto ec = state.get_error_code())
-                return polyfill::unexpected(ec);
+        polyfill::expected<tcp_socket, io_error> take_socket_result(std::optional<tcp_socket>& res, const opaque_network_state& state) {
+            if (auto err = state.get_io_error(); err != io_error::none)
+                return polyfill::unexpected(err);
             if (!res)
-                return polyfill::unexpected(std::make_error_code(std::errc::io_error));
+                return polyfill::unexpected(io_error::unknown);
             return std::move(*res);
         }
     }
@@ -31,19 +31,18 @@ namespace fast_task::net {
     tcp_socket tcp_socket::connect(const address& ip_port, const tcp_configuration& config) {
         auto res = connect(as_expected, ip_port, config);
         if (!res)
-            throw std::system_error(res.error());
+            throw io_exception(res.error());
         return std::move(*res);
     }
 
     tcp_socket tcp_socket::connect(const address& ip_port, uint8_t* data, int32_t& size, const tcp_configuration& config) {
         auto res = connect(as_expected, ip_port, data, size, config);
         if (!res)
-            throw std::system_error(res.error());
+            throw io_exception(res.error());
         return std::move(*res);
     }
 
-#if __cplusplus >= 202002
-    polyfill::expected<tcp_socket, std::error_code> tcp_socket::connect(as_expected_t, const address& ip_port, const tcp_configuration& config) {
+    polyfill::expected<tcp_socket, io_error> tcp_socket::connect(as_expected_t, const address& ip_port, const tcp_configuration& config) {
         std::optional<tcp_socket> res;
         opaque_network_state state;
         wait_sync_net_op_shared([&](const task& t) {
@@ -52,7 +51,7 @@ namespace fast_task::net {
         return take_socket_result(res, state);
     }
 
-    polyfill::expected<tcp_socket, std::error_code> tcp_socket::connect(as_expected_t, const address& ip_port, uint8_t* data, int32_t& size, const tcp_configuration& config) {
+    polyfill::expected<tcp_socket, io_error> tcp_socket::connect(as_expected_t, const address& ip_port, uint8_t* data, int32_t& size, const tcp_configuration& config) {
         std::optional<tcp_socket> res;
         opaque_network_state state;
         wait_sync_net_op_shared([&](const task& t) {
@@ -60,7 +59,6 @@ namespace fast_task::net {
         });
         return take_socket_result(res, state);
     }
-#endif
 
     int32_t tcp_socket::recv(std::span<uint8_t> data) {
         opaque_network_state state;
@@ -162,12 +160,11 @@ namespace fast_task::net {
     tcp_socket tcp_listener::accept() {
         auto res = accept(as_expected);
         if (!res)
-            throw std::system_error(res.error());
+            throw io_exception(res.error());
         return std::move(*res);
     }
 
-#if __cplusplus >= 202002
-    polyfill::expected<tcp_socket, std::error_code> tcp_listener::accept(as_expected_t) {
+    polyfill::expected<tcp_socket, io_error> tcp_listener::accept(as_expected_t) {
         std::optional<tcp_socket> res;
         opaque_network_state state;
         wait_sync_net_op_shared([&](const task& t) {
@@ -175,7 +172,6 @@ namespace fast_task::net {
         });
         return take_socket_result(res, state);
     }
-#endif
 
     void tcp_listener::close() {
         opaque_network_state state;

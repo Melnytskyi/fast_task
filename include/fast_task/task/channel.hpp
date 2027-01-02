@@ -24,11 +24,9 @@
 #include <utility>
 #include <vector>
 
-#if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)
     #include "../coroutine/core.hpp"
     #include <concepts>
     #include <coroutine>
-#endif
 
 namespace fast_task {
     template <class T>

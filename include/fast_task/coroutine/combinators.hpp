@@ -243,9 +243,9 @@ namespace fast_task {
         using CoroT = std::decay_t<Coro>;
         using T = detail::combinator_raw_t<CoroT>;
         using Ret = std::conditional_t<std::is_void_v<T>, bool, std::optional<T>>;
-        const auto deadline = fast_task::deadline_after(duration);
 
-        auto wrapper = [](CoroT c, fast_task::time_point dl) -> task_coro<Ret> {
+        auto wrapper = [](CoroT c, std::chrono::duration<Rep, Period> dur) -> task_coro<Ret> {
+            const auto dl = fast_task::deadline_after(dur);
             auto done = std::make_shared<manual_reset_event>();
             task child = c.get_task();
             if (!child)
@@ -279,7 +279,7 @@ namespace fast_task {
                     co_return co_await std::move(c);
                 }
             } catch (const no_return_value&) {
-                if (child.is_cancellation_requested() || fast_task::is_no_deadline(dl) || fast_task::clock::now() >= dl) {
+                if (child.is_cancellation_requested() || (!fast_task::is_no_deadline(dl) && fast_task::clock::now() >= dl)) {
                     if constexpr (std::is_void_v<T>)
                         co_return false;
                     else
@@ -287,7 +287,7 @@ namespace fast_task {
                 }
                 throw;
             }
-        }(std::forward<Coro>(coro), deadline);
+        }(std::forward<Coro>(coro), duration);
         return wrapper;
     }
 }

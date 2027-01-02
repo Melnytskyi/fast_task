@@ -68,7 +68,7 @@ static const scale_point c_switch_pingpong_scales[] = {
     {"10M", 10'000'000},
 };
 
-static fast_task::task_vtable c_switch_transfer_vt{
+static constexpr fast_task::task_vtable c_switch_transfer_vt{
     nullptr,
     nullptr,
     [](void* ptr) {
@@ -93,7 +93,6 @@ static fast_task::task_vtable c_switch_transfer_vt{
         } else
             fast_task::this_task::the_coroutine_ended(fast_task::scheduler::current_context_task());
     },
-    nullptr,
     nullptr,
     false
 };

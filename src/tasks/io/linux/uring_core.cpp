@@ -284,12 +284,7 @@ namespace fast_task::io::detail {
         case operations::fast_connect:
             return (req.b.buf && req.b.len > 0) ? 2u : 1u;
         case operations::async_cancel:
-            if (req.cancel_target) {
-                const auto& target_req = linux_io_access::data(static_cast<const io_request*>(req.cancel_target));
-                if (target_req.opcode == operations::fast_connect && target_req.b.buf && target_req.b.len > 0)
-                    return 2u;
-            }
-            return 1u;
+            return (req.flags & 2) != 0 ? 2u : 1u;
         default:
             return 1u;
         }
@@ -551,7 +546,7 @@ namespace fast_task::io::detail {
             io_uring_sqe_set_data(sqes[0], h);
             break;
         case operations::send:
-            io_uring_prep_send(sqes[0], req.fd, req.b.buf, req.b.len, req.flags);
+            io_uring_prep_send(sqes[0], req.fd, req.b.buf, req.b.len, req.flags | MSG_NOSIGNAL);
             io_uring_sqe_set_data(sqes[0], h);
             break;
         case operations::close:
@@ -569,7 +564,7 @@ namespace fast_task::io::detail {
             io_uring_sqe_set_data(sqes[0], h);
             break;
         case operations::sendmsg:
-            io_uring_prep_sendmsg(sqes[0], req.fd, req.pMsg, req.flags);
+            io_uring_prep_sendmsg(sqes[0], req.fd, req.pMsg, req.flags | MSG_NOSIGNAL);
             io_uring_sqe_set_data(sqes[0], h);
             break;
         case operations::sendfile:

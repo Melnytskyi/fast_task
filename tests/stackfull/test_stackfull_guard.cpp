@@ -11,56 +11,67 @@
 class StackfullGuardTest : public SchedulerFixture {};
 
 // ---------------------------------------------------------------------------
-// Exception-callback tests (platform independent)
+// Unhandled exception handler tests (platform independent)
 // ---------------------------------------------------------------------------
 
-// Verify that a normal C++ exception thrown inside a task reaches the
-// on_exception callback with the correct type and message.
-TEST_F(StackfullGuardTest, ExceptionCallback_ReceivesCorrectException) {
-    std::atomic<bool> called{false};
-    std::string message;
+TEST_F(StackfullGuardTest, UnhandledExceptionHandler_ReceivesCorrectException) {
+    struct Capture {
+        std::atomic<bool> called{false};
+        std::string message;
+    };
+    static Capture* g_cap = nullptr;
+    Capture cap;
+    g_cap = &cap;
 
-    auto t = fast_task::task::create(
-        [] { throw std::runtime_error("guard_test"); },
-        [&](const std::exception_ptr& ep) {
-            called.store(true);
+    fast_task::set_unhandled_exception_handler(
+        [](std::exception_ptr ep, void*) noexcept {
+            g_cap->called.store(true);
             try {
                 std::rethrow_exception(ep);
             } catch (const std::runtime_error& e) {
-                message = e.what();
+                g_cap->message = e.what();
             }
         }
     );
+
+    auto t = fast_task::task::create([] { throw std::runtime_error("guard_test"); });
     fast_task::scheduler::start(t);
     t.await_task();
 
-    EXPECT_TRUE(called.load());
-    EXPECT_EQ(message, "guard_test");
+    fast_task::reset_unhandled_exception_handler();
+    g_cap = nullptr;
+
+    EXPECT_TRUE(cap.called.load());
+    EXPECT_EQ(cap.message, "guard_test");
 }
 
-// Verify that RAII destructors run for local objects when a normal exception
-// is thrown inside a task.
-TEST_F(StackfullGuardTest, ExceptionCallback_RaiiDestructorCalledOnException) {
+TEST_F(StackfullGuardTest, UnhandledExceptionHandler_RaiiDestructorCalledOnException) {
     struct DtorGuard {
         std::atomic<bool>& flag;
         ~DtorGuard() { flag.store(true, std::memory_order_release); }
     };
 
+    static std::atomic<bool>* g_handler = nullptr;
     std::atomic<bool> dtor_called{false};
     std::atomic<bool> handler_called{false};
+    g_handler = &handler_called;
 
-    auto t = fast_task::task::create(
-        [&] {
-            DtorGuard guard{dtor_called};
-            throw std::runtime_error("raii_test");
-        },
-        [&](const std::exception_ptr&) {
-            handler_called.store(true);
+    fast_task::set_unhandled_exception_handler(
+        [](std::exception_ptr, void*) noexcept {
+            g_handler->store(true);
         }
     );
+
+    auto t = fast_task::task::create([&] {
+        DtorGuard guard{dtor_called};
+        throw std::runtime_error("raii_test");
+    });
     fast_task::scheduler::start(t);
     t.await_task();
 
-    EXPECT_TRUE(handler_called.load()) << "Exception handler must be called";
+    fast_task::reset_unhandled_exception_handler();
+    g_handler = nullptr;
+
+    EXPECT_TRUE(handler_called.load()) << "Unhandled exception handler must be called";
     EXPECT_TRUE(dtor_called.load()) << "RAII destructor must run before handler";
 }

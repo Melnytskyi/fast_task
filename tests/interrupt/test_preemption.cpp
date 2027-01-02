@@ -76,7 +76,6 @@ TEST(PreemptionTest, CpuBoundTaskIsPreemptedOnSingleWorker) {
                     sink = sink + static_cast<uint64_t>(i);
             }
         },
-        nullptr,
         fast_task::task_priority::background
     );
 
@@ -84,7 +83,6 @@ TEST(PreemptionTest, CpuBoundTaskIsPreemptedOnSingleWorker) {
         [&] {
             other_ran.store(true, std::memory_order_release);
         },
-        nullptr,
         fast_task::task_priority::high
     );
 
@@ -143,7 +141,6 @@ TEST(PreemptionTest, InterruptUnsafeRegionDefersPreemption) {
                     sink = sink + static_cast<uint64_t>(i);
             }
         },
-        nullptr,
         fast_task::task_priority::background
     );
 
@@ -151,7 +148,6 @@ TEST(PreemptionTest, InterruptUnsafeRegionDefersPreemption) {
         [&] {
             other_ran.store(true, std::memory_order_release);
         },
-        nullptr,
         fast_task::task_priority::high
     );
 
@@ -202,7 +198,6 @@ TEST(PreemptionTest, SemiRealtimeTaskIsNotPreempted) {
                 sink = sink + 1;
             ran_during_rt.store(other_ran.load(std::memory_order_acquire), std::memory_order_release);
         },
-        nullptr,
         fast_task::task_priority::semi_realtime
     );
 
@@ -210,7 +205,6 @@ TEST(PreemptionTest, SemiRealtimeTaskIsNotPreempted) {
         [&] {
             other_ran.store(true, std::memory_order_release);
         },
-        nullptr,
         fast_task::task_priority::high
     );
 
@@ -252,7 +246,6 @@ TEST(PreemptionTest, CooperativeOnlyPolicyDisablesPreemption) {
                 sink = sink + 1;
             ran_during_spin.store(other_ran.load(std::memory_order_acquire), std::memory_order_release);
         },
-        nullptr,
         fast_task::task_priority::background
     );
 
@@ -260,7 +253,6 @@ TEST(PreemptionTest, CooperativeOnlyPolicyDisablesPreemption) {
         [&] {
             other_ran.store(true, std::memory_order_release);
         },
-        nullptr,
         fast_task::task_priority::high
     );
 
@@ -315,7 +307,6 @@ TEST(PreemptionTest, RegistersAndSimdPreservedAcrossPreemptionAndMigration) {
                 } while (!stop_compute.load(std::memory_order_acquire));
                 actual[i] = res;
             },
-            nullptr,
             fast_task::task_priority::background
         );
         pool.post(t);
@@ -478,14 +469,12 @@ TEST(PreemptionTest, PartB_GuardZonesBalancedAfterContendedFutexUnderPreemption)
                     sink = sink + static_cast<uint64_t>(i);
             }
         },
-        nullptr,
         fast_task::task_priority::background
     );
     auto other = fast_task::task::create(
         [&] {
             preempted_other_ran.store(true, std::memory_order_release);
         },
-        nullptr,
         fast_task::task_priority::high
     );
 
@@ -524,12 +513,10 @@ TEST(PreemptionTest, PreemptedExpiredTaskCancelsAtCooperativePointWithoutCrash) 
                 saw_cancellation.store(true, std::memory_order_release);
             completed.store(true, std::memory_order_release);
         },
-        nullptr,
         fast_task::task_priority::background
     );
     auto peer = fast_task::task::create(
         [] { fast_task::this_task::yield(); },
-        nullptr,
         fast_task::task_priority::high
     );
 
@@ -602,7 +589,6 @@ TEST(PreemptionTest, HighFrequencyDeepStackAndFloatingPointPreservation) {
                 }
                 actual[i] = acc;
             },
-            nullptr,
             fast_task::task_priority::background
         );
         pool.post(t);

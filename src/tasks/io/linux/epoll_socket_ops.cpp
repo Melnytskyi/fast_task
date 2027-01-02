@@ -174,7 +174,8 @@ namespace fast_task::io::detail {
                     len -= static_cast<uint32_t>(n);
                     total += static_cast<uint64_t>(n);
                 } else if (n == 0) {
-                    break;
+                    out_res = -EPIPE;
+                    return op_status::done;
                 } else {
                     const int err = errno;
                     if (err == EINTR)
@@ -364,7 +365,10 @@ namespace fast_task::io::detail {
             msg.msg_iov = req.vector.iovs;
             msg.msg_iovlen = req.vector.iovcnt;
             return exec_nonblock_io(fd, op_status::wait_read, out_res, [&] {
-                return ::recvmsg(fd, &msg, req.flags | MSG_DONTWAIT);
+                ssize_t n = ::recvmsg(fd, &msg, req.flags | MSG_DONTWAIT);
+                if (n < 0 && errno == ENOTSOCK)
+                    n = ::readv(fd, req.vector.iovs, static_cast<int>(req.vector.iovcnt));
+                return n;
             });
         }
 

@@ -240,7 +240,7 @@ static void tcp_client_enter_fn(void* ud) {
     ft_tcp_socket_t* sock = ft_tcp_socket_create_empty();
     FT_CHECK(sock != NULL);
 
-    ft_task_t* me = ft_task_create(NULL, NULL, NULL, NULL, FT_PRIORITY_NORMAL, false);
+    ft_task_t* me = ft_task_create(NULL, NULL, NULL, FT_PRIORITY_NORMAL, false);
     FT_CHECK(me != NULL);
     FT_CHECK(!ft_tcp_socket_has_value(sock));
     ft_task_release(me);
@@ -273,8 +273,12 @@ int main(void) {
     FT_CHECK(FAST_TASK_VERSION_STRING != NULL);
 
     atomic_int log_cnt = 0;
-    ft_set_log_callback(log_sink_fn, (void*)&log_cnt);
-    ft_reset_log_callback();
+    ft_log_sink_t sink = {0};
+    sink.callback = log_sink_fn;
+    sink.user_data = (void*)&log_cnt;
+    ft_log_sink_init(&sink);
+    ft_set_log_sink(&sink);
+    ft_reset_log_sink();
 
     int64_t now_ns = ft_clock_now_ns();
     int64_t sat_ns = ft_deadline_after_ns(INT64_MAX);
@@ -304,7 +308,7 @@ int main(void) {
     tc->delta = 42;
     tc->destroyed = &ctx_destroyed;
 
-    ft_task_t* t = ft_task_create(task_add_fn, tc, task_ctx_destroy, NULL, FT_PRIORITY_HIGH, false);
+    ft_task_t* t = ft_task_create(task_add_fn, tc, task_ctx_destroy, FT_PRIORITY_HIGH, false);
     FT_CHECK(t != NULL);
     FT_CHECK(ft_worker_pool_post(pool, t) == FT_STATUS_OK);
     FT_CHECK(ft_task_await(t) == FT_STATUS_OK);
@@ -321,7 +325,6 @@ int main(void) {
         .on_await = sbo_on_await,
         .on_cancel = sbo_on_cancel,
         .on_start = sbo_on_start,
-        .on_exception = NULL,
         .on_destruct = sbo_on_destruct,
         .heap_allocated = false
     };
@@ -356,7 +359,7 @@ int main(void) {
     struct sync_ctx sctx = {mtx, cv, sem, latch, bar, mre, are, &shared_val, &bar_steps};
     ft_task_t* wtasks[3];
     for (int i = 0; i < 3; ++i) {
-        wtasks[i] = ft_task_create(sync_worker_fn, &sctx, NULL, NULL, FT_PRIORITY_NORMAL, false);
+        wtasks[i] = ft_task_create(sync_worker_fn, &sctx, NULL, FT_PRIORITY_NORMAL, false);
         FT_CHECK(ft_worker_pool_post(pool, wtasks[i]) == FT_STATUS_OK);
     }
     ft_manual_reset_event_set(mre);
@@ -456,8 +459,8 @@ int main(void) {
     atomic_int srv_done = 0, cli_ok = 0;
     struct tcp_server_ctx srv_ctx = {listener, &srv_done};
     struct tcp_client_enter_ctx cli_ctx = {local_addr, &cli_ok};
-    ft_task_t* tsrv = ft_task_create(tcp_server_fn, &srv_ctx, NULL, NULL, FT_PRIORITY_HIGH, false);
-    ft_task_t* tcli = ft_task_create(tcp_client_enter_fn, &cli_ctx, NULL, NULL, FT_PRIORITY_HIGH, false);
+    ft_task_t* tsrv = ft_task_create(tcp_server_fn, &srv_ctx, NULL, FT_PRIORITY_HIGH, false);
+    ft_task_t* tcli = ft_task_create(tcp_client_enter_fn, &cli_ctx, NULL, FT_PRIORITY_HIGH, false);
     FT_CHECK(ft_worker_pool_post(pool, tsrv) == FT_STATUS_OK);
     FT_CHECK(ft_worker_pool_post(pool, tcli) == FT_STATUS_OK);
     FT_CHECK(ft_task_await(tsrv) == FT_STATUS_OK);
@@ -501,7 +504,7 @@ int main(void) {
     FT_CHECK(bad_ticker == NULL && bad_enum_st == FT_STATUS_INVALID_ARGUMENT);
 
     atomic_int cur_pool_ok = 0;
-    ft_task_t* cur_pool_t = ft_task_create(current_pool_check_fn, (void*)&cur_pool_ok, NULL, NULL, FT_PRIORITY_HIGH, false);
+    ft_task_t* cur_pool_t = ft_task_create(current_pool_check_fn, (void*)&cur_pool_ok, NULL, FT_PRIORITY_HIGH, false);
     FT_CHECK(cur_pool_t != NULL);
     FT_CHECK(ft_worker_pool_post(pool, cur_pool_t) == FT_STATUS_OK);
     FT_CHECK(ft_task_await(cur_pool_t) == FT_STATUS_OK);

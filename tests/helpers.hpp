@@ -89,10 +89,14 @@ public:
 template <class F>
 void run_task(F&& fn) {
     std::exception_ptr ex;
-    auto t = fast_task::task::run(
-        std::forward<F>(fn),
-        [&ex](const std::exception_ptr& e) { ex = e; }
-    );
+    auto t = fast_task::task::run([&]() {
+        try {
+            std::forward<F>(fn)();
+        } catch (...) {
+            fast_task::rethrow_if_unwind();
+            ex = std::current_exception();
+        }
+    });
     t.await_task();
     if (ex)
         std::rethrow_exception(ex);

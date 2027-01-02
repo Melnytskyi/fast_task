@@ -112,13 +112,13 @@ namespace fast_task {
     }
 
     bool recursive_mutex::enter_wait_until(const task& task, enter_state& state, enter_state& timer_state, fast_task::time_point time_point) {
-        get_data(task).set_time_end(false);
         size_t self_id = task.get_id();
         if ((mut.state.load(std::memory_order_relaxed) & ~native_thread_data) == self_id) {
             uint32_t count = recursive_count.load(std::memory_order_relaxed);
             if (count == UINT32_MAX)
                 throw std::logic_error("Recursive mutex overflow");
             recursive_count.store(count + 1, std::memory_order_relaxed);
+            get_data(task).mark_wait_ready();
             return true;
         }
         if (mut.enter_wait_until(task, state, timer_state, time_point)) {

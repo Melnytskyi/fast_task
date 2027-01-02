@@ -22,10 +22,12 @@ namespace fast_task::file {
         return -1;
     }
 
-    file_manager* file_manager::open(const std::filesystem::path& path, open_mode open, on_open_action action, share_mode share, file_flags flags, pointer_mode pmode, std::string* err_out) {
-        auto set_err = [&](std::string msg) -> file_manager* {
+    file_manager* file_manager::open(const std::filesystem::path& path, open_mode open, on_open_action action, share_mode share, file_flags flags, pointer_mode pmode, std::string* err_out, io_error* err_code_out) {
+        auto set_err = [&](std::string msg, io_error code) -> file_manager* {
             if (err_out)
                 *err_out = std::move(msg);
+            if (err_code_out)
+                *err_code_out = code;
             return nullptr;
         };
         std::unique_ptr<file_manager> ptr(new file_manager{});
@@ -69,7 +71,7 @@ namespace fast_task::file {
             wopen = GENERIC_READ | GENERIC_WRITE;
             break;
         default:
-            return set_err("Invalid open mode, expected read, write, read_write or append, but got " + std::to_string(static_cast<int>(open)));
+            return set_err("Invalid open mode, expected read, write, read_write or append, but got " + std::to_string(static_cast<int>(open)), io_error::invalid_argument);
         }
         DWORD creation_mode = 0;
         switch (action) {
@@ -89,29 +91,31 @@ namespace fast_task::file {
             creation_mode = TRUNCATE_EXISTING;
             break;
         default:
-            return set_err("Invalid open action, expected open, always_new, create_new, open_exists or truncate_exists, but got " + std::to_string(static_cast<int>(action)));
+            return set_err("Invalid open action, expected open, always_new, create_new, open_exists or truncate_exists, but got " + std::to_string(static_cast<int>(action)), io_error::invalid_argument);
         }
         ptr->_handle = CreateFileW(wpath.c_str(), wopen, wshare_mode, NULL, creation_mode, wflags, NULL);
         if (ptr->_handle == INVALID_HANDLE_VALUE) {
+            const DWORD last = GetLastError();
             ptr->_handle = nullptr;
-            switch (GetLastError()) {
+            const io_error code = fast_task::detail::io_error_from_win32(last);
+            switch (last) {
             case ERROR_FILE_NOT_FOUND:
-                return set_err("FileException, File not found");
+                return set_err("FileException, File not found", code);
             case ERROR_ACCESS_DENIED:
-                return set_err("FileException, Access denied");
+                return set_err("FileException, Access denied", code);
             case ERROR_FILE_EXISTS:
             case ERROR_ALREADY_EXISTS:
-                return set_err("FileException, File exists");
+                return set_err("FileException, File exists", code);
             case ERROR_FILE_INVALID:
-                return set_err("FileException, File invalid");
+                return set_err("FileException, File invalid", code);
             case ERROR_FILE_TOO_LARGE:
-                return set_err("FileException, File is too large");
+                return set_err("FileException, File is too large", code);
             case ERROR_INVALID_PARAMETER:
-                return set_err("FileException, Invalid parameter");
+                return set_err("FileException, Invalid parameter", code);
             case ERROR_SHARING_VIOLATION:
-                return set_err("FileException, Sharing violation");
+                return set_err("FileException, Sharing violation", code);
             default:
-                return set_err("FileException, Unknown error");
+                return set_err("FileException, Unknown error", code);
             }
         }
         (void)io::ensure_handle_registered(ptr->_handle, ptr.get(), ptr->iocp_epoch);

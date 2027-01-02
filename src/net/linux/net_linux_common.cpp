@@ -7,6 +7,7 @@
 #ifndef _WIN32
 
 #include "net_linux_common.hpp"
+#include "../../io_error_internal.hpp"
 
 #include <ares.h>
 #include <tasks/util/macro.hpp>
@@ -26,25 +27,6 @@ namespace fast_task::net {
             [&](const task& t) { return enter_fn(ctx, t); }
         );
     }
-
-    namespace {
-        class ares_error_category_impl final : public std::error_category {
-        public:
-            const char* name() const noexcept override {
-                return "c-ares";
-            }
-
-            std::string message(int ev) const override {
-                const char* msg = ares_strerror(ev);
-                return msg ? std::string(msg) : std::string("unknown c-ares error");
-            }
-        };
-
-        const std::error_category& ares_error_category() noexcept {
-            static const ares_error_category_impl cat;
-            return cat;
-        }
-    } // namespace
 
     tcp_error opaque_network_state::get_error() const noexcept {
         if (!destruct)
@@ -70,17 +52,17 @@ namespace fast_task::net {
         }
     }
 
-    std::error_code opaque_network_state::get_error_code() const noexcept {
+    io_error opaque_network_state::get_io_error() const noexcept {
         if (!destruct)
-            return {};
+            return io_error::none;
         const int err = (destruct == &detail::sync_net_state_noop_dtor)
                             ? std::launder(reinterpret_cast<const sync_net_header*>(data))->error
                             : std::launder(reinterpret_cast<const native_state*>(data))->error;
         if (err == 0)
-            return {};
+            return io_error::none;
         if ((err & ARES_ERR_BIT) != 0)
-            return std::error_code(err & ~ARES_ERR_BIT, ares_error_category());
-        return std::error_code(err, std::system_category());
+            return fast_task::detail::io_error_from_ares(err & ~ARES_ERR_BIT);
+        return fast_task::detail::io_error_from_errno(err);
     }
 
     namespace {

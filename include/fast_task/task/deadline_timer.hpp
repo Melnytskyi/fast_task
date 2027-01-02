@@ -10,10 +10,8 @@
 #include "fwd.hpp"
 #include <functional>
 
-#if FT_HAS_CXX20
     #include "../coroutine/core.hpp"
     #include "task.hpp"
-#endif
 
 namespace fast_task {
     class FT_API deadline_timer {
@@ -66,7 +64,6 @@ namespace fast_task {
             return expires_at(fast_task::deadline_after(duration));
         }
 
-#if FT_HAS_CXX20
     private:
         struct wait_awaiter {
             enter_state state;
@@ -95,7 +92,6 @@ namespace fast_task {
         [[nodiscard]] auto async_wait() {
             return wait_awaiter{{}, *this, {}, {}};
         }
-#endif
     };
 }
 #endif /* FAST_TASK_INCLUDE_TASK_DEADLINE_TIMER */

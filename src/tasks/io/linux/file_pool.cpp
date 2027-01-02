@@ -11,8 +11,9 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
-#include <system_error>
 #include <unistd.h>
+
+#include <fast_task/io_error.hpp>
 
 #include <tasks/io/io_reactor_ops.hpp>
 #include <tasks/io/linux/linux_state.hpp>
@@ -58,7 +59,9 @@ namespace fast_task::io::detail {
                     fc.next = nullptr;
                 }
 
-                const int32_t res = file_pool_execute_inline(base, h);
+                const int32_t res = (lane_id == blocking_lane::slow && fp.exec_slow_op)
+                                        ? fp.exec_slow_op(base, h)
+                                        : file_pool_execute_inline(base, h);
                 auto& req = linux_io_access::data(h);
                 req.file_comp.next = nullptr;
                 req.file_comp.res = res;
@@ -215,9 +218,9 @@ namespace fast_task::io::detail {
             while (lane.starting)
                 lane.cv.wait(lk);
             if (lane.stop)
-                throw std::system_error(ECANCELED, std::generic_category(), "blocking IO pool stopped");
+                throw io_exception(io_error::canceled, "blocking IO pool stopped");
             if (lane.max_queue > 0 && lane.queued_count >= lane.max_queue)
-                throw std::system_error(EAGAIN, std::generic_category(), "blocking IO pool queue full");
+                throw io_exception(io_error::would_block, "blocking IO pool queue full");
             if (!lane.started) {
                 const unsigned nthreads = default_threads_for_lane(lane_id, lane.max_threads);
                 lane.starting = true;
@@ -367,7 +370,8 @@ namespace fast_task::io::detail {
             lane.starting = false;
         }
         linux_io_backend* expected = &base;
-        (void)fp.bound_backend.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+        if (fp.bound_backend.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel))
+            fp.exec_slow_op = nullptr;
     }
 }
 

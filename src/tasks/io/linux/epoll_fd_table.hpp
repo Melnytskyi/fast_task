@@ -12,6 +12,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <sys/epoll.h>
@@ -23,9 +24,9 @@
 namespace fast_task::io::detail {
     struct FT_API_LOCAL fd_epoll_slot {
         struct extra_queues {
-            std::vector<io_request*> reads;
-            std::vector<io_request*> writes;
-            std::vector<io_request*> polls;
+            std::deque<io_request*> reads;
+            std::deque<io_request*> writes;
+            std::deque<io_request*> polls;
         };
 
         io_request* read_handle = nullptr;
@@ -61,9 +62,9 @@ namespace fast_task::io::detail {
         io_request* read_h = nullptr;
         io_request* write_h = nullptr;
         io_request* poll_h = nullptr;
-        std::vector<io_request*> extra_reads;
-        std::vector<io_request*> extra_writes;
-        std::vector<io_request*> extra_polls;
+        std::deque<io_request*> extra_reads;
+        std::deque<io_request*> extra_writes;
+        std::deque<io_request*> extra_polls;
     };
 
     inline void extract_slot_noexcept(fd_epoll_slot& slot, detached_fd_slots& out) noexcept {

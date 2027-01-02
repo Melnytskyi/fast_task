@@ -15,6 +15,7 @@
 #include <fast_task/native/spin_lock.hpp>
 #include <fast_task/shared.hpp>
 #include <fast_task/task.hpp>
+#include <tasks/util/cpu_relax.hpp>
 #include <tasks/util/macro.hpp>
 #include <tasks/util/pcg32.hpp>
 #include <tasks/util/work_stealing_deque.hpp>
@@ -173,23 +174,36 @@ namespace fast_task {
         }
 
         bool any_work() const noexcept {
-            const uint32_t n = active_count.load(std::memory_order_acquire);
-            for (uint32_t pos = 0; pos < n; ++pos) {
-                const uint32_t idx = active_indices[pos].load(std::memory_order_acquire);
-                if (idx >= MaxSlots)
+            for (;;) {
+                const uint32_t seq1 = membership_seq.load(std::memory_order_acquire);
+                if ((seq1 & 1u) != 0) {
+                    cpu_relax();
                     continue;
-                if (!maybe_nonempty(idx))
-                    continue;
-                if (entries[idx].deque.load(std::memory_order_acquire) == nullptr)
-                    continue;
-                entries[idx].lock.lock();
-                auto* deque = entries[idx].deque.load(std::memory_order_acquire);
-                const bool non_empty = deque != nullptr && deque->size() != 0;
-                entries[idx].lock.unlock();
-                if (non_empty)
+                }
+                const uint32_t n = active_count.load(std::memory_order_acquire);
+                bool found = false;
+                for (uint32_t pos = 0; pos < n; ++pos) {
+                    const uint32_t idx = active_indices[pos].load(std::memory_order_acquire);
+                    if (idx >= MaxSlots)
+                        continue;
+                    if (!maybe_nonempty(idx))
+                        continue;
+                    if (entries[idx].deque.load(std::memory_order_acquire) == nullptr)
+                        continue;
+                    entries[idx].lock.lock();
+                    auto* deque = entries[idx].deque.load(std::memory_order_acquire);
+                    const bool non_empty = deque != nullptr && deque->size() != 0;
+                    entries[idx].lock.unlock();
+                    if (non_empty) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (found)
                     return true;
+                if (membership_seq.load(std::memory_order_acquire) == seq1)
+                    return false;
             }
-            return false;
         }
 
         bool try_steal(work_stealing_deque<task_object*>* self, pcg32& rand, uint32_t* last_index, task_object*& out, uint8_t llc) noexcept {

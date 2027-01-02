@@ -108,10 +108,14 @@ namespace {
     template <class Fn>
     void run_on_pool(worker_pool& pool, Fn&& fn) {
         std::exception_ptr ex;
-        auto t = fast_task::task::create(
-            std::forward<Fn>(fn),
-            [&ex](const std::exception_ptr& e) { ex = e; }
-        );
+        auto t = fast_task::task::create([&]() {
+            try {
+                std::forward<Fn>(fn)();
+            } catch (...) {
+                fast_task::rethrow_if_unwind();
+                ex = std::current_exception();
+            }
+        });
         pool.post(t);
         t.await_task();
         if (ex)
@@ -857,7 +861,7 @@ TEST(IOFallbackT2, FileSafeAsyncReadFixedEofAndZeroByteOps) {
             co_return false;
 
         auto fixed_res = co_await fh.async_read_fixed(64).as_expected();
-        if (fixed_res.has_value() || fixed_res.error() != ff::io_errors::eof)
+        if (fixed_res.has_value() || fixed_res.error() != fast_task::io_error::eof)
             co_return false;
 
         if (!fh.seek_pos(0, ff::pointer_offset::begin))
@@ -896,8 +900,8 @@ TEST(IOFallbackT2, FileIoOperationCancelAndTimedWait) {
 
         auto werr = wop.get_error();
         if (werr.has_value() &&
-            *werr != ff::io_errors::no_error &&
-            *werr != ff::io_errors::operation_canceled) {
+            *werr != fast_task::io_error::none &&
+            *werr != fast_task::io_error::canceled) {
             co_return false;
         }
 

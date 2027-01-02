@@ -24,6 +24,8 @@ namespace fast_task {
 #ifdef _WIN32
         return _aligned_malloc(bytes == 0 ? 1 : bytes, alignment);
 #else
+        if (alignment < alignof(void*))
+            alignment = alignof(void*);
         if (bytes == 0)
             bytes = alignment;
         if (bytes > std::numeric_limits<std::size_t>::max() - (alignment - 1))

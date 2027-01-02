@@ -77,11 +77,7 @@ namespace fast_task {
     }
 
     void mutex::mark_has_wait() {
-        size_t expected = state.load(std::memory_order_relaxed);
-        while (true) {
-            if (state.compare_exchange_strong(expected, expected | HAS_WAITER, std::memory_order_acq_rel, std::memory_order_relaxed))
-                return;
-        }
+        state.fetch_or(HAS_WAITER, std::memory_order_acq_rel);
     }
 
     void mutex::set_unlocked(bool has_remaining) {
@@ -148,8 +144,8 @@ namespace fast_task {
             if (!futex::wait_on_address_until(&state, &mutex_enter_check_callback, time_point))
                 return false;
             expected = state.load(std::memory_order_acquire);
-            if ((expected & OWNER_MASK) == UNLOCKED)
-                if (state.compare_exchange_strong(expected, self_id | (expected & HAS_WAITER), std::memory_order_acquire, std::memory_order_relaxed))
+            while ((expected & OWNER_MASK) == UNLOCKED)
+                if (state.compare_exchange_weak(expected, self_id | (expected & HAS_WAITER), std::memory_order_acquire, std::memory_order_relaxed))
                     return true;
         }
     }
@@ -211,12 +207,13 @@ namespace fast_task {
     bool mutex::enter_wait_until(const task& task, enter_state& es, enter_state& timer_state, fast_task::time_point time_point) {
         interrupt_unsafe_region region;
         size_t self_id = task.get_id();
-        get_data(task).set_time_end(false);
 
         size_t expected = UNLOCKED;
         do {
-            if (state.compare_exchange_weak(expected, self_id | (expected & HAS_WAITER), std::memory_order_acquire, std::memory_order_relaxed))
+            if (state.compare_exchange_weak(expected, self_id | (expected & HAS_WAITER), std::memory_order_acquire, std::memory_order_relaxed)) {
+                get_data(task).mark_wait_ready();
                 return true;
+            }
         } while ((expected & OWNER_MASK) == UNLOCKED);
 
         if ((expected & OWNER_MASK) == self_id)
@@ -341,10 +338,11 @@ namespace fast_task {
     }
 
     bool slim_mutex::enter_wait_until(const task& task_obj, enter_state& es, enter_state& timer_state, fast_task::time_point time_point) {
-        get_data(task_obj).set_time_end(false);
         uint8_t expected = SLIM_UNLOCKED;
-        if (state.compare_exchange_strong(expected, SLIM_LOCKED, std::memory_order_acquire, std::memory_order_relaxed))
+        if (state.compare_exchange_strong(expected, SLIM_LOCKED, std::memory_order_acquire, std::memory_order_relaxed)) {
+            get_data(task_obj).mark_wait_ready();
             return true;
+        }
         return futex::enter_wait_on_address_lock_until(
             task_obj,
             &state,

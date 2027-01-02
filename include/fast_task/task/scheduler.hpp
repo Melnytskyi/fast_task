@@ -327,6 +327,16 @@ namespace fast_task {
                 all_native      = 0x7fu,
             };
 
+            constexpr capability operator|(capability a, capability b) noexcept {
+                return static_cast<capability>(static_cast<uint32_t>(a) | static_cast<uint32_t>(b));
+            }
+            constexpr capability operator&(capability a, capability b) noexcept {
+                return static_cast<capability>(static_cast<uint32_t>(a) & static_cast<uint32_t>(b));
+            }
+            constexpr capability operator~(capability a) noexcept {
+                return static_cast<capability>(~static_cast<uint32_t>(a));
+            }
+
             struct custom_request_handle;
 
             enum class custom_io_op : uint8_t {
@@ -509,15 +519,15 @@ namespace fast_task {
             // callback or while the runtime holds an active backend lease (returns reentrant).
             // All overloads are noexcept. Note that on worker pools with allow_driver_polling == false,
             // per-worker io_uring rings are also suppressed in favor of the shared fallback backend.
-            FT_API configure_result configure(const backend::io_uring& config) noexcept;
-            FT_API configure_result configure(const backend::epoll& config) noexcept;
-            FT_API configure_result configure(const backend::iocp& config) noexcept;
-            FT_API configure_result configure(const backend::kqueue& config) noexcept;
-            FT_API configure_result configure(const backend::posix_poll& config) noexcept;
-            FT_API configure_result configure(const backend::thread_pool& config) noexcept;
-            FT_API configure_result configure(const backend::custom& config) noexcept;
-            FT_API configure_result configure(const backend::automatic& config) noexcept;
-            FT_API configure_result configure(const backend::disabled& config) noexcept;
+            [[nodiscard]] FT_API configure_result configure(const backend::io_uring& config) noexcept;
+            [[nodiscard]] FT_API configure_result configure(const backend::epoll& config) noexcept;
+            [[nodiscard]] FT_API configure_result configure(const backend::iocp& config) noexcept;
+            [[nodiscard]] FT_API configure_result configure(const backend::kqueue& config) noexcept;
+            [[nodiscard]] FT_API configure_result configure(const backend::posix_poll& config) noexcept;
+            [[nodiscard]] FT_API configure_result configure(const backend::thread_pool& config) noexcept;
+            [[nodiscard]] FT_API configure_result configure(const backend::custom& config) noexcept;
+            [[nodiscard]] FT_API configure_result configure(const backend::automatic& config) noexcept;
+            [[nodiscard]] FT_API configure_result configure(const backend::disabled& config) noexcept;
             FT_API active_backend current_backend() noexcept;
         }
     }

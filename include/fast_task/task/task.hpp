@@ -30,11 +30,11 @@ namespace fast_task {
     struct task_object;
 
     struct FT_API task_vtable {
-        void (*on_await)(void*) = nullptr;
-        void (*on_cancel)(void*) = nullptr;
+        void (*on_await)(void*) noexcept = nullptr;
+        void (*on_cancel)(void*) noexcept = nullptr;
+        // Must not throw user exceptions (only internal forced_unwind may unwind stackful fibers).
         void (*on_start)(void*);
-        void (*on_exception)(void*, const std::exception_ptr&) = nullptr;
-        void (*on_destruct)(void*) = nullptr;
+        void (*on_destruct)(void*) noexcept = nullptr;
         bool heap_allocated = false;
     };
 
@@ -44,69 +44,43 @@ namespace fast_task {
         friend task_object& get_data(task* task);
         friend task_object& get_data(const task& task);
 
-        template <typename Func, typename ExHandle = std::nullptr_t>
-        struct task_state {
-            Func func;
-            ExHandle ex_handle;
-        };
-
-        template <typename State>
+        template <typename Func>
         struct sbo_guarded_state {
             union {
-                State state;
+                Func state;
             };
             bool constructed = false;
 
             sbo_guarded_state() noexcept {}
-            ~sbo_guarded_state() {
+            ~sbo_guarded_state() noexcept {
                 if (constructed)
-                    state.~State();
+                    state.~Func();
             }
 
-            template <typename Func, typename ExHandle>
-            void emplace(Func&& func, ExHandle&& ex_handle) {
-                new (&state) State{std::forward<Func>(func), std::forward<ExHandle>(ex_handle)};
+            template <typename F>
+            void emplace(F&& func) {
+                new (&state) Func(std::forward<F>(func));
                 constructed = true;
             }
         };
 
-        template <typename State>
+        template <typename Func>
         static void start_thunk(void* ptr) {
-            if constexpr (!std::is_same_v<decltype(State::func), std::nullptr_t>) {
-                static_cast<State*>(ptr)->func();
-            }
+            static_cast<Func*>(ptr)->operator()();
         }
 
-        template <typename State>
-        static void exception_thunk(void* ptr, const std::exception_ptr& ex) {
-            if constexpr (!std::is_same_v<decltype(State::ex_handle), std::nullptr_t>) {
-                static_cast<State*>(ptr)->ex_handle(ex);
-            }
-        }
-
-        template <typename State>
+        template <typename Func>
         static void guarded_start_thunk(void* ptr) {
-            auto& st = static_cast<sbo_guarded_state<State>*>(ptr)->state;
-            if constexpr (!std::is_same_v<decltype(State::func), std::nullptr_t>) {
-                st.func();
-            }
+            static_cast<sbo_guarded_state<Func>*>(ptr)->state();
         }
 
         template <typename State>
-        static void guarded_exception_thunk(void* ptr, const std::exception_ptr& ex) {
-            auto& st = static_cast<sbo_guarded_state<State>*>(ptr)->state;
-            if constexpr (!std::is_same_v<decltype(State::ex_handle), std::nullptr_t>) {
-                st.ex_handle(ex);
-            }
-        }
-
-        template <typename State>
-        static void sbo_destruct_thunk(void* ptr) {
+        static void sbo_destruct_thunk(void* ptr) noexcept {
             static_cast<State*>(ptr)->~State();
         }
 
         template <typename State>
-        static void heap_destruct_thunk(void* ptr) {
+        static void heap_destruct_thunk(void* ptr) noexcept {
             delete static_cast<State*>(ptr);
         }
 
@@ -202,19 +176,18 @@ namespace fast_task {
         bool enter_wait_until(const task&, enter_state&, enter_state&, fast_task::time_point) const;
         bool enter_cancel(const task&, enter_state&) const;
 
-        template <typename Func, typename ExHandle = std::nullptr_t>
-        static task run(Func&& func, ExHandle&& ex_handle = nullptr, task_priority priority = task_priority::high, bool is_on_scheduler = false) {
-            auto r = create(std::forward<Func>(func), std::forward<ExHandle>(ex_handle), priority, is_on_scheduler);
+        template <typename Func>
+        static task run(Func&& func, task_priority priority = task_priority::high, bool is_on_scheduler = false) {
+            auto r = create(std::forward<Func>(func), priority, is_on_scheduler);
             r.start();
             return r;
         }
 
-        template <typename Func, typename ExHandle = std::nullptr_t>
-        static task create(Func&& func, ExHandle&& ex_handle = nullptr, task_priority priority = task_priority::high, bool is_on_scheduler = false) {
+        template <typename Func>
+        static task create(Func&& func, task_priority priority = task_priority::high, bool is_on_scheduler = false) {
             task res;
             if constexpr (std::is_same_v<std::decay_t<Func>, std::nullptr_t>) {
-                static task_vtable empty_vtable{
-                    nullptr,
+                static constexpr task_vtable empty_vtable{
                     nullptr,
                     nullptr,
                     nullptr,
@@ -223,49 +196,44 @@ namespace fast_task {
                 };
                 res.init_pointer(nullptr, &empty_vtable, false, is_on_scheduler);
             } else {
-                using State = task_state<std::decay_t<Func>, std::decay_t<ExHandle>>;
-                constexpr bool nothrow_init =
-                    std::is_nothrow_constructible_v<std::decay_t<Func>, Func&&> &&
-                    std::is_nothrow_constructible_v<std::decay_t<ExHandle>, ExHandle&&>;
+                using State = std::decay_t<Func>;
+                constexpr bool nothrow_init = std::is_nothrow_constructible_v<State, Func&&>;
                 using SboState = std::conditional_t<nothrow_init, State, sbo_guarded_state<State>>;
                 constexpr bool use_sbo = sizeof(SboState) <= sbo_size &&
                                          alignof(SboState) <= alignof(std::max_align_t);
 
                 if constexpr (use_sbo) {
                     if constexpr (nothrow_init) {
-                        static task_vtable vtable{
+                        static constexpr task_vtable vtable{
                             nullptr,
                             nullptr,
                             start_thunk<State>,
-                            std::is_same_v<std::decay_t<ExHandle>, std::nullptr_t> ? nullptr : exception_thunk<State>,
                             sbo_destruct_thunk<State>,
                             false
                         };
                         void* storage = res.init_inplace(&vtable, false, is_on_scheduler);
-                        new (storage) State{std::forward<Func>(func), std::forward<ExHandle>(ex_handle)};
+                        new (storage) State(std::forward<Func>(func));
                     } else {
-                        static task_vtable vtable{
+                        static constexpr task_vtable vtable{
                             nullptr,
                             nullptr,
                             guarded_start_thunk<State>,
-                            std::is_same_v<std::decay_t<ExHandle>, std::nullptr_t> ? nullptr : guarded_exception_thunk<State>,
                             sbo_destruct_thunk<SboState>,
                             false
                         };
                         void* storage = res.init_inplace(&vtable, false, is_on_scheduler);
                         auto* guard = new (storage) SboState();
-                        guard->emplace(std::forward<Func>(func), std::forward<ExHandle>(ex_handle));
+                        guard->emplace(std::forward<Func>(func));
                     }
                 } else {
-                    static task_vtable vtable{
+                    static constexpr task_vtable vtable{
                         nullptr,
                         nullptr,
                         start_thunk<State>,
-                        std::is_same_v<std::decay_t<ExHandle>, std::nullptr_t> ? nullptr : exception_thunk<State>,
                         heap_destruct_thunk<State>,
                         false
                     };
-                    std::unique_ptr<State> ptr(new State{std::forward<Func>(func), std::forward<ExHandle>(ex_handle)});
+                    std::unique_ptr<State> ptr(new State(std::forward<Func>(func)));
                     res.init_pointer(ptr.get(), &vtable, false, is_on_scheduler);
                     ptr.release();
                 }
@@ -295,9 +263,14 @@ namespace fast_task {
 
     struct FT_API coro_resume_hook_token {
         void* handle = nullptr;
+        uint64_t id = 0;
     };
 
     FT_API coro_resume_hook_token install_coro_resume_hook(const task& t, bool (*fn)(void*), void* ctx);
     FT_API void uninstall_coro_resume_hook(const task& t, coro_resume_hook_token tok) noexcept;
+
+    namespace detail {
+        FT_API void mark_task_wait_ready(const task& t) noexcept;
+    }
 }
 #endif /* FAST_TASK_INCLUDE_TASK_TASK */

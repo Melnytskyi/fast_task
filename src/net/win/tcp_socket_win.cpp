@@ -10,8 +10,8 @@
 
 namespace fast_task::net {
     tcp_socket::tcp_socket() = default;
-    tcp_socket::tcp_socket(tcp_socket&&) = default;
-    tcp_socket& tcp_socket::operator=(tcp_socket&&) = default;
+    tcp_socket::tcp_socket(tcp_socket&&) noexcept = default;
+    tcp_socket& tcp_socket::operator=(tcp_socket&&) noexcept = default;
     tcp_socket::~tcp_socket() = default;
 
     template <class HandlePtr>

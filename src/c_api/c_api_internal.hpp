@@ -497,9 +497,8 @@ namespace fast_task::c_api_detail {
         void (*fn)(void*) = nullptr;
         void* user_data = nullptr;
         void (*destroy_user_data)(void*) = nullptr;
-        void (*on_exception)(void*, const char*) = nullptr;
 
-        ~c_callable_state() {
+        ~c_callable_state() noexcept {
             if (user_data && destroy_user_data)
                 destroy_user_data(user_data);
         }
@@ -507,19 +506,6 @@ namespace fast_task::c_api_detail {
         void run() {
             if (fn)
                 fn(user_data);
-        }
-
-        void handle_ex(const std::exception_ptr& ep) {
-            if (!on_exception)
-                return;
-            try {
-                if (ep)
-                    std::rethrow_exception(ep);
-            } catch (const std::exception& e) {
-                on_exception(user_data, e.what());
-            } catch (...) {
-                on_exception(user_data, "Unknown C++ exception");
-            }
         }
     };
 

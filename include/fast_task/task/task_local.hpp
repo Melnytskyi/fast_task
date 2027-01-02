@@ -28,14 +28,15 @@ namespace fast_task {
             uint64_t key_id = 0; // 0 = inactive (never pushed or popped)
             void* value = nullptr;
             task_local_scoped_node* prev = nullptr;
+            void* owner = nullptr;
         };
 
         FT_API uint64_t alloc_task_local_id() noexcept;
 
         FT_API void* task_local_get(const task& t, uint64_t key_id, bool is_inline) noexcept;
         FT_API void* task_local_get_current(uint64_t key_id, bool is_inline) noexcept;
-        FT_API void task_local_set(const task& t, uint64_t key_id, void* val, task_local_dtor_fn dtor, bool is_inline);
-        FT_API void task_local_set_current(uint64_t key_id, void* val, task_local_dtor_fn dtor, bool is_inline);
+        FT_API bool task_local_set(const task& t, uint64_t key_id, void* val, task_local_dtor_fn dtor, bool is_inline);
+        FT_API bool task_local_set_current(uint64_t key_id, void* val, task_local_dtor_fn dtor, bool is_inline);
         FT_API void* task_local_get_or_emplace(const task& t, uint64_t key_id, bool is_inline,
                                                void* init_ctx, task_local_raw_alloc_fn alloc_fn,
                                                task_local_raw_init_fn inline_init_fn,
@@ -104,11 +105,12 @@ namespace fast_task {
             if constexpr (store_inline) {
                 void* raw = nullptr;
                 std::memcpy(&raw, &value, sizeof(T));
-                detail::task_local_set_current(id_, raw, nullptr, true);
+                (void)detail::task_local_set_current(id_, raw, nullptr, true);
             } else {
                 T* ptr = new T(std::move(value));
                 try {
-                    detail::task_local_set_current(id_, ptr, &destroy_heap, false);
+                    if (!detail::task_local_set_current(id_, ptr, &destroy_heap, false))
+                        delete ptr;
                 } catch (...) {
                     delete ptr;
                     throw;
@@ -121,11 +123,12 @@ namespace fast_task {
             if constexpr (store_inline) {
                 void* raw = nullptr;
                 std::memcpy(&raw, &value, sizeof(T));
-                detail::task_local_set(t, id_, raw, nullptr, true);
+                (void)detail::task_local_set(t, id_, raw, nullptr, true);
             } else {
                 T* ptr = new T(std::move(value));
                 try {
-                    detail::task_local_set(t, id_, ptr, &destroy_heap, false);
+                    if (!detail::task_local_set(t, id_, ptr, &destroy_heap, false))
+                        delete ptr;
                 } catch (...) {
                     delete ptr;
                     throw;

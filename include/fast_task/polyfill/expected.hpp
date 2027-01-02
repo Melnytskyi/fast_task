@@ -1,5 +1,13 @@
 #ifndef FAST_TASK_INCLUDE_POLYFILL_EXPECTED
 #define FAST_TASK_INCLUDE_POLYFILL_EXPECTED
+#include <version>
+#if defined(__cpp_lib_expected) && __cpp_lib_expected >= 202202L
+#include <expected>
+namespace fast_task::polyfill {
+    using std::expected;
+    using std::unexpected;
+}
+#else
 #include <concepts>
 #include <stdexcept>
 #include <type_traits>
@@ -63,16 +71,44 @@ namespace fast_task::polyfill {
             return std::get<T>(m_var);
         }
 
-        constexpr T* operator->() & noexcept {
+        constexpr T* operator->() noexcept {
             return &std::get<T>(m_var);
         }
 
-        constexpr const T* operator->() const& noexcept {
+        constexpr const T* operator->() const noexcept {
             return &std::get<T>(m_var);
         }
 
         constexpr T&& operator*() && noexcept {
             return std::get<T>(std::move(m_var));
+        }
+
+        constexpr T& value() & {
+            if (!has_value())
+                throw std::runtime_error("fast_task::polyfill::expected has no value");
+            return std::get<T>(m_var);
+        }
+
+        constexpr const T& value() const& {
+            if (!has_value())
+                throw std::runtime_error("fast_task::polyfill::expected has no value");
+            return std::get<T>(m_var);
+        }
+
+        constexpr T&& value() && {
+            if (!has_value())
+                throw std::runtime_error("fast_task::polyfill::expected has no value");
+            return std::get<T>(std::move(m_var));
+        }
+
+        template <class U>
+        constexpr T value_or(U&& default_value) const& {
+            return has_value() ? **this : static_cast<T>(std::forward<U>(default_value));
+        }
+
+        template <class U>
+        constexpr T value_or(U&& default_value) && {
+            return has_value() ? std::move(**this) : static_cast<T>(std::forward<U>(default_value));
         }
 
         constexpr E& error() & noexcept {
@@ -107,6 +143,11 @@ namespace fast_task::polyfill {
             return has_value();
         }
 
+        constexpr void value() const {
+            if (!has_value())
+                throw std::runtime_error("fast_task::polyfill::expected has no value");
+        }
+
         constexpr E& error() & noexcept {
             return std::get<unexpected<E>>(m_var).error();
         }
@@ -121,5 +162,6 @@ namespace fast_task::polyfill {
     };
 
 } // namespace fast_task::polyfill
+#endif
 
 #endif /* FAST_TASK_INCLUDE_POLYFILL_EXPECTED */

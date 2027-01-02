@@ -40,8 +40,8 @@ namespace fast_task::file {
         std::atomic<uint8_t> write_eagain_streak{0};
         uint16_t uflags = 0;
 
-        bool try_nowait_read(uint64_t offset, char* buf, uint32_t size, bool required_full, uint32_t& out_bytes, io_errors& out_err) noexcept;
-        bool try_nowait_write(uint64_t offset, const char* buf, uint32_t size, uint32_t& out_bytes, io_errors& out_err) noexcept;
+        bool try_nowait_read(uint64_t offset, char* buf, uint32_t size, bool required_full, uint32_t& out_bytes, io_error& out_err) noexcept;
+        bool try_nowait_write(uint64_t offset, const char* buf, uint32_t size, uint32_t& out_bytes, io_error& out_err) noexcept;
         uint32_t run_blocking_native_read(uint64_t offset, uint8_t* data, uint32_t size, bool require_all);
         uint32_t run_blocking_native_write(uint64_t offset, const uint8_t* data, uint32_t size);
 #endif
@@ -66,7 +66,7 @@ namespace fast_task::file {
     public:
         file_manager() = default;
 
-        static file_manager* open(const std::filesystem::path& path, open_mode open, on_open_action action, share_mode share, file_flags flags, pointer_mode pmode, std::string* err_out = nullptr);
+        static file_manager* open(const std::filesystem::path& path, open_mode open, on_open_action action, share_mode share, file_flags flags, pointer_mode pmode, std::string* err_out = nullptr, io_error* err_code_out = nullptr);
         void close_and_release() noexcept;
 
         uint32_t read(uint8_t* data, uint32_t size, bool require_all);

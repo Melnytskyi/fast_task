@@ -99,6 +99,8 @@ namespace fast_task {
                     return;
                 if (!storage.explicitly_configured ||
                     (storage.config.initial_workers == 0 && storage.threads.min_limit() == 0)) {
+                    if (worker_pool_storage::has_total_host_waiters(storage.load_host_waiters(std::memory_order_acquire)))
+                        return;
                     if (auto* loc = get_loc(); loc && loc->owner_pool == &storage && !loc->is_task_thread)
                         return;
                 }

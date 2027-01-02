@@ -13,7 +13,6 @@
 #include "fast_task/net.hpp"
 #include "fast_task/task.hpp"
 
-#if FT_HAS_CXX20
-    #include "fast_task/coroutine.hpp"
-#endif
+#include "fast_task/coroutine.hpp"
+#include "fast_task/io_error.hpp"
 #endif /* INCLUDE_FAST_TASK */

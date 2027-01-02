@@ -7,6 +7,9 @@
 #ifndef FAST_TASK_INCLUDE_FILE
 #define FAST_TASK_INCLUDE_FILE
 #include "clock.hpp"
+#include "coroutine/core.hpp"
+#include "io_error.hpp"
+#include "polyfill/expected.hpp"
 #include "shared.hpp"
 #include "task/enter_state.hpp"
 #include "task/future.hpp"
@@ -14,14 +17,9 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
-
-#if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)
-    #include "coroutine/core.hpp"
-    #include "polyfill/expected.hpp"
-    #include <span>
-#endif
 
 namespace fast_task::file {
     enum class open_mode : uint8_t {
@@ -86,16 +84,6 @@ namespace fast_task::file {
         bool at_end : 1 = false;
     };
 
-    enum class io_errors : uint8_t {
-        no_error,
-        eof,
-        no_enough_memory,
-        invalid_user_buffer,
-        no_enough_quota,
-        unknown_error,
-        operation_canceled
-    };
-
     struct alignas(std::max_align_t) FT_API opaque_file_state {
         std::byte data[248]{};
         void (*destruct)(void*) = nullptr;
@@ -128,20 +116,12 @@ namespace fast_task::file {
             release();
         }
 
-        io_errors get_error() const noexcept;
+        io_error get_error() const noexcept;
         uint32_t get_bytes() const noexcept;
     };
 }
 
-#if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)
-    #include "file/detail/awaiters.hpp"
-#else
-namespace fast_task::file::detail {
-    FT_API void io_operation_release(void* slot) noexcept;
-    FT_API void io_operation_cancel(void* slot) noexcept;
-    FT_API void throw_io_error(io_errors error);
-}
-#endif
+#include "file/detail/awaiters.hpp"
 
 namespace fast_task::file {
     // Eager, movable, cancellable file I/O handle returned by file_handle::make_*.
@@ -178,7 +158,7 @@ namespace fast_task::file {
         }
 
         bool is_done() const noexcept;
-        std::optional<io_errors> get_error();
+        std::optional<io_error> get_error();
 
         try_get_t try_get();
         T get();
@@ -191,7 +171,6 @@ namespace fast_task::file {
             detail::io_operation_cancel(slot_);
         }
 
-#if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)
         auto operator co_await() & noexcept {
             return detail::io_op_awaiter<T, false, false, false>(this);
         }
@@ -229,13 +208,12 @@ namespace fast_task::file {
         [[nodiscard]] auto async_cancel() noexcept {
             return detail::io_op_cancel_awaiter<T>{{}, *this};
         }
-#endif
     };
 
     template <>
     FT_API bool io_operation<std::vector<uint8_t>>::is_done() const noexcept;
     template <>
-    FT_API std::optional<io_errors> io_operation<std::vector<uint8_t>>::get_error();
+    FT_API std::optional<io_error> io_operation<std::vector<uint8_t>>::get_error();
     template <>
     FT_API std::optional<std::vector<uint8_t>> io_operation<std::vector<uint8_t>>::try_get();
     template <>
@@ -249,7 +227,7 @@ namespace fast_task::file {
     template <>
     FT_API bool io_operation<uint32_t>::is_done() const noexcept;
     template <>
-    FT_API std::optional<io_errors> io_operation<uint32_t>::get_error();
+    FT_API std::optional<io_error> io_operation<uint32_t>::get_error();
     template <>
     FT_API std::optional<uint32_t> io_operation<uint32_t>::try_get();
     template <>
@@ -263,7 +241,7 @@ namespace fast_task::file {
     template <>
     FT_API bool io_operation<void>::is_done() const noexcept;
     template <>
-    FT_API std::optional<io_errors> io_operation<void>::get_error();
+    FT_API std::optional<io_error> io_operation<void>::get_error();
     template <>
     FT_API bool io_operation<void>::try_get();
     template <>
@@ -295,9 +273,7 @@ namespace fast_task::file {
 
     public:
         static file_handle open(const std::filesystem::path& path, open_mode open, on_open_action action, file_flags flags = {}, share_mode share = {}, pointer_mode pointer_mode = pointer_mode::combined);
-#if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)
-        static polyfill::expected<file_handle, io_errors> open(as_expected_t, const std::filesystem::path& path, open_mode open, on_open_action action, file_flags flags = {}, share_mode share = {}, pointer_mode pointer_mode = pointer_mode::combined);
-#endif
+        static polyfill::expected<file_handle, io_error> open(as_expected_t, const std::filesystem::path& path, open_mode open, on_open_action action, file_flags flags = {}, share_mode share = {}, pointer_mode pointer_mode = pointer_mode::combined);
 
         file_handle();
         file_handle(file_handle&& other);
@@ -318,7 +294,6 @@ namespace fast_task::file {
         void write_at(uint64_t offset, const uint8_t* data, uint32_t size);
         void append(const uint8_t* data, uint32_t size);
 
-#if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)
         uint32_t read(std::span<uint8_t> data) {
             return read(data.data(), static_cast<uint32_t>(data.size()));
         }
@@ -346,7 +321,6 @@ namespace fast_task::file {
         void append(std::span<const uint8_t> data) {
             append(data.data(), static_cast<uint32_t>(data.size()));
         }
-#endif
 
         bool seek_pos(int64_t offset, pointer_offset pointer_offset, pointer pointer);
         bool seek_pos(int64_t offset, pointer_offset pointer_offset);
@@ -402,7 +376,6 @@ namespace fast_task::file {
         native_file_handle internal_get_handle() const noexcept;
         std::string get_path() const;
 
-#if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)
         [[nodiscard]] inline future_ptr<uint32_t> fut_read(std::span<uint8_t> data) {
             return fut_read(data.data(), static_cast<uint32_t>(data.size()));
         }
@@ -590,17 +563,14 @@ namespace fast_task::file {
         inline auto async_append(std::span<const uint8_t> data) {
             return async_append(data.data(), static_cast<uint32_t>(data.size()));
         }
-#endif
     };
 
-#if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)
     namespace detail {
         inline bool vec_read_starter::start(const task& t, opaque_file_state& st, fast_task::time_point dl) {
             buf.resize(req_size);
             return fh->enter_read_until(t, st, offset, !has_offset, buf.data(), req_size, fixed, bytes, dl);
         }
     }
-#endif
 }
 
 #endif

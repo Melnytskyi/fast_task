@@ -47,6 +47,20 @@ namespace fast_task {
     struct FT_API no_return_value final : public exception {
         const char* what() const noexcept override;
     };
+
+    // Handler invoked when a user exception escapes task::on_start.
+    // Must not throw. If no handler is installed (or after reset), fast_task
+    // logs the exception and calls std::terminate().
+    using unhandled_exception_handler_t = void (*)(std::exception_ptr ex, void* user_data) noexcept;
+
+    FT_API void set_unhandled_exception_handler(unhandled_exception_handler_t handler, void* user_data = nullptr) noexcept;
+    FT_API void reset_unhandled_exception_handler() noexcept;
+
+    // Rethrows Boost.Context's internal forced_unwind exception if it is the
+    // currently active exception; no-op for all user exceptions.
+    // Call at the top of `catch (...)` blocks inside stackful tasks so
+    // suspended-fiber teardown is never swallowed.
+    FT_API void rethrow_if_unwind();
 }
 
 #endif /* FAST_TASK_INCLUDE_EXCEPTIONS */

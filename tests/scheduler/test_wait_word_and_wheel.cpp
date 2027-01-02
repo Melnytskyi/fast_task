@@ -53,64 +53,56 @@ TEST(WaitWordTest, WakesTaskAndNativeWaitersWithoutLostWake) {
 }
 
 TEST(WaitWordTest, LogCallbackReceivesInternalLogs) {
-    struct log_state {
+    struct test_sink final : fast_task::log_sink {
         std::atomic<int> calls{0};
         fast_task::log_level last_level{fast_task::log_level::warning};
         std::string last_component;
         std::string last_message;
-    } st;
 
-    auto cb = +[](fast_task::log_level lvl, const char* comp, const char* msg, void* udata) noexcept {
-        auto* s = static_cast<log_state*>(udata);
-        s->last_level = lvl;
-        s->last_component = comp ? comp : "";
-        s->last_message = msg ? msg : "";
-        s->calls.fetch_add(1, std::memory_order_release);
-    };
+        void operator()(fast_task::log_level lvl, const char* comp, const char* msg) noexcept override {
+            last_level = lvl;
+            last_component = comp ? comp : "";
+            last_message = msg ? msg : "";
+            calls.fetch_add(1, std::memory_order_release);
+        }
+    } sink;
 
-    fast_task::set_log_callback(cb, &st);
+    fast_task::set_log_sink(&sink);
     fast_task::detail::log_printf(fast_task::log_level::warning, "test_comp", "val=%d", 42);
-    EXPECT_EQ(st.calls.load(std::memory_order_acquire), 1);
-    EXPECT_EQ(st.last_level, fast_task::log_level::warning);
-    EXPECT_EQ(st.last_component, "test_comp");
-    EXPECT_EQ(st.last_message, "val=42");
+    EXPECT_EQ(sink.calls.load(std::memory_order_acquire), 1);
+    EXPECT_EQ(sink.last_level, fast_task::log_level::warning);
+    EXPECT_EQ(sink.last_component, "test_comp");
+    EXPECT_EQ(sink.last_message, "val=42");
 
-    fast_task::set_log_callback(nullptr);
+    fast_task::set_log_sink(nullptr);
     fast_task::detail::log_printf(fast_task::log_level::error, "test_comp", "ignored");
-    EXPECT_EQ(st.calls.load(std::memory_order_acquire), 1);
-    fast_task::reset_log_callback();
+    EXPECT_EQ(sink.calls.load(std::memory_order_acquire), 1);
+    fast_task::reset_log_sink();
 }
 
 TEST(WaitWordTest, LogCallbackAtomicSwapIsLockFreeAndTornFree) {
-    struct slot_state {
+    struct slot_sink final : fast_task::log_sink {
+        uint64_t expected_magic = 0;
         uint64_t magic = 0;
         std::atomic<int> hits{0};
-    };
-    slot_state st1{0x1111222233334444ULL, {0}};
-    slot_state st2{0xAAAABBBBCCCCDDDDULL, {0}};
 
-    auto checked_cb1 = +[](fast_task::log_level lvl, const char* comp, const char* msg, void* udata) noexcept {
-        auto* s = static_cast<slot_state*>(udata);
-        if (!s || s->magic != 0x1111222233334444ULL)
-            std::abort();
-        (void)lvl;
-        (void)comp;
-        (void)msg;
-        s->hits.fetch_add(1, std::memory_order_relaxed);
+        slot_sink(uint64_t m) : expected_magic(m), magic(m) {}
+
+        void operator()(fast_task::log_level lvl, const char* comp, const char* msg) noexcept override {
+            if (magic != expected_magic)
+                std::abort();
+            (void)lvl;
+            (void)comp;
+            (void)msg;
+            hits.fetch_add(1, std::memory_order_relaxed);
+        }
     };
-    auto checked_cb2 = +[](fast_task::log_level lvl, const char* comp, const char* msg, void* udata) noexcept {
-        auto* s = static_cast<slot_state*>(udata);
-        if (!s || s->magic != 0xAAAABBBBCCCCDDDDULL)
-            std::abort();
-        (void)lvl;
-        (void)comp;
-        (void)msg;
-        s->hits.fetch_add(1, std::memory_order_relaxed);
-    };
+    slot_sink s1{0x1111222233334444ULL};
+    slot_sink s2{0xAAAABBBBCCCCDDDDULL};
 
     std::atomic<bool> stop{false};
     std::latch started{3};
-    fast_task::set_log_callback(checked_cb1, &st1);
+    fast_task::set_log_sink(&s1);
 
     std::thread loggers[2];
     for (int t = 0; t < 2; ++t) {
@@ -129,21 +121,21 @@ TEST(WaitWordTest, LogCallbackAtomicSwapIsLockFreeAndTornFree) {
     started.arrive_and_wait();
     const auto swap_deadline = fast_task::clock::now() + std::chrono::seconds(5);
     for (int iter = 0;
-         (iter < 500 || (st1.hits.load(std::memory_order_acquire) + st2.hits.load(std::memory_order_acquire) < 64)) &&
+         (iter < 500 || (s1.hits.load(std::memory_order_acquire) + s2.hits.load(std::memory_order_acquire) < 64)) &&
          fast_task::clock::now() < swap_deadline;
          ++iter) {
-        fast_task::set_log_callback(checked_cb1, &st1);
-        fast_task::set_log_callback(checked_cb2, &st2);
-        fast_task::set_log_callback(nullptr);
-        if (st1.hits.load(std::memory_order_acquire) + st2.hits.load(std::memory_order_acquire) < 64)
+        fast_task::set_log_sink(&s1);
+        fast_task::set_log_sink(&s2);
+        fast_task::set_log_sink(nullptr);
+        if (s1.hits.load(std::memory_order_acquire) + s2.hits.load(std::memory_order_acquire) < 64)
             std::this_thread::yield();
     }
 
     stop.store(true, std::memory_order_release);
     for (auto& th : loggers)
         th.join();
-    fast_task::reset_log_callback();
-    EXPECT_GE(st1.hits.load(std::memory_order_acquire) + st2.hits.load(std::memory_order_acquire), 64);
+    fast_task::reset_log_sink();
+    EXPECT_GE(s1.hits.load(std::memory_order_acquire) + s2.hits.load(std::memory_order_acquire), 64);
 }
 
 TEST(TimingWheelUnitTest, LargeHorizonAndLevel1DeadlineScanRemainAccurate) {

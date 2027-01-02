@@ -10,8 +10,8 @@
 
 namespace fast_task::net {
     tcp_socket::tcp_socket() = default;
-    tcp_socket::tcp_socket(tcp_socket&&) = default;
-    tcp_socket& tcp_socket::operator=(tcp_socket&&) = default;
+    tcp_socket::tcp_socket(tcp_socket&&) noexcept = default;
+    tcp_socket& tcp_socket::operator=(tcp_socket&&) noexcept = default;
     tcp_socket::~tcp_socket() = default;
 
     void tcp_socket::close() {
@@ -29,9 +29,9 @@ namespace fast_task::net {
             return 0;
         int value = 0;
         int result = ::ioctl(fd, FIONREAD, &value);
-        if (result == -1)
+        if (result == -1 || value < 0)
             return 0;
-        return value;
+        return static_cast<uint32_t>(value);
     }
 
     bool tcp_socket::is_open() const noexcept {

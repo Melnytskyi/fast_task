@@ -15,10 +15,11 @@
 #endif
 #include <sys/stat.h>
 #include <sys/uio.h>
-#include <system_error>
 #include <unistd.h>
 
 #include <fast_task/futex.hpp>
+#include <fast_task/io_error.hpp>
+#include <io_error_internal.hpp>
 #include <tasks/core/execution/executors_local.hpp>
 #include <tasks/core/runtime/runtime.hpp>
 #include <tasks/io/io_config.hpp>
@@ -159,7 +160,7 @@ namespace fast_task::io {
                 void wake() noexcept override {}
 
                 [[noreturn]] void submit(io_request*, bool, bool) override {
-                    throw std::system_error(init_error, std::generic_category(), "native IO backend is not initialized");
+                    throw io_exception(fast_task::detail::io_error_from_errno(init_error), "native IO backend is not initialized");
                 }
             };
 
@@ -171,7 +172,7 @@ namespace fast_task::io {
 
             void submit_request(io_request* handle, bool allow_spawn = true, bool is_resubmit = false, bool deferred = false) {
                 if (io_is_disabled())
-                    throw std::system_error(ENOSYS, std::generic_category(), "IO backend is disabled");
+                    throw io_exception(io_error::not_supported, "IO backend is disabled");
 
 #if FT_HAS_IO_URING
                 if (allow_spawn) {
@@ -196,9 +197,8 @@ namespace fast_task::io {
 
                 auto lease = acquire_backend(reactor_context(), true);
                 if (!lease) {
-                    throw std::system_error(
-                        io_is_disabled() ? ENOSYS : ECANCELED,
-                        std::generic_category(),
+                    throw io_exception(
+                        io_is_disabled() ? io_error::not_supported : io_error::canceled,
                         io_is_disabled() ? "IO backend is disabled" : "native IO backend is shut down"
                     );
                 }
@@ -207,7 +207,7 @@ namespace fast_task::io {
 
             void submit_batched_or_local(io_request* handle) {
                 if (io_is_disabled())
-                    throw std::system_error(ENOSYS, std::generic_category(), "IO backend is disabled");
+                    throw io_exception(io_error::not_supported, "IO backend is disabled");
 #if FT_HAS_IO_URING
                 const auto t1 = worker_uring_try_submit(handle, /*deferred=*/true, /*is_resubmit=*/false);
                 if (t1 == local_submit_result::submitted)
@@ -236,16 +236,19 @@ namespace fast_task::io {
                     linux_io_access::cancel_requested(target).store(true, std::memory_order_release);
                     const auto& treq = linux_io_access::data(target);
                     req.fd = treq.fd;
-                    req.flags = (treq.opcode == operations::read ||
-                                 treq.opcode == operations::write ||
-                                 treq.opcode == operations::fsync)
-                                    ? 1
-                                    : 0;
+                    req.flags = ((treq.opcode == operations::read ||
+                                  treq.opcode == operations::write ||
+                                  treq.opcode == operations::fsync)
+                                     ? 1
+                                     : 0) |
+                                ((treq.opcode == operations::fast_connect && treq.b.buf && treq.b.len > 0)
+                                     ? 2
+                                     : 0);
                 }
                 // Cancel requests targeting Tier 2 go straight to Tier 2 (never onto another worker_uring).
                 auto lease = acquire_backend(reactor_context(), true);
                 if (!lease)
-                    throw std::system_error(ECANCELED, std::generic_category(), "native IO backend is shut down");
+                    throw io_exception(io_error::canceled, "native IO backend is shut down");
                 static_cast<linux_io_backend*>(lease.get())->submit(cancel_req, allow_spawn, /*is_resubmit=*/false);
             }
         }
@@ -362,6 +365,7 @@ namespace fast_task::io {
     #endif
             if (linux_io_backend* epoll_st = create_epoll_reactor(wakeup_fd.get(), epoll_err)) {
                 (void)wakeup_fd.release();
+                notify_auto_fallback_backend(active_backend_kind::epoll);
                 return epoll_st;
             }
             return new failed_reactor_state(epoll_err ? epoll_err : uring_err);

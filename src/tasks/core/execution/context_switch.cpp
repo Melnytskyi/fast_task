@@ -49,7 +49,7 @@ namespace fast_task {
             void* asan_fiber_fake = nullptr;
 #endif
             try {
-                if (io::has_tl_io_batch())
+                if (!from_preempt && io::has_tl_io_batch())
                     io::flush_tl_io_batch();
 #ifdef FT_ASAN_FIBER_SWITCH
                 __sanitizer_start_switch_fiber(&asan_fiber_fake, ex_data->asan_caller_stack_bottom, ex_data->asan_caller_stack_size);
@@ -154,58 +154,10 @@ namespace fast_task {
             flush_interrupt_data();
             throw;
         } catch (...) {
-            get_loc()->ex_ptr = std::current_exception();
+            detail::invoke_unhandled_exception_handler(std::current_exception());
         }
         stop_timer();
         flush_interrupt_data();
-#ifdef FT_ASAN_FIBER_SWITCH
-        __sanitizer_start_switch_fiber(nullptr, ex->asan_caller_stack_bottom, ex->asan_caller_stack_size);
-#endif
-        return std::move(ex->context);
-    }
-
-    boost::context::continuation context_ex_handle(boost::context::continuation&& sink) {
-        auto& task_obj = get_data(get_loc()->curr_task);
-        auto* ex = get_fiber_header(&task_obj);
-#ifdef FT_ASAN_FIBER_SWITCH
-        const void* prev_bottom = nullptr;
-        size_t prev_size = 0;
-        __sanitizer_finish_switch_fiber(nullptr, &prev_bottom, &prev_size);
-        ex->asan_caller_stack_bottom = prev_bottom;
-        ex->asan_caller_stack_size = prev_size;
-#endif
-        ex->context = std::move(sink);
-        try {
-            if (!task_obj.get_cancellation_requested()) {
-                flush_interrupt_data();
-                timer_reinit();
-                auto vtable = task_obj.vtable;
-                if (vtable && vtable->on_exception) {
-                    std::exception_ptr eptr = get_loc()->ex_ptr;
-                    vtable->on_exception(task_obj.user_data(), eptr);
-                }
-            } else {
-                task_obj.set_is_restartable(false);
-            }
-        } catch (const boost::context::detail::forced_unwind&) {
-            stop_timer();
-            flush_interrupt_data();
-            auto* loc = get_loc();
-            uint32_t acc_pool_slot = task_object::unassigned_pool_slot;
-            const bool claimed = task_obj.claim_completion_for_end(&acc_pool_slot);
-            if (claimed && acc_pool_slot != task_object::unassigned_pool_slot)
-                task_mark_completed(task_obj, loc, acc_pool_slot, false);
-            task_obj.publish_ended_and_notify(false, true);
-            if (claimed && acc_pool_slot != task_object::unassigned_pool_slot)
-                task_notify_completed(loc, acc_pool_slot);
-            throw;
-        } catch (...) {
-            get_loc()->ex_ptr = std::current_exception();
-        }
-        stop_timer();
-        flush_interrupt_data();
-        get_loc()->ex_ptr = nullptr;
-        task_obj.set_is_restartable(false);
 #ifdef FT_ASAN_FIBER_SWITCH
         __sanitizer_start_switch_fiber(nullptr, ex->asan_caller_stack_bottom, ex->asan_caller_stack_size);
 #endif

@@ -19,14 +19,15 @@
 #include <thread>
 #include <utility>
 
-#if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)
     #include "../coroutine/core.hpp"
     #include <concepts>
     #include <coroutine>
-#endif
 
 namespace fast_task {
     namespace detail {
+        struct cancel_wait_awaiter;
+        struct cancel_wait_until_awaiter;
+
         inline constexpr uint8_t cancel_flag_canceled = 1u << 0;
         inline constexpr uint8_t cancel_flag_waiter = 1u << 1;
 
@@ -84,6 +85,10 @@ namespace fast_task {
                 if (!from_timer) {
                     if (void* n = timer_node_ptr.exchange(nullptr, std::memory_order_acq_rel))
                         disarm_cancel_deadline(n);
+                } else {
+                    // Detach so callbacks dropping the last owner or calling cancel_at()
+                    // never spin-wait on io_deadline_node::phase on the firing thread.
+                    timer_node_ptr.store(nullptr, std::memory_order_release);
                 }
 
                 cancel_tid.store(std::this_thread::get_id(), std::memory_order_release);
@@ -228,12 +233,8 @@ namespace fast_task {
         }
 
         bool enter_wait_until(const task& t, enter_state& state, enter_state& timer_state, fast_task::time_point time_point) const {
-            if (!state_) {
-                t.reset_awake();
-                return true;
-            }
-            if (state_->is_canceled()) {
-                t.reset_awake();
+            if (!state_ || state_->is_canceled()) {
+                detail::mark_task_wait_ready(t);
                 return true;
             }
             return futex::enter_wait_on_address_until(t, &state_->flags, &detail::cancel_state::check_canceled, state, timer_state, time_point) != futex::enter_result::parked;
@@ -243,10 +244,7 @@ namespace fast_task {
         template <class Rep, class Period>
         cancellation_source create_child_source_after(const std::chrono::duration<Rep, Period>& duration) const;
 
-#if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)
-        [[nodiscard]] auto async_wait() const {
-            return detail::event_wait_awaiter<const cancellation_token>{{}, *this};
-        }
+        [[nodiscard]] detail::cancel_wait_awaiter async_wait() const;
 
         [[nodiscard]] detail::cancel_wait_until_awaiter async_wait_until(fast_task::time_point time_point) const;
 
@@ -254,37 +252,79 @@ namespace fast_task {
         [[nodiscard]] auto async_wait_for(const std::chrono::duration<Rep, Period>& duration) const {
             return async_wait_until(fast_task::deadline_after(duration));
         }
-#endif
     };
 
-#if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)
     namespace detail {
-        struct cancel_wait_until_awaiter {
-            event_wait_until_awaiter<const cancellation_token> inner;
-            bool is_none = false;
+        struct cancel_wait_awaiter {
+            enter_state state{};
+            cancellation_token tok;
+
+            explicit cancel_wait_awaiter(cancellation_token t) noexcept : tok(std::move(t)) {}
 
             bool await_ready() noexcept {
-                return is_none || inner.await_ready();
+                return !tok.can_be_canceled() || tok.is_canceled();
             }
 
             template <class Promise>
             bool await_suspend(std::coroutine_handle<Promise> h) {
-                return is_none ? false : inner.await_suspend(h);
+                return !tok.enter_wait(detail::await_task_for(h), state);
+            }
+
+            void await_resume() noexcept {
+                state.release();
+            }
+        };
+
+        struct cancel_wait_until_awaiter {
+            enter_state state{};
+            enter_state timer_state{};
+            cancellation_token tok;
+            fast_task::time_point time_point{};
+            task task_obj{};
+            bool acquired = false;
+            bool is_none = false;
+
+            bool await_ready() noexcept {
+                if (is_none)
+                    return true;
+                if (tok.is_canceled()) {
+                    acquired = true;
+                    return true;
+                }
+                return false;
+            }
+
+            template <class Promise>
+            bool await_suspend(std::coroutine_handle<Promise> h) {
+                if (is_none)
+                    return false;
+                task_obj = detail::await_task_for(h);
+                if (tok.enter_wait_until(task_obj, state, timer_state, time_point)) {
+                    acquired = !task_obj.has_wait_timed_out();
+                    return false;
+                }
+                return true;
             }
 
             bool await_resume() noexcept {
-                return is_none ? false : inner.await_resume();
+                state.release();
+                timer_state.release();
+                if (is_none)
+                    return false;
+                return acquired || (task_obj && !task_obj.has_wait_timed_out());
             }
         };
+    }
+
+    inline detail::cancel_wait_awaiter cancellation_token::async_wait() const {
+        return detail::cancel_wait_awaiter{*this};
     }
 
     inline detail::cancel_wait_until_awaiter cancellation_token::async_wait_until(fast_task::time_point time_point) const {
         return detail::cancel_wait_until_awaiter{
-            {{}, {}, *this, time_point, {}},
-            state_ == nullptr
+            {}, {}, *this, time_point, {}, false, state_ == nullptr
         };
     }
-#endif
 
     // Intrusive zero-allocation cancellation callback.
     // Automatically unregisters in destructor (waiting if currently executing on another thread).
@@ -403,7 +443,7 @@ namespace fast_task {
         void cancel_at(fast_task::time_point tp) noexcept {
             if (!state_ || state_->is_canceled())
                 return;
-            if (fast_task::is_no_deadline(tp) || fast_task::clock::now() >= tp) {
+            if (!fast_task::is_no_deadline(tp) && fast_task::clock::now() >= tp) {
                 (void)state_->request_cancel();
                 return;
             }

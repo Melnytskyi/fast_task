@@ -93,8 +93,10 @@ namespace fast_task {
     }
 
     void free_pool_64(void* p) noexcept {
-        if (alloc_globals_alive.load(std::memory_order_acquire))
-            get_alloc_loc().small_64_cache.deallocate(glob.allocators.small_64, p);
+        if (!try_enter_alloc_release())
+            return;
+        get_alloc_loc().small_64_cache.deallocate(glob.allocators.small_64, p);
+        leave_alloc_release();
     }
 
     void* alloc_pool_128() {
@@ -102,8 +104,10 @@ namespace fast_task {
     }
 
     void free_pool_128(void* p) noexcept {
-        if (alloc_globals_alive.load(std::memory_order_acquire))
-            get_alloc_loc().exec_128_cache.deallocate(glob.allocators.exec_128, p);
+        if (!try_enter_alloc_release())
+            return;
+        get_alloc_loc().exec_128_cache.deallocate(glob.allocators.exec_128, p);
+        leave_alloc_release();
     }
 
     void* alloc_pool_256() {
@@ -111,8 +115,10 @@ namespace fast_task {
     }
 
     void free_pool_256(void* p) noexcept {
-        if (alloc_globals_alive.load(std::memory_order_acquire))
-            get_alloc_loc().medium_256_cache.deallocate(glob.allocators.medium_256, p);
+        if (!try_enter_alloc_release())
+            return;
+        get_alloc_loc().medium_256_cache.deallocate(glob.allocators.medium_256, p);
+        leave_alloc_release();
     }
 
     allocators_local_t::allocators_local_t() {

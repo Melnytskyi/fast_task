@@ -32,10 +32,10 @@ export namespace fast_task {
     using ::fast_task::coro_resume_hook_token;
     using ::fast_task::install_coro_resume_hook;
     using ::fast_task::uninstall_coro_resume_hook;
-    using ::fast_task::log_callback_t;
     using ::fast_task::log_level;
-    using ::fast_task::reset_log_callback;
-    using ::fast_task::set_log_callback;
+    using ::fast_task::log_sink;
+    using ::fast_task::reset_log_sink;
+    using ::fast_task::set_log_sink;
     using ::fast_task::clock;
     using ::fast_task::deadline_after;
     using ::fast_task::duration;
@@ -66,8 +66,15 @@ export namespace fast_task {
     using ::fast_task::invalid_coroutine_context_arguments;
     using ::fast_task::invalid_native_context;
     using ::fast_task::invalid_switch;
+    using ::fast_task::io_error;
+    using ::fast_task::io_exception;
     using ::fast_task::no_assignable_workers;
     using ::fast_task::no_return_value;
+    using ::fast_task::rethrow_if_unwind;
+    using ::fast_task::reset_unhandled_exception_handler;
+    using ::fast_task::set_unhandled_exception_handler;
+    using ::fast_task::to_string;
+    using ::fast_task::unhandled_exception_handler_t;
 
     using ::fast_task::mutex;
     using ::fast_task::recursive_mutex;
@@ -211,6 +218,9 @@ export namespace fast_task::scheduler::io {
     using ::fast_task::scheduler::io::active_backend;
     using ::fast_task::scheduler::io::blocking_pool_options;
     using ::fast_task::scheduler::io::capability;
+    using ::fast_task::scheduler::io::operator|;
+    using ::fast_task::scheduler::io::operator&;
+    using ::fast_task::scheduler::io::operator~;
     using ::fast_task::scheduler::io::configure;
     using ::fast_task::scheduler::io::configure_result;
     using ::fast_task::scheduler::io::current_backend;
@@ -289,7 +299,6 @@ export namespace fast_task::file {
     using ::fast_task::file::pointer_mode;
     using ::fast_task::file::on_open_action;
     using ::fast_task::file::file_flags;
-    using ::fast_task::file::io_errors;
     using ::fast_task::file::io_operation;
     using ::fast_task::file::opaque_file_state;
     using ::fast_task::file::file_handle;

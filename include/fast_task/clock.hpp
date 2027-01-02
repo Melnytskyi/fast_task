@@ -24,9 +24,8 @@ namespace fast_task {
     using time_point = clock::time_point;
     using duration = clock::duration;
 
-    // Sentinel for "no deadline". The whole library uses time_point::min() as
-    // the disabled deadline value.
-    inline constexpr time_point no_deadline = (time_point::min)();
+    // Sentinel for "no deadline" (wait indefinitely / timeout disabled).
+    inline constexpr time_point no_deadline = (time_point::max)();
 
     // Saturating "now + d". A caller may pass duration::max() (for example a
     // user-supplied "infinite" timeout), and a plain now() + d would overflow
@@ -56,6 +55,11 @@ namespace fast_task {
         using input_duration = std::chrono::duration<Rep, Period>;
         if constexpr (std::is_same_v<input_duration, duration>)
             return deadline_after(duration(d));
+
+        if constexpr (std::is_floating_point_v<Rep>) {
+            if (std::isnan(d.count()))
+                return clock::now();
+        }
 
         using ld_duration = std::chrono::duration<long double, duration::period>;
 

@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "../file_internal.hpp"
+#include "../../io_error_internal.hpp"
 #include <fast_task/interrupt.hpp>
 #include <fast_task/task.hpp>
 #include <tasks/core/execution/context_switch.hpp>
@@ -41,38 +42,12 @@
 #include <tasks/io/win_io.hpp>
 
 namespace fast_task::file {
-    inline io_errors win_error_to_io_error(DWORD err) noexcept {
-        switch (err) {
-        case ERROR_HANDLE_EOF:
-            return io_errors::eof;
-        case ERROR_OPERATION_ABORTED:
-            return io_errors::operation_canceled;
-        case ERROR_NOT_ENOUGH_MEMORY:
-            return io_errors::no_enough_memory;
-        case ERROR_INVALID_USER_BUFFER:
-            return io_errors::invalid_user_buffer;
-        case ERROR_NOT_ENOUGH_QUOTA:
-            return io_errors::no_enough_quota;
-        default:
-            return io_errors::unknown_error;
-        }
+    inline io_error win_error_to_io_error(DWORD err) noexcept {
+        return fast_task::detail::io_error_from_win32(err);
     }
 
-    inline io_errors ntstatus_to_io_error(NTSTATUS st) noexcept {
-        switch (st) {
-        case static_cast<NTSTATUS>(0xC0000011L): // STATUS_END_OF_FILE
-            return io_errors::eof;
-        case static_cast<NTSTATUS>(0xC0000120L): // STATUS_CANCELLED
-            return io_errors::operation_canceled;
-        case static_cast<NTSTATUS>(0xC037002BL): // STATUS_VID_INSUFFICIENT_RESOURCES_RESERVE
-            return io_errors::no_enough_memory;
-        case static_cast<NTSTATUS>(0x80000005L): // STATUS_BUFFER_OVERFLOW
-            return io_errors::invalid_user_buffer;
-        case static_cast<NTSTATUS>(0xC0000017L): // STATUS_NO_MEMORY
-            return io_errors::no_enough_quota;
-        default:
-            return io_errors::unknown_error;
-        }
+    inline io_error ntstatus_to_io_error(NTSTATUS st) noexcept {
+        return fast_task::detail::io_error_from_ntstatus(st);
     }
 
     inline void set_overlapped_offset(OVERLAPPED& ov, uint64_t offset) noexcept {
@@ -193,7 +168,7 @@ namespace fast_task::file {
         bool required_full = false;
         bool owning_buf = false;
         bool advance_cursor = false;
-        io_errors error = io_errors::no_error;
+        io_error error = io_error::none;
 
         static void iocp_callback([[maybe_unused]] void*, io::io_request* overlapped, unsigned long dwBytesTransferred) noexcept;
         File_(file_pending_state* ps, void* h, const char* buf, uint32_t size, uint64_t off, bool read_op, bool req_full, bool own_buf, bool adv_cursor);
@@ -212,7 +187,7 @@ namespace fast_task::file {
             }
         }
 
-        void finish(io_errors err, bool had_in_flight_ref) noexcept;
+        void finish(io_error err, bool had_in_flight_ref) noexcept;
         void resubmit() noexcept;
         void handle_progress(uint32_t len) noexcept;
         void handle_win_error(DWORD err, uint32_t len) noexcept;
@@ -234,7 +209,7 @@ namespace fast_task::file {
         void cancel() noexcept;
         void cancel_and_drain() noexcept;
         bool is_done() const noexcept;
-        io_errors get_error_raw() const noexcept;
+        io_error get_error_raw() const noexcept;
         uint32_t bytes_transferred() const noexcept;
         std::vector<uint8_t> take_buffer();
         std::vector<uint8_t> copy_buffer() const;
@@ -259,7 +234,7 @@ namespace fast_task::file {
         bool required_full = false;
         bool has_pending_op = false;
         bool advance_cursor = false;
-        io_errors error = io_errors::no_error;
+        io_error error = io_error::none;
         io_deadline_node* awaiter_deadline = nullptr;
         bool awaiter_timed_out = false;
         std::atomic<bool> in_flight{false};
@@ -269,7 +244,7 @@ namespace fast_task::file {
         file_enter_state(file_pending_state* ps, void* h, char* buf, uint32_t size, uint64_t off, bool read_op, bool req_full, uint32_t* out_b, bool adv_cursor = false, io::detail::win_native_waiter* w = nullptr) noexcept;
         ~file_enter_state() noexcept;
 
-        void finish(io_errors err) noexcept;
+        void finish(io_error err) noexcept;
         void resubmit() noexcept;
         void handle_progress(uint32_t len) noexcept;
         void handle_win_error(DWORD err, uint32_t len) noexcept;

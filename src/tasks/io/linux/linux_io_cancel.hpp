@@ -16,6 +16,7 @@
 
 #include <fast_task/clock.hpp>
 #include <fast_task/interrupt.hpp>
+#include <fast_task/io_error.hpp>
 #include <fast_task/shared.hpp>
 #include <tasks/core/execution/executors_local.hpp>
 #include <tasks/core/notify/driver.hpp>
@@ -118,6 +119,8 @@ namespace fast_task::io::detail {
     }
 
     inline void cancel_and_drain_linux(io::io_request* target) noexcept {
+        if (has_tl_io_batch())
+            flush_tl_io_batch();
         if (!target || !target->is_in_flight())
             return;
         target->request_cancel();
@@ -138,13 +141,13 @@ namespace fast_task::io::detail {
                 if (submitted_local) {
                     target_is_local_ring = true;
                     cancel_sent_to_worker_ring = true;
-                    throw -1;
+                    throw io_exception(io_error::would_block, "worker_uring SQ full");
                 }
                 // Owner worker_uring already exited / migrated target to Tier 2; re-read owner below.
                 if (!target->is_in_flight())
                     return;
                 if (linux_io_access::is_worker_engine_ptr(target->owner_engine()))
-                    throw -1;
+                    throw io_exception(io_error::would_block, "worker_uring SQ full");
             }
 #endif
             auto* loc = get_loc();

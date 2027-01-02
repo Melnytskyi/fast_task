@@ -9,9 +9,7 @@
 #include "enter_state.hpp"
 #include "fwd.hpp"
 
-#if FT_HAS_CXX20
     #include "../coroutine/foreign.hpp"
-#endif
 namespace fast_task::scheduler {
     class worker_pool;
 }
@@ -41,7 +39,6 @@ namespace fast_task::this_task {
     bool FT_API enter_sleep_until(enter_state&, fast_task::time_point time_point);
     bool FT_API enter_yield(enter_state&);
 
-#if FT_HAS_CXX20
     namespace detail {
         struct yield_awaiter {
             enter_state state;
@@ -51,8 +48,8 @@ namespace fast_task::this_task {
             }
 
             template <class Promise>
-            bool await_suspend(std::coroutine_handle<Promise> h) {
-                (void)fast_task::detail::await_task_for(h);
+                requires fast_task::detail::is_fast_task_promise_v<Promise>
+            bool await_suspend(std::coroutine_handle<Promise>) {
                 return !enter_yield(state);
             }
 
@@ -68,8 +65,8 @@ namespace fast_task::this_task {
             }
 
             template <class Promise>
-            bool await_suspend(std::coroutine_handle<Promise> h) {
-                (void)fast_task::detail::await_task_for(h);
+                requires fast_task::detail::is_fast_task_promise_v<Promise>
+            bool await_suspend(std::coroutine_handle<Promise>) {
                 set_pool(*target);
                 return !enter_yield(state);
             }
@@ -82,12 +79,12 @@ namespace fast_task::this_task {
             fast_task::time_point time_point;
 
             bool await_ready() noexcept {
-                return fast_task::is_no_deadline(time_point) || fast_task::clock::now() >= time_point;
+                return !fast_task::is_no_deadline(time_point) && fast_task::clock::now() >= time_point;
             }
 
             template <class Promise>
-            bool await_suspend(std::coroutine_handle<Promise> h) {
-                (void)fast_task::detail::await_task_for(h);
+                requires fast_task::detail::is_fast_task_promise_v<Promise>
+            bool await_suspend(std::coroutine_handle<Promise>) {
                 return !enter_sleep_until(state, time_point);
             }
 
@@ -112,6 +109,5 @@ namespace fast_task::this_task {
         return async_sleep_until(fast_task::deadline_after(duration));
     }
 
-#endif
 }
 #endif /* FAST_TASK_INCLUDE_TASK_THIS_TASK */

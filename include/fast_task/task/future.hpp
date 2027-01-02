@@ -14,9 +14,7 @@
     #include "task.hpp"
     #include <optional>
 
-    #if FT_HAS_CXX20
         #include "../coroutine/core.hpp"
-    #endif
 namespace fast_task {
     namespace detail {
         struct future_access;
@@ -51,13 +49,15 @@ namespace fast_task {
             std::shared_ptr<future> future_ = std::make_shared<future>();
             future_->task_ = task::create(
                 [fn = std::forward<FN>(fn), weak_future = std::weak_ptr<future>(future_)]() mutable {
-                    auto result = std::make_optional<T>(fn());
-                    if (auto self = weak_future.lock())
-                        self->result.emplace(std::move(*result));
-                },
-                [weak_future = std::weak_ptr<future>(future_)](const std::exception_ptr& ex) {
-                    if (auto self = weak_future.lock())
-                        self->ex_ptr = ex;
+                    try {
+                        auto result = std::make_optional<T>(fn());
+                        if (auto self = weak_future.lock())
+                            self->result.emplace(std::move(*result));
+                    } catch (...) {
+                        fast_task::rethrow_if_unwind();
+                        if (auto self = weak_future.lock())
+                            self->ex_ptr = std::current_exception();
+                    }
                 }
             );
             if (pool)
@@ -76,13 +76,15 @@ namespace fast_task {
             std::shared_ptr<future> future_ = std::make_shared<future>();
             future_->task_ = task::create(
                 [fn = std::forward<FN>(fn), weak_future = std::weak_ptr<future>(future_)]() mutable {
-                    auto result = std::make_optional<T>(fn());
-                    if (auto self = weak_future.lock())
-                        self->result.emplace(std::move(*result));
-                },
-                [weak_future = std::weak_ptr<future>(future_)](const std::exception_ptr& ex) {
-                    if (auto self = weak_future.lock())
-                        self->ex_ptr = ex;
+                    try {
+                        auto result = std::make_optional<T>(fn());
+                        if (auto self = weak_future.lock())
+                            self->result.emplace(std::move(*result));
+                    } catch (...) {
+                        fast_task::rethrow_if_unwind();
+                        if (auto self = weak_future.lock())
+                            self->ex_ptr = std::current_exception();
+                    }
                 }
             );
             if (pool)
@@ -139,7 +141,7 @@ namespace fast_task {
 
         template <class FN>
         void when_ready(FN&& fn)
-            requires std::is_same_v<std::invoke_result_t<FN, future&>, void>
+            requires (std::is_invocable_r_v<void, FN, future&> && !std::is_invocable_v<FN>)
         {
             task_.callback(task::create([fut = this->shared_from_this(), fn = std::forward<FN>(fn)]() mutable {
                 fn(*fut);
@@ -243,13 +245,15 @@ namespace fast_task {
             std::shared_ptr<future> future_ = std::make_shared<future>();
             future_->task_ = task::create(
                 [fn = std::forward<FN>(fn), weak_future = std::weak_ptr<future>(future_)]() mutable {
-                    fn();
-                    if (auto self = weak_future.lock())
-                        self->has_result = true;
-                },
-                [weak_future = std::weak_ptr<future>(future_)](const std::exception_ptr& ex) {
-                    if (auto self = weak_future.lock())
-                        self->ex_ptr = ex;
+                    try {
+                        fn();
+                        if (auto self = weak_future.lock())
+                            self->has_result = true;
+                    } catch (...) {
+                        fast_task::rethrow_if_unwind();
+                        if (auto self = weak_future.lock())
+                            self->ex_ptr = std::current_exception();
+                    }
                 }
             );
             if (pool)
@@ -265,13 +269,15 @@ namespace fast_task {
             std::shared_ptr<future> future_ = std::make_shared<future>();
             future_->task_ = task::create(
                 [fn = std::forward<FN>(fn), weak_future = std::weak_ptr<future>(future_)]() mutable {
-                    fn();
-                    if (auto self = weak_future.lock())
-                        self->has_result = true;
-                },
-                [weak_future = std::weak_ptr<future>(future_)](const std::exception_ptr& ex) {
-                    if (auto self = weak_future.lock())
-                        self->ex_ptr = ex;
+                    try {
+                        fn();
+                        if (auto self = weak_future.lock())
+                            self->has_result = true;
+                    } catch (...) {
+                        fast_task::rethrow_if_unwind();
+                        if (auto self = weak_future.lock())
+                            self->ex_ptr = std::current_exception();
+                    }
                 }
             );
             if (pool)
@@ -292,7 +298,7 @@ namespace fast_task {
 
         template <class FN>
         void when_ready(FN&& fn)
-            requires std::is_same_v<std::invoke_result_t<FN, future&>, void>
+            requires (std::is_invocable_r_v<void, FN, future&> && !std::is_invocable_v<FN>)
         {
             task_.callback(task::create([fut = this->shared_from_this(), fn = std::forward<FN>(fn)]() mutable {
                 fn(*fut);
@@ -342,19 +348,21 @@ namespace fast_task {
             auto next = std::make_shared<future<ResT>>();
             next->task_ = task::create(
                 [call = std::forward<CallFn>(call), weak_future = std::weak_ptr<future<ResT>>(next), prev = std::move(prev_future)]() mutable {
-                    if constexpr (std::is_void_v<ResT>) {
-                        call(prev);
+                    try {
+                        if constexpr (std::is_void_v<ResT>) {
+                            call(prev);
+                            if (auto self = weak_future.lock())
+                                self->has_result = true;
+                        } else {
+                            auto result = std::make_optional<ResT>(call(prev));
+                            if (auto self = weak_future.lock())
+                                self->result.emplace(std::move(*result));
+                        }
+                    } catch (...) {
+                        fast_task::rethrow_if_unwind();
                         if (auto self = weak_future.lock())
-                            self->has_result = true;
-                    } else {
-                        auto result = std::make_optional<ResT>(call(prev));
-                        if (auto self = weak_future.lock())
-                            self->result.emplace(std::move(*result));
+                            self->ex_ptr = std::current_exception();
                     }
-                },
-                [weak_future = std::weak_ptr<future<ResT>>(next)](const std::exception_ptr& ex) {
-                    if (auto self = weak_future.lock())
-                        self->ex_ptr = ex;
                 }
             );
             if (pool)
@@ -447,6 +455,7 @@ namespace fast_task {
         }
 
         template <class T, class FN>
+            requires (!std::is_lvalue_reference_v<T>)
         future_ptr<void> for_each_move(T&& container, FN&& fn) {
             if (container.empty())
                 return future<void>::make_ready();
@@ -470,6 +479,7 @@ namespace fast_task {
         }
 
         template <class T, class FN>
+            requires (!std::is_lvalue_reference_v<T>)
         future_ptr<void> for_each_move(T&& container, fast_task::queue& queue, FN&& fn) {
             if (container.empty())
                 return future<void>::make_ready();
@@ -699,7 +709,6 @@ namespace fast_task {
         return future<std::remove_reference_t<std::remove_cv_t<T>>>::make_ready(std::forward<T>(value));
     }
 
-    #if FT_HAS_CXX20
     namespace detail {
         template <class T>
         struct future_mov_result_awaiter {
@@ -769,7 +778,6 @@ namespace fast_task {
     inline auto operator co_await(const future_ptr<T>& t) noexcept {
         return detail::future_cop_result_awaiter{{}, t};
     }
-    #endif
 
     // Type-deducing future launch helpers.
     template <class Fn>

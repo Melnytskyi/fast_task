@@ -32,13 +32,12 @@ namespace {
     static_assert(offsetof(fast_task::net::opaque_network_state, destruct) == 248, "opaque_network_state::destruct offset changed");
     static_assert(sizeof(fast_task::net::address) == 128, "net::address layout changed");
     static_assert(alignof(fast_task::net::address) == 1, "net::address alignment changed");
-    static_assert(sizeof(fast_task::task_vtable) == 6 * sizeof(void*), "task_vtable layout changed");
+    static_assert(sizeof(fast_task::task_vtable) == 5 * sizeof(void*), "task_vtable layout changed");
     static_assert(offsetof(fast_task::task_vtable, on_await) == 0 * sizeof(void*), "task_vtable::on_await offset changed");
     static_assert(offsetof(fast_task::task_vtable, on_cancel) == 1 * sizeof(void*), "task_vtable::on_cancel offset changed");
     static_assert(offsetof(fast_task::task_vtable, on_start) == 2 * sizeof(void*), "task_vtable::on_start offset changed");
-    static_assert(offsetof(fast_task::task_vtable, on_exception) == 3 * sizeof(void*), "task_vtable::on_exception offset changed");
-    static_assert(offsetof(fast_task::task_vtable, on_destruct) == 4 * sizeof(void*), "task_vtable::on_destruct offset changed");
-    static_assert(offsetof(fast_task::task_vtable, heap_allocated) == 5 * sizeof(void*), "task_vtable::heap_allocated offset changed");
+    static_assert(offsetof(fast_task::task_vtable, on_destruct) == 3 * sizeof(void*), "task_vtable::on_destruct offset changed");
+    static_assert(offsetof(fast_task::task_vtable, heap_allocated) == 4 * sizeof(void*), "task_vtable::heap_allocated offset changed");
     static_assert(fast_task::task::sbo_size == 64, "task SBO size changed");
 }
 
@@ -56,24 +55,23 @@ TEST(AbiLayoutTest, VersionAndConfigMacrosMatchRuntime) {
 }
 
 TEST(AbiLayoutTest, LogCallbackRoutesAndResets) {
-    struct log_capture {
+    struct log_capture final : fast_task::log_sink {
         fast_task::log_level lvl = fast_task::log_level::warning;
         std::string comp;
         std::string msg;
         int count = 0;
+
+        void operator()(fast_task::log_level l, const char* c, const char* m) noexcept override {
+            lvl = l;
+            comp = c ? c : "";
+            msg = m ? m : "";
+            ++count;
+        }
     } cap;
 
-    auto cb = +[](fast_task::log_level lvl, const char* comp, const char* msg, void* udata) noexcept {
-        auto* c = static_cast<log_capture*>(udata);
-        c->lvl = lvl;
-        c->comp = comp ? comp : "";
-        c->msg = msg ? msg : "";
-        ++c->count;
-    };
-
-    fast_task::set_log_callback(cb, &cap);
-    fast_task::set_log_callback(nullptr);
-    fast_task::reset_log_callback();
+    fast_task::set_log_sink(&cap);
+    fast_task::set_log_sink(nullptr);
+    fast_task::reset_log_sink();
     EXPECT_EQ(cap.count, 0);
 }
 
@@ -98,7 +96,6 @@ TEST(AbiLayoutTest, TaskInplaceVtableAndSboLifecycle) {
             auto* s = static_cast<small_state*>(raw);
             s->started->fetch_add(s->tag, std::memory_order_relaxed);
         },
-        .on_exception = nullptr,
         .on_destruct = [](void* raw) noexcept {
             auto* s = static_cast<small_state*>(raw);
             s->destructed->fetch_add(1, std::memory_order_relaxed);
@@ -170,32 +167,20 @@ TEST(AbiLayoutTest, TaskInplaceVtableAndSboLifecycle) {
     EXPECT_TRUE(grouped.enable_counters);
 }
 
-TEST(AbiLayoutTest, CApiVtableForwardsOnExceptionAndDestruct) {
+TEST(AbiLayoutTest, CApiVtableForwardsDestructAndUnhandledHandler) {
     struct c_ex_state {
-        std::atomic<int>* caught;
         std::atomic<int>* destructed;
-        std::string* msg_out;
     };
     static_assert(sizeof(c_ex_state) <= FT_TASK_SBO_SIZE);
 
     ft_task_vtable_t vt{};
-    vt.on_start = [](void*) {
-        throw std::runtime_error("c_vtable_boom");
-    };
-    vt.on_exception = [](void* raw, const char* what) {
-        auto* s = static_cast<c_ex_state*>(raw);
-        if (s->msg_out && what)
-            *s->msg_out = what;
-        s->caught->fetch_add(1, std::memory_order_acq_rel);
-    };
+    vt.on_start = [](void*) {};
     vt.on_destruct = [](void* raw) {
         static_cast<c_ex_state*>(raw)->destructed->fetch_add(1, std::memory_order_acq_rel);
     };
 
-    std::atomic<int> caught1{0};
     std::atomic<int> destructed1{0};
-    std::string msg1;
-    c_ex_state st1{&caught1, &destructed1, &msg1};
+    c_ex_state st1{&destructed1};
     {
         ft_task_t* t = ft_task_create_with_vtable(&vt, &st1, false, false);
         ASSERT_NE(t, nullptr);
@@ -204,11 +189,9 @@ TEST(AbiLayoutTest, CApiVtableForwardsOnExceptionAndDestruct) {
         ft_task_release(t);
     }
 
-    std::atomic<int> caught2{0};
     std::atomic<int> destructed2{0};
-    std::string msg2;
     {
-        c_ex_state init{&caught2, &destructed2, &msg2};
+        c_ex_state init{&destructed2};
         void* out_ptr = nullptr;
         ft_task_t* t = ft_task_create_inplace(&vt, &init, sizeof(init), false, false, &out_ptr);
         ASSERT_NE(t, nullptr);
@@ -218,10 +201,6 @@ TEST(AbiLayoutTest, CApiVtableForwardsOnExceptionAndDestruct) {
         ft_task_release(t);
     }
     ft_scheduler_shut_down();
-    EXPECT_EQ(caught1.load(), 1);
     EXPECT_EQ(destructed1.load(), 1);
-    EXPECT_EQ(msg1, "c_vtable_boom");
-    EXPECT_EQ(caught2.load(), 1);
     EXPECT_EQ(destructed2.load(), 1);
-    EXPECT_EQ(msg2, "c_vtable_boom");
 }

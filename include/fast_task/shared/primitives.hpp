@@ -120,7 +120,7 @@ namespace fast_task {
             return _locked;
         }
 
-        Mutex* mutex() {
+        Mutex* mutex() const noexcept {
             return _mtx;
         }
 

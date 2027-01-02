@@ -57,12 +57,7 @@ namespace fast_task {
         return current_available_quantum > std::chrono::nanoseconds(0) ? current_available_quantum : std::chrono::nanoseconds(0);
     }
 
-    std::chrono::nanoseconds init_quantum(task_priority priority) {
-        return priority_quantum_basic[(size_t)priority];
-    }
-
     void executors_local::reset() {
-        ex_ptr = nullptr;
         curr_task.reset();
         transfer_state.pending.reset();
         pending_timer = fast_task::time_point::min();

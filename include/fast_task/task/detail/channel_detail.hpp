@@ -19,7 +19,6 @@ namespace fast_task {
         inline constexpr uint64_t channel_closed_bit = 1ull << 0;
         inline constexpr uint64_t channel_has_waiter_bit = 1ull << 1;
 
-#if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)
         template <class Channel, class T, bool Timed>
         struct channel_send_policy {
             static constexpr bool timed = Timed;
@@ -41,7 +40,7 @@ namespace fast_task {
                     return true;
                 }
                 if constexpr (Timed) {
-                    if (timed_out_flag || fast_task::is_no_deadline(deadline) || fast_task::clock::now() >= deadline) {
+                    if (timed_out_flag || (!fast_task::is_no_deadline(deadline) && fast_task::clock::now() >= deadline)) {
                         result = false;
                         return true;
                     }
@@ -79,7 +78,7 @@ namespace fast_task {
                     return true;
                 }
                 if constexpr (Timed) {
-                    if (timed_out_flag || fast_task::is_no_deadline(deadline) || fast_task::clock::now() >= deadline)
+                    if (timed_out_flag || (!fast_task::is_no_deadline(deadline) && fast_task::clock::now() >= deadline))
                         return true;
                 }
                 return false;
@@ -107,7 +106,6 @@ namespace fast_task {
 
         template <class Channel, class T>
         using channel_recv_until_awaiter = coro_enter_awaiter<channel_recv_policy<Channel, T, true>>;
-#endif
 
         // =========================================================================
         // Shared CRTP channel protocol (sync + coroutine awaiters) for bounded channels
@@ -198,7 +196,6 @@ namespace fast_task {
                 return recv_until(fast_task::deadline_after(duration));
             }
 
-#if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)
             [[nodiscard]] auto async_send(T value) {
                 return channel_send_awaiter<Derived, T>(self(), std::move(value));
             }
@@ -224,7 +221,6 @@ namespace fast_task {
             [[nodiscard]] auto async_recv_for(const std::chrono::duration<Rep, Period>& duration) {
                 return async_recv_until(fast_task::deadline_after(duration));
             }
-#endif
         };
 
         // =========================================================================
@@ -321,25 +317,49 @@ namespace fast_task {
                 if (is_closed())
                     return false;
 
-                size_t pos = enqueue_pos_.load(std::memory_order_relaxed);
-                for (;;) {
-                    slot_t& slot = slots_[index_of(pos)];
-                    const size_t seq = slot.seq.load(std::memory_order_acquire);
-                    const ptrdiff_t diff = static_cast<ptrdiff_t>(seq) - static_cast<ptrdiff_t>(pos * 2);
-                    if (diff == 0) {
-                        if (enqueue_pos_.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed, std::memory_order_relaxed)) {
-                            ::new (static_cast<void*>(slot.storage)) T(std::forward<Args>(args)...);
-                            slot.seq.store(pos * 2 + 1, std::memory_order_seq_cst);
-                            wake_one_receiver();
-                            return true;
+                if constexpr (std::is_nothrow_constructible_v<T, Args&&...>) {
+                    size_t pos = enqueue_pos_.load(std::memory_order_relaxed);
+                    for (;;) {
+                        slot_t& slot = slots_[index_of(pos)];
+                        const size_t seq = slot.seq.load(std::memory_order_acquire);
+                        const ptrdiff_t diff = static_cast<ptrdiff_t>(seq) - static_cast<ptrdiff_t>(pos * 2);
+                        if (diff == 0) {
+                            if (enqueue_pos_.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed, std::memory_order_relaxed)) {
+                                ::new (static_cast<void*>(slot.storage)) T(std::forward<Args>(args)...);
+                                slot.seq.store(pos * 2 + 1, std::memory_order_seq_cst);
+                                wake_one_receiver();
+                                return true;
+                            }
+                        } else if (diff < 0) {
+                            return false; // full
+                        } else {
+                            pos = enqueue_pos_.load(std::memory_order_relaxed);
                         }
-                    } else if (diff < 0) {
-                        return false; // full
-                    } else {
-                        pos = enqueue_pos_.load(std::memory_order_relaxed);
+                        if (is_closed())
+                            return false;
                     }
-                    if (is_closed())
-                        return false;
+                } else {
+                    T tmp(std::forward<Args>(args)...);
+                    size_t pos = enqueue_pos_.load(std::memory_order_relaxed);
+                    for (;;) {
+                        slot_t& slot = slots_[index_of(pos)];
+                        const size_t seq = slot.seq.load(std::memory_order_acquire);
+                        const ptrdiff_t diff = static_cast<ptrdiff_t>(seq) - static_cast<ptrdiff_t>(pos * 2);
+                        if (diff == 0) {
+                            if (enqueue_pos_.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed, std::memory_order_relaxed)) {
+                                ::new (static_cast<void*>(slot.storage)) T(std::move(tmp));
+                                slot.seq.store(pos * 2 + 1, std::memory_order_seq_cst);
+                                wake_one_receiver();
+                                return true;
+                            }
+                        } else if (diff < 0) {
+                            return false; // full
+                        } else {
+                            pos = enqueue_pos_.load(std::memory_order_relaxed);
+                        }
+                        if (is_closed())
+                            return false;
+                    }
                 }
             }
 
@@ -778,20 +798,26 @@ namespace fast_task {
                 if (!head_block_ || head_block_->head == head_block_->tail)
                     return std::nullopt;
                 T* ptr = head_block_->slot(head_block_->head);
-                std::optional<T> res(std::move(*ptr));
-                std::destroy_at(ptr);
-                ++head_block_->head;
-                count_.fetch_sub(1, std::memory_order_release);
-                if (head_block_->head == head_block_->tail) {
-                    if (head_block_->next) {
-                        block_t* old = head_block_;
-                        head_block_ = old->next;
-                        free_block(old);
-                    } else {
-                        head_block_->head = 0;
-                        head_block_->tail = 0;
+                struct destroy_guard {
+                    T* p;
+                    unbounded_channel_impl* self;
+                    ~destroy_guard() noexcept {
+                        std::destroy_at(p);
+                        ++self->head_block_->head;
+                        self->count_.fetch_sub(1, std::memory_order_release);
+                        if (self->head_block_->head == self->head_block_->tail) {
+                            if (self->head_block_->next) {
+                                block_t* old = self->head_block_;
+                                self->head_block_ = old->next;
+                                self->free_block(old);
+                            } else {
+                                self->head_block_->head = 0;
+                                self->head_block_->tail = 0;
+                            }
+                        }
                     }
-                }
+                } dg{ptr, this};
+                std::optional<T> res(std::move(*ptr));
                 return res;
             }
 
@@ -842,7 +868,6 @@ namespace fast_task {
                 return futex::enter_wait_on_address_until(t, &recv_futex_.bits, &check_recv_ready, state, timer_state, time_point, this) != futex::enter_result::parked;
             }
 
-#if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)
             [[nodiscard]] auto async_recv() {
                 return channel_recv_awaiter<unbounded_channel_impl, T>(*this);
             }
@@ -855,7 +880,6 @@ namespace fast_task {
             [[nodiscard]] auto async_recv_for(const std::chrono::duration<Rep, Period>& duration) {
                 return async_recv_until(fast_task::deadline_after(duration));
             }
-#endif
         };
     }
 

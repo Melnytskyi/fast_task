@@ -14,10 +14,8 @@
 #include <atomic>
 #include <vector>
 
-#if FT_HAS_CXX20
     #include "../coroutine/core.hpp"
     #include "../coroutine/detail/lock_misc.hpp"
-#endif
 
 namespace fast_task {
     class FT_API semaphore {
@@ -50,7 +48,6 @@ namespace fast_task {
             return try_lock_until(fast_task::deadline_after(duration));
         }
 
-#if FT_HAS_CXX20
         [[nodiscard]] inline auto async_lock() {
             return detail::async_lock(*this);
         }
@@ -63,7 +60,6 @@ namespace fast_task {
         [[nodiscard]] inline auto async_try_lock_for(const std::chrono::duration<Rep, Period>& duration) {
             return detail::async_try_lock_until(*this, fast_task::deadline_after(duration));
         }
-#endif
     };
 
     //same as semaphore but with checks
@@ -145,7 +141,6 @@ namespace fast_task {
         bool try_lock_for(const std::chrono::duration<Rep, Period>& duration) {
             return try_lock_until(fast_task::deadline_after(duration));
         }
-#if FT_HAS_CXX20
         [[nodiscard]] inline auto async_lock() {
             return detail::async_lock(*this);
         }
@@ -158,7 +153,6 @@ namespace fast_task {
         [[nodiscard]] inline auto async_try_lock_for(const std::chrono::duration<Rep, Period>& duration) {
             return detail::async_try_lock_until(*this, fast_task::deadline_after(duration));
         }
-#endif
     };
 }
 

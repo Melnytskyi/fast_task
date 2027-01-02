@@ -185,13 +185,12 @@ TEST(PoolControl, AbortTasksOnShutdownMarksCancelledAndNotifiesFutures) {
     struct cancel_track_state {
         std::atomic<int>* cancelled = nullptr;
     };
-    static const fast_task::task_vtable vt{
+    static constexpr fast_task::task_vtable vt{
         nullptr,
-        [](void* p) {
+        [](void* p) noexcept {
             static_cast<cancel_track_state*>(p)->cancelled->fetch_add(1, std::memory_order_acq_rel);
         },
         [](void*) {},
-        nullptr,
         nullptr,
         false
     };

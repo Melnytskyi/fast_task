@@ -21,16 +21,15 @@
 
 namespace fast_task::file {
     int64_t file_manager::_file_size() {
-        int64_t size = 0;
-        struct stat st;
+        struct stat st{};
         if (fstat(_handle, &st) == 0)
-            size = st.st_size;
-        return size;
+            return st.st_size;
+        return -1;
     }
 
-    bool file_manager::try_nowait_read(uint64_t offset, char* buf, uint32_t size, bool required_full, uint32_t& out_bytes, io_errors& out_err) noexcept {
+    bool file_manager::try_nowait_read(uint64_t offset, char* buf, uint32_t size, bool required_full, uint32_t& out_bytes, io_error& out_err) noexcept {
         out_bytes = 0;
-        out_err = io_errors::no_error;
+        out_err = io_error::none;
         const uint8_t mode = fast_io_mode.load(std::memory_order_relaxed);
         if (mode == mode_async_only)
             return false;
@@ -57,7 +56,7 @@ namespace fast_task::file {
             } else if (n == 0) {
                 if (mode == mode_unknown)
                     fast_io_mode.store(mode_rwf_nowait, std::memory_order_relaxed);
-                out_err = (!required_full) ? io_errors::no_error : io_errors::eof;
+                out_err = (!required_full) ? io_error::none : io_error::eof;
                 return true;
             } else {
                 const int err = errno;
@@ -91,9 +90,9 @@ namespace fast_task::file {
 #endif
     }
 
-    bool file_manager::try_nowait_write(uint64_t offset, const char* buf, uint32_t size, uint32_t& out_bytes, io_errors& out_err) noexcept {
+    bool file_manager::try_nowait_write(uint64_t offset, const char* buf, uint32_t size, uint32_t& out_bytes, io_error& out_err) noexcept {
         out_bytes = 0;
-        out_err = io_errors::no_error;
+        out_err = io_error::none;
         const uint8_t mode = fast_io_mode.load(std::memory_order_relaxed);
         if (mode == mode_async_only)
             return false;
@@ -123,7 +122,7 @@ namespace fast_task::file {
                 if (write_eagain_streak.load(std::memory_order_relaxed) != 0)
                     write_eagain_streak.store(0, std::memory_order_relaxed);
             } else if (n == 0) {
-                out_err = io_errors::eof;
+                out_err = io_error::eof;
                 return true;
             } else {
                 const int err = errno;
@@ -161,32 +160,34 @@ namespace fast_task::file {
 
     uint32_t file_manager::run_blocking_native_read(uint64_t offset, uint8_t* data, uint32_t size, bool require_all) {
         if (!begin_op())
-            internal::io_error_to_exception(io_errors::operation_canceled);
+            internal::io_error_to_exception(io_error::canceled);
         uint32_t done = 0;
-        io_errors err = io_errors::no_error;
+        io_error err = io_error::none;
         finish_direct_read(_handle, offset, reinterpret_cast<char*>(data), size, require_all, done, err);
         end_op();
-        if (err != io_errors::no_error)
+        if (err != io_error::none)
             internal::io_error_to_exception(err);
         return done;
     }
 
     uint32_t file_manager::run_blocking_native_write(uint64_t offset, const uint8_t* data, uint32_t size) {
         if (!begin_op())
-            internal::io_error_to_exception(io_errors::operation_canceled);
+            internal::io_error_to_exception(io_error::canceled);
         uint32_t done = 0;
-        io_errors err = io_errors::no_error;
+        io_error err = io_error::none;
         finish_direct_write(_handle, offset, reinterpret_cast<const char*>(data), size, done, err);
         end_op();
-        if (err != io_errors::no_error)
+        if (err != io_error::none)
             internal::io_error_to_exception(err);
         return done;
     }
 
-    file_manager* file_manager::open(const std::filesystem::path& path, open_mode open, on_open_action action, [[maybe_unused]] share_mode share, file_flags flags, pointer_mode pmode, std::string* err_out) {
-        auto set_err = [&](const char* msg) -> file_manager* {
+    file_manager* file_manager::open(const std::filesystem::path& path, open_mode open, on_open_action action, [[maybe_unused]] share_mode share, file_flags flags, pointer_mode pmode, std::string* err_out, io_error* err_code_out) {
+        auto set_err = [&](const char* msg, io_error code) -> file_manager* {
             if (err_out)
                 *err_out = msg;
+            if (err_code_out)
+                *err_code_out = code;
             return nullptr;
         };
         int mode = O_CLOEXEC;
@@ -209,7 +210,7 @@ namespace fast_task::file {
             mode |= O_RDWR;
             break;
         default:
-            return set_err("Invalid open mode, expected read, write, read_write or append");
+            return set_err("Invalid open mode, expected read, write, read_write or append", io_error::invalid_argument);
         }
         switch (action) {
         case on_open_action::open:
@@ -227,7 +228,7 @@ namespace fast_task::file {
             mode |= O_TRUNC;
             break;
         default:
-            return set_err("Invalid open action, expected open, always_new, create_new, open_exists or truncate_exists");
+            return set_err("Invalid open action, expected open, always_new, create_new, open_exists or truncate_exists", io_error::invalid_argument);
         }
 
 #ifdef __linux__
@@ -241,23 +242,25 @@ namespace fast_task::file {
         }
 #endif
         if (fd == -1) {
-            switch (errno) {
+            const int saved = errno;
+            const io_error code = fast_task::detail::io_error_from_errno(saved);
+            switch (saved) {
             case ENOENT:
-                return set_err("FileException, File not found");
+                return set_err("FileException, File not found", code);
             case EACCES:
             case EPERM:
-                return set_err("FileException, Access denied");
+                return set_err("FileException, Access denied", code);
             case EEXIST:
-                return set_err("FileException, File exists");
+                return set_err("FileException, File exists", code);
             case EISDIR:
-                return set_err("FileException, File invalid");
+                return set_err("FileException, File invalid", code);
             case EFBIG:
-                return set_err("FileException, File too large");
+                return set_err("FileException, File too large", code);
             case E2BIG:
             case EINVAL:
-                return set_err("FileException, Invalid parameter");
+                return set_err("FileException, Invalid parameter", code);
             default:
-                return set_err("FileException, Unknown error");
+                return set_err("FileException, Unknown error", code);
             }
         }
 

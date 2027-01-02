@@ -22,11 +22,9 @@
 #include <stdexcept>
 #include <utility>
 
-#if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)
     #include "../coroutine/core.hpp"
     #include <concepts>
     #include <coroutine>
-#endif
 
 namespace fast_task {
     // Wait-free Single-Producer / Single-Consumer bounded ring buffer channel.
@@ -68,7 +66,7 @@ namespace fast_task {
         bool has_space() const noexcept {
             const size_t h = head_.load(std::memory_order_seq_cst);
             const size_t t = tail_.load(std::memory_order_seq_cst);
-            return h >= t && (h - t) < capacity_;
+            return (h - t) < capacity_;
         }
 
         static futex::check_result check_recv_ready(void* addr, void* user_data) noexcept {
@@ -104,8 +102,8 @@ namespace fast_task {
 
         // Capacity is rounded up to the next power of 2 (minimum 2) for single-cycle bitmask indexing.
         explicit spsc_channel(size_t min_capacity) {
-            if (min_capacity == 0)
-                throw std::invalid_argument("spsc_channel capacity must be >= 1");
+            if (min_capacity == 0 || min_capacity > (size_t(1) << (sizeof(size_t) * 8 - 1)))
+                throw std::invalid_argument("spsc_channel capacity out of range");
             size_t cap = std::bit_ceil(min_capacity < 2 ? size_t(2) : min_capacity);
             capacity_ = cap;
             mask_ = cap - 1;
@@ -145,7 +143,7 @@ namespace fast_task {
         size_t size() const noexcept {
             const size_t h = head_.load(std::memory_order_acquire);
             const size_t t = tail_.load(std::memory_order_acquire);
-            return h >= t ? (h - t) : 0;
+            return h - t;
         }
 
         bool empty() const noexcept {
@@ -185,9 +183,16 @@ namespace fast_task {
                     return std::nullopt;
             }
             slot_t& slot = slots_[t & mask_];
+            struct destroy_guard {
+                T* p;
+                std::atomic<size_t>& tail;
+                size_t next;
+                ~destroy_guard() noexcept {
+                    std::destroy_at(p);
+                    tail.store(next, std::memory_order_release);
+                }
+            } dg{slot.ptr(), tail_, t + 1};
             std::optional<T> res(std::move(*slot.ptr()));
-            std::destroy_at(slot.ptr());
-            tail_.store(t + 1, std::memory_order_release);
             std::atomic_thread_fence(std::memory_order_seq_cst);
             wake_sender();
             return res;
@@ -217,7 +222,6 @@ namespace fast_task {
             return futex::enter_wait_on_address_until(t, &recv_futex_.bits, &check_recv_ready, state, timer_state, time_point, this) != futex::enter_result::parked;
         }
 
-#if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)
         [[nodiscard]] auto async_send(T value) {
             return detail::channel_send_awaiter<spsc_channel, T>(*this, std::move(value));
         }
@@ -243,7 +247,6 @@ namespace fast_task {
         [[nodiscard]] auto async_recv_for(const std::chrono::duration<Rep, Period>& duration) {
             return async_recv_until(fast_task::deadline_after(duration));
         }
-#endif
     };
 }
 

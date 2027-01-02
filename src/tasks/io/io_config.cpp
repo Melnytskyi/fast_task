@@ -165,6 +165,42 @@ namespace fast_task::io {
                        !worker_io::has_any_in_flight();
             }
 
+            bool ops_poll_false(int) { return false; }
+            bool ops_cancel_false() noexcept { return false; }
+            bool ops_ready_false() noexcept { return false; }
+            void ops_wake_noop() noexcept {}
+
+            bool ops_poll_worker(int timeout_ms) {
+                if (auto lease = acquire_backend(reactor_context(), true))
+                    return lease->poll(timeout_ms);
+                return false;
+            }
+
+            bool ops_cancel_worker() noexcept {
+                auto& ctx = reactor_context();
+                if (ctx.drain_state.load(std::memory_order_acquire) != 0)
+                    return false;
+                if (auto lease = acquire_backend(ctx, false)) {
+                    try {
+                        return lease->poll(1);
+                    } catch (...) {
+                        return false;
+                    }
+                }
+                return false;
+            }
+
+            bool ops_ready_any() noexcept {
+                if (auto lease = acquire_backend(reactor_context(), false))
+                    return lease->has_ready_work();
+                return false;
+            }
+
+            void ops_wake_any() noexcept {
+                if (auto lease = acquire_backend(reactor_context(), false))
+                    lease->wake();
+            }
+
             void publish_config_atomics(
                 const io_runtime_config& next,
                 bool dedicated,
@@ -176,6 +212,10 @@ namespace fast_task::io {
                 {
                     fast_task::lock_guard snap_lk(st.cfg_snap_lock);
                     st.cfg = next;
+                    if (next.kind == active_backend_kind::custom && next.custom.vtable) {
+                        st.cfg.custom_vtable_copy = *next.custom.vtable;
+                        st.cfg.custom.vtable = &st.cfg.custom_vtable_copy;
+                    }
                 }
                 auto& cfg_g = reactor_context().config;
                 cfg_g.active_backend.store(static_cast<uint8_t>(to_public_backend(next.kind)), std::memory_order_release);
@@ -188,11 +228,11 @@ namespace fast_task::io {
                     std::memory_order_release
                 );
                 using ops_t = io_reactor_context::io_dispatch_ops;
-                static const ops_t disabled_ops{ops_t::cap_disabled, nullptr, nullptr, nullptr, nullptr};
-                static const ops_t dedicated_ops{ops_t::cap_dedicated_poll, nullptr, nullptr, nullptr, nullptr};
-                static const ops_t dedicated_pipes_ops{ops_t::cap_dedicated_poll | ops_t::cap_sendfile_pipes, nullptr, nullptr, nullptr, nullptr};
-                static const ops_t worker_pipes_ops{ops_t::cap_sendfile_pipes, nullptr, nullptr, nullptr, nullptr};
-                static const ops_t worker_no_pipes_ops{0u, nullptr, nullptr, nullptr, nullptr};
+                static const ops_t disabled_ops{ops_t::cap_disabled, &ops_poll_false, &ops_cancel_false, &ops_ready_false, &ops_wake_noop};
+                static const ops_t dedicated_ops{ops_t::cap_dedicated_poll, &ops_poll_false, nullptr, &ops_ready_any, &ops_wake_any};
+                static const ops_t dedicated_pipes_ops{ops_t::cap_dedicated_poll | ops_t::cap_sendfile_pipes, &ops_poll_false, nullptr, &ops_ready_any, &ops_wake_any};
+                static const ops_t worker_pipes_ops{ops_t::cap_sendfile_pipes, &ops_poll_worker, &ops_cancel_worker, &ops_ready_any, &ops_wake_any};
+                static const ops_t worker_no_pipes_ops{0u, &ops_poll_worker, &ops_cancel_worker, &ops_ready_any, &ops_wake_any};
 
                 bool need_pipes = false;
 #if FT_HAS_IO_URING
@@ -291,6 +331,22 @@ namespace fast_task::io {
             auto& st = cfg_state();
             fast_task::lock_guard lk(st.cfg_snap_lock);
             return st.cfg;
+        }
+
+        void notify_auto_fallback_backend(active_backend_kind actual_kind) noexcept {
+            auto& st = cfg_state();
+            io_runtime_config next{};
+            bool dedicated = false;
+            uint8_t submit_batch = 32;
+            {
+                fast_task::lock_guard lk(st.cfg_snap_lock);
+                next = st.cfg;
+                next.kind = actual_kind;
+                dedicated = reactor_context().config.dedicated_polling.load(std::memory_order_acquire);
+                submit_batch = reactor_context().config.submit_batch_size.load(std::memory_order_relaxed);
+            }
+            const bool worker_uring_on = (actual_kind == active_backend_kind::io_uring);
+            publish_config_atomics(next, dedicated, worker_uring_on, submit_batch, /*mark_initialized=*/true);
         }
 
         void stop_dedicated_pollers() noexcept {

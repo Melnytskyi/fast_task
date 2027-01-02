@@ -18,11 +18,9 @@
 #include <stdexcept>
 #include <utility>
 
-#if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)
     #include "../coroutine/core.hpp"
     #include <concepts>
     #include <coroutine>
-#endif
 
 namespace fast_task {
     // Task/coroutine/native-thread-friendly std::latch backed by fast_task::futex.
@@ -102,12 +100,13 @@ namespace fast_task {
         }
 
         bool enter_wait_until(const task& t, enter_state& state, enter_state& timer_state, fast_task::time_point time_point) {
-            if (try_wait())
+            if (try_wait()) {
+                detail::mark_task_wait_ready(t);
                 return true;
+            }
             return futex::enter_wait_on_address_until(t, &state_, &check_zero, state, timer_state, time_point) != futex::enter_result::parked;
         }
 
-#if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)
         [[nodiscard]] auto async_wait() {
             return detail::event_wait_awaiter<latch>{{}, *this};
         }
@@ -120,7 +119,6 @@ namespace fast_task {
         [[nodiscard]] auto async_wait_for(const std::chrono::duration<Rep, Period>& duration) {
             return async_wait_until(fast_task::deadline_after(duration));
         }
-#endif
     };
 
     namespace detail {
@@ -137,11 +135,10 @@ namespace fast_task {
         static constexpr uint64_t WAITER_BIT = 1ull << 1;
         static constexpr unsigned FUTEX_PHASE_SHIFT = 8;
 
-        static constexpr uint64_t PHASE_SHIFT = 32;
-        static constexpr uint64_t COUNT_MASK = 0xFFFFFFFFull;
-
-        std::atomic<uint64_t> state_;
-        std::atomic<uint32_t> expected_;
+        fast_task::native::spin_lock lock_{};
+        uint32_t phase_ = 0;
+        uint32_t remaining_ = 0;
+        uint32_t expected_ = 0;
         std::atomic<uint64_t> phase_futex_[2];
         CompletionFunction completion_;
 
@@ -170,15 +167,16 @@ namespace fast_task {
         void complete_phase(uint32_t completed_phase, uint32_t next_expected) noexcept {
             completion_();
             const uint32_t next_phase = completed_phase + 1;
-            // Reset next phase's futex word tagged with next_phase BEFORE exposing next_phase in state_.
+            // Reset next phase's futex word tagged with next_phase BEFORE exposing next_phase.
             phase_futex_[next_phase & 1u].store(static_cast<uint64_t>(next_phase) << FUTEX_PHASE_SHIFT, std::memory_order_release);
-            const uint64_t next_state = (static_cast<uint64_t>(next_phase) << PHASE_SHIFT) | next_expected;
-            state_.store(next_state, std::memory_order_release);
+            {
+                fast_task::lock_guard<fast_task::native::spin_lock> guard(lock_);
+                phase_ = next_phase;
+                remaining_ = next_expected;
+            }
 
             auto& pf = phase_futex_[completed_phase & 1u];
             void* pf_addr = &pf;
-            // Publish OPEN_BIT and clear WAITER_BIT atomically BEFORE waking without a pre_release
-            // callback so a waiter observing open cannot destroy/reuse `barrier` under the waker.
             const uint64_t prev = pf.exchange((static_cast<uint64_t>(completed_phase) << FUTEX_PHASE_SHIFT) | OPEN_BIT, std::memory_order_acq_rel);
             if ((prev & WAITER_BIT) != 0)
                 futex::wake_on_address(pf_addr, SIZE_MAX);
@@ -188,11 +186,11 @@ namespace fast_task {
         using arrival_token = uint32_t;
 
         explicit barrier(std::ptrdiff_t expected, CompletionFunction f = CompletionFunction())
-            : state_(static_cast<uint64_t>(expected)),
+            : remaining_(static_cast<uint32_t>(expected)),
               expected_(static_cast<uint32_t>(expected)),
               completion_(std::move(f)) {
-            if (expected <= 0)
-                throw std::invalid_argument("fast_task::barrier expected count must be > 0");
+            if (expected <= 0 || static_cast<uint64_t>(expected) > UINT32_MAX)
+                throw std::invalid_argument("fast_task::barrier expected count must be in [1, UINT32_MAX]");
             phase_futex_[0].store(0ull << FUTEX_PHASE_SHIFT, std::memory_order_relaxed);
             phase_futex_[1].store(1ull << FUTEX_PHASE_SHIFT, std::memory_order_relaxed);
         }
@@ -203,29 +201,29 @@ namespace fast_task {
         barrier& operator=(barrier&&) = delete;
 
         [[nodiscard]] arrival_token arrive(std::ptrdiff_t update = 1) noexcept {
-            const uint32_t delta = static_cast<uint32_t>(update);
-            uint64_t cur = state_.load(std::memory_order_acquire);
+            const uint32_t delta = (update <= 0) ? 0u : (static_cast<uint64_t>(update) > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(update));
+            uint32_t completed_phase = 0;
+            uint32_t next_exp = 0;
+            bool should_complete = false;
             for (;;) {
-                const uint32_t phase = static_cast<uint32_t>(cur >> PHASE_SHIFT);
-                const uint32_t rem = static_cast<uint32_t>(cur & COUNT_MASK);
-                if (rem == 0) {
-                    cur = state_.load(std::memory_order_acquire);
-                    continue;
-                }
-                if (rem <= delta) {
-                    const uint32_t next_exp = expected_.load(std::memory_order_acquire);
-                    // Claim completion by setting remaining to 0 in current phase.
-                    const uint64_t zero_state = static_cast<uint64_t>(phase) << PHASE_SHIFT;
-                    if (state_.compare_exchange_weak(cur, zero_state, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                        complete_phase(phase, next_exp);
-                        return phase;
+                {
+                    fast_task::lock_guard<fast_task::native::spin_lock> guard(lock_);
+                    if (remaining_ == 0)
+                        continue;
+                    completed_phase = phase_;
+                    if (remaining_ <= delta) {
+                        remaining_ = 0;
+                        next_exp = expected_;
+                        should_complete = true;
+                        break;
                     }
-                } else {
-                    const uint64_t next_state = (static_cast<uint64_t>(phase) << PHASE_SHIFT) | (rem - delta);
-                    if (state_.compare_exchange_weak(cur, next_state, std::memory_order_acq_rel, std::memory_order_acquire))
-                        return phase;
+                    remaining_ -= delta;
+                    return completed_phase;
                 }
             }
+            if (should_complete)
+                complete_phase(completed_phase, next_exp);
+            return completed_phase;
         }
 
         void wait(arrival_token token) {
@@ -239,27 +237,27 @@ namespace fast_task {
         }
 
         void arrive_and_drop() noexcept {
-            const uint32_t next_exp = expected_.fetch_sub(1, std::memory_order_acq_rel) - 1;
-            uint64_t cur = state_.load(std::memory_order_acquire);
+            uint32_t completed_phase = 0;
+            uint32_t next_exp = 0;
+            bool should_complete = false;
             for (;;) {
-                const uint32_t phase = static_cast<uint32_t>(cur >> PHASE_SHIFT);
-                const uint32_t rem = static_cast<uint32_t>(cur & COUNT_MASK);
-                if (rem == 0) {
-                    cur = state_.load(std::memory_order_acquire);
+                fast_task::lock_guard<fast_task::native::spin_lock> guard(lock_);
+                if (remaining_ == 0)
                     continue;
+                if (expected_ > 0)
+                    --expected_;
+                completed_phase = phase_;
+                if (remaining_ <= 1) {
+                    remaining_ = 0;
+                    next_exp = expected_;
+                    should_complete = true;
+                    break;
                 }
-                if (rem <= 1) {
-                    const uint64_t zero_state = static_cast<uint64_t>(phase) << PHASE_SHIFT;
-                    if (state_.compare_exchange_weak(cur, zero_state, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                        complete_phase(phase, next_exp);
-                        return;
-                    }
-                } else {
-                    const uint64_t next_state = (static_cast<uint64_t>(phase) << PHASE_SHIFT) | (rem - 1);
-                    if (state_.compare_exchange_weak(cur, next_state, std::memory_order_acq_rel, std::memory_order_acquire))
-                        return;
-                }
+                --remaining_;
+                return;
             }
+            if (should_complete)
+                complete_phase(completed_phase, next_exp);
         }
 
         bool enter_wait(const task& t, enter_state& state, arrival_token token) {
@@ -274,7 +272,6 @@ namespace fast_task {
             ) != futex::enter_result::parked;
         }
 
-#if __cplusplus >= 202002 || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002)
     private:
         struct wait_awaiter {
             enter_state state;
@@ -301,7 +298,6 @@ namespace fast_task {
         [[nodiscard]] auto async_arrive_and_wait() {
             return wait_awaiter{{}, *this, arrive()};
         }
-#endif
     };
 }
 

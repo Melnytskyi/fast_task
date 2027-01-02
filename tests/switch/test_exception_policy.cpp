@@ -20,20 +20,23 @@ TEST_F(ExceptionPolicyTest, NormalTaskCompletes) {
     EXPECT_TRUE(ok);
 }
 
-TEST_F(ExceptionPolicyTest, ExceptionReachesExHandle) {
+TEST_F(ExceptionPolicyTest, ExceptionReachesUnhandledHandler) {
     bool caught = false;
-    auto t = fast_task::task::create(
-        [] { throw std::runtime_error("policy_test"); },
-        [&](const std::exception_ptr& ep) {
+    fast_task::set_unhandled_exception_handler(
+        [](std::exception_ptr ep, void* ud) noexcept {
+            auto* out = static_cast<bool*>(ud);
             try {
                 std::rethrow_exception(ep);
             } catch (const std::runtime_error& e) {
-                caught = (std::string(e.what()) == "policy_test");
+                *out = (std::string(e.what()) == "policy_test");
             }
-        }
+        },
+        &caught
     );
+    auto t = fast_task::task::create([] { throw std::runtime_error("policy_test"); });
     fast_task::scheduler::start(t);
     t.await_task();
+    fast_task::reset_unhandled_exception_handler();
     EXPECT_TRUE(caught);
 }
 
@@ -47,10 +50,14 @@ TEST_F(ExceptionPolicyTest, RunTaskHelperRethrows) {
 TEST_F(ExceptionPolicyTest, NestedExceptionFromChildTask) {
     std::atomic<bool> child_threw{false};
     run_task([&] {
-        auto child = fast_task::task::create(
-            [] { throw std::invalid_argument("child"); },
-            [&](const std::exception_ptr&) { child_threw = true; }
-        );
+        auto child = fast_task::task::create([&] {
+            try {
+                throw std::invalid_argument("child");
+            } catch (...) {
+                fast_task::rethrow_if_unwind();
+                child_threw = true;
+            }
+        });
         fast_task::scheduler::start(child);
         child.await_task();
     });

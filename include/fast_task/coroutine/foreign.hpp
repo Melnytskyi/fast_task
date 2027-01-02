@@ -11,7 +11,6 @@
 #include "../task/task.hpp"
 #include "promise.hpp"
 
-#if FT_HAS_CXX20
     #include <concepts>
     #include <coroutine>
     #include <type_traits>
@@ -27,13 +26,13 @@ namespace fast_task {
     //   template <> struct fast_task::foreign_coro_traits<MyPromise> {
     //       static constexpr bool enabled = true;
     //       static fast_task::task make_bridge_task(std::coroutine_handle<MyPromise> h) {
-    //           static fast_task::task_vtable vt{
+    //           static constexpr fast_task::task_vtable vt{
     //               nullptr, nullptr,
     //               [](void* addr) {
     //                   auto handle = std::coroutine_handle<MyPromise>::from_address(addr);
     //                   handle.promise().executor()->post([handle] { handle.resume(); });
     //               },
-    //               nullptr, nullptr, false
+    //               nullptr, false
     //           };
     //           return fast_task::task(h.address(), &vt, false, true);
     //       }
@@ -55,13 +54,12 @@ namespace fast_task {
         static constexpr bool enabled = true;
 
         static task make_bridge_task(std::coroutine_handle<Promise> h) {
-            static task_vtable vt{
+            static constexpr task_vtable vt{
                 nullptr,
                 nullptr,
                 [](void* addr) {
                     std::coroutine_handle<>::from_address(addr).resume();
                 },
-                nullptr,
                 nullptr,
                 false
             };
@@ -98,5 +96,4 @@ namespace fast_task {
     } // namespace detail
 } // namespace fast_task
 
-#endif /* FT_HAS_CXX20 */
 #endif /* FAST_TASK_INCLUDE_COROUTINE_FOREIGN */

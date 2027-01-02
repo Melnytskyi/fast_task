@@ -9,6 +9,7 @@
 
 #include "../../clock.hpp"
 #include "../../coroutine/core.hpp"
+#include "../../io_error.hpp"
 #include "../../polyfill/expected.hpp"
 #include "../../task/enter_state.hpp"
 #include <chrono>
@@ -20,7 +21,6 @@
 #include <vector>
 
 namespace fast_task::file {
-    enum class io_errors : uint8_t;
     struct opaque_file_state;
     template <class T>
     class io_operation;
@@ -29,7 +29,7 @@ namespace fast_task::file {
     namespace detail {
         FT_API void io_operation_release(void* slot) noexcept;
         FT_API void io_operation_cancel(void* slot) noexcept;
-        FT_API void throw_io_error(io_errors error);
+        FT_API void throw_io_error(io_error error);
         FT_API bool file_state_timed_out(const opaque_file_state& state) noexcept;
 
         // C++20 awaiter for eager, movable file::io_operation<T> handles.
@@ -57,7 +57,7 @@ namespace fast_task::file {
                 Timed,
                 std::conditional_t<std::is_void_v<T>, bool, std::optional<T>>,
                 T>;
-            using final_ret_t = std::conditional_t<Expect, polyfill::expected<raw_ret_t, io_errors>, raw_ret_t>;
+            using final_ret_t = std::conditional_t<Expect, polyfill::expected<raw_ret_t, io_error>, raw_ret_t>;
 
         public:
             explicit io_op_awaiter(storage_t op, fast_task::time_point dl = (fast_task::time_point::max)()) noexcept
@@ -213,7 +213,7 @@ namespace fast_task::file {
                 Timed,
                 std::conditional_t<std::is_void_v<Result>, bool, std::optional<Result>>,
                 Result>;
-            using final_ret_t = std::conditional_t<Expect, polyfill::expected<raw_ret_t, io_errors>, raw_ret_t>;
+            using final_ret_t = std::conditional_t<Expect, polyfill::expected<raw_ret_t, io_error>, raw_ret_t>;
 
         public:
             explicit file_lazy_awaiter(Starter s, fast_task::time_point dl = (fast_task::time_point::max)())
@@ -244,7 +244,7 @@ namespace fast_task::file {
 
             final_ret_t await_resume() {
                 if constexpr (Timed) {
-                    if (timed_out_early_ || file_state_timed_out(state_)) {
+                    if (timed_out_early_) {
                         if constexpr (std::is_void_v<Result>)
                             return false;
                         else
@@ -252,7 +252,15 @@ namespace fast_task::file {
                     }
                 }
                 const auto err = state_.get_error();
-                if (err != io_errors::no_error) {
+                if constexpr (Timed) {
+                    if (err == io_error::canceled && file_state_timed_out(state_)) {
+                        if constexpr (std::is_void_v<Result>)
+                            return false;
+                        else
+                            return std::nullopt;
+                    }
+                }
+                if (err != io_error::none) {
                     if constexpr (Expect)
                         return polyfill::unexpected(err);
                     else

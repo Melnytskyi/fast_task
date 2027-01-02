@@ -398,8 +398,8 @@ namespace fast_task::net {
         call_wait_sync_resolve([&](const task& t) {
             return enter_resolve(t, state, res, host, service, preferred_family);
         });
-        if (auto ec = state.get_error_code())
-            throw std::system_error(ec, "address::resolve failed");
+        if (auto err = state.get_io_error(); err != io_error::none)
+            throw io_exception(err, "address::resolve failed");
         return res;
     }
 
@@ -409,8 +409,8 @@ namespace fast_task::net {
         call_wait_sync_resolve([&](const task& t) {
             return enter_resolve(t, state, res, host, service, port, preferred_family);
         });
-        if (auto ec = state.get_error_code())
-            throw std::system_error(ec, "address::resolve failed");
+        if (auto err = state.get_io_error(); err != io_error::none)
+            throw io_exception(err, "address::resolve failed");
         return res;
     }
 
@@ -424,8 +424,8 @@ namespace fast_task::net {
         call_wait_sync_resolve([&](const task& t) {
             return enter_resolve_multiple(t, state, res, host, service, preferred_family);
         });
-        if (auto ec = state.get_error_code())
-            throw std::system_error(ec, "address::resolve_multiple failed");
+        if (auto err = state.get_io_error(); err != io_error::none)
+            throw io_exception(err, "address::resolve_multiple failed");
         return res;
     }
 
@@ -435,8 +435,8 @@ namespace fast_task::net {
         call_wait_sync_resolve([&](const task& t) {
             return enter_resolve_multiple(t, state, res, host, service, port, preferred_family);
         });
-        if (auto ec = state.get_error_code())
-            throw std::system_error(ec, "address::resolve_multiple failed");
+        if (auto err = state.get_io_error(); err != io_error::none)
+            throw io_exception(err, "address::resolve_multiple failed");
         return res;
     }
 

@@ -72,7 +72,7 @@ namespace fast_task::this_task {
             return false;
         if (!target || !loc->curr_task)
             return false;
-        if (loc->ex_ptr)
+        if (loc->yield_request)
             return false;
         if (loc->transfer_state.pending)
             return false;
@@ -154,12 +154,12 @@ namespace fast_task::this_task {
 
     void sleep_until(fast_task::time_point time_point) {
         if (auto* loc = get_loc(); loc && loc->is_task_thread) {
-            if (fast_task::is_no_deadline(time_point) || fast_task::clock::now() >= time_point) {
+            if (!fast_task::is_no_deadline(time_point) && fast_task::clock::now() >= time_point) {
                 get_data(loc->curr_task).set_time_end(true);
                 return;
             }
             timer_node timer{};
-            if (time_point != fast_task::time_point::max()) {
+            if (!fast_task::is_no_deadline(time_point)) {
                 loc->pending_timer = time_point;
                 loc->pending_timer_node = &timer;
             }
@@ -173,9 +173,9 @@ namespace fast_task::this_task {
         auto* loc = get_loc();
         if (!loc || !loc->is_task_thread)
             return true;
-        if (fast_task::is_no_deadline(time_point) || fast_task::clock::now() >= time_point)
+        if (!fast_task::is_no_deadline(time_point) && fast_task::clock::now() >= time_point)
             return true;
-        if (time_point != fast_task::time_point::max()) {
+        if (!fast_task::is_no_deadline(time_point)) {
             loc->pending_timer = time_point;
             loc->pending_timer_node = st.use<timer_node>();
         }

@@ -279,7 +279,11 @@ namespace fast_task::io::detail {
                         const bool has_sq = io_uring_sq_ready(&core.ring) != 0;
                         const bool has_overflow = io_uring_cq_has_overflow(&core.ring);
                         if (has_sq || has_overflow) {
-                            const int sret = core.submit_ring();
+                            int sret = 0;
+                            {
+                                std::lock_guard rg(in_ring_mtx);
+                                sret = core.submit_ring();
+                            }
                             if (sret < 0 && sret != -EINTR && sret != -EBUSY && sret != -EAGAIN) {
                                 if (sret == -EBADF || sret == -ENXIO)
                                     fail_in_ring_on_fatal(sret);

@@ -114,6 +114,24 @@ namespace fast_task {
         );
     }
 
+    void task_object::mark_wait_ready() noexcept {
+        constexpr uint64_t time_end_bit = static_cast<uint64_t>(state_f::time_end);
+        constexpr uint64_t awaked_bit = static_cast<uint64_t>(state_f::awaked);
+        uint64_t cur = control.load(std::memory_order_relaxed);
+        while (!control.compare_exchange_weak(
+            cur, (cur & ~time_end_bit) | awaked_bit, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+        }
+    }
+
+    void task_object::mark_wait_timed_out() noexcept {
+        constexpr uint64_t time_end_bit = static_cast<uint64_t>(state_f::time_end);
+        constexpr uint64_t awaked_bit = static_cast<uint64_t>(state_f::awaked);
+        uint64_t cur = control.load(std::memory_order_relaxed);
+        while (!control.compare_exchange_weak(
+            cur, (cur & ~awaked_bit) | time_end_bit, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+        }
+    }
+
     void task_object::set_is_restartable(bool on) noexcept {
         set_flag<state_f::is_restartable>(control, on);
     }
@@ -381,11 +399,15 @@ namespace fast_task {
     }
 
     bool task_object::enter_wait_until(const task& waiter, enter_state& st, enter_state& timer_state, fast_task::time_point time_point) {
-        if (is_ended())
+        if (is_ended()) {
+            get_data(waiter).mark_wait_ready();
             return true;
+        }
         const uint64_t prev = control.fetch_or(ctrl_waiter_hint_bit, std::memory_order_seq_cst);
-        if (extract_status(prev) == status_e::ended)
+        if (extract_status(prev) == status_e::ended) {
+            get_data(waiter).mark_wait_ready();
             return true;
+        }
         return futex::enter_wait_on_address_until(waiter, this, &check_task_ended, st, timer_state, time_point) != futex::enter_result::parked;
     }
 
@@ -440,12 +462,12 @@ namespace fast_task {
                     ov->on_destruct(ov);
             }
 
+            release_fiber_header(*obj);
             if (obj->vtable && obj->vtable->on_destruct &&
                 (ctrl & static_cast<uint64_t>(task_object::state_f::is_destructed)) == 0)
                 obj->vtable->on_destruct(obj->user_data());
 
             destroy_task_local_storage(*obj);
-            release_fiber_header(*obj);
 
             const bool ended = init_st == task_object::status_e::ended;
             const bool completed = (ctrl & static_cast<uint64_t>(task_object::state_f::completed)) != 0;
@@ -473,8 +495,8 @@ namespace fast_task {
                 task_object::with_status(ctrl, task_object::status_e::released),
                 std::memory_order_release
             );
-            get_alloc_loc().task_cache.deallocate(obj);
             FT_DEBUG_ONLY(unregister_object(obj));
+            get_alloc_loc().task_cache.deallocate(obj);
         }
     }
 

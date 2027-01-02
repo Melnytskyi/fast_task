@@ -71,12 +71,11 @@ namespace fast_task {
         template <class DerivedPromise>
         inline task make_coro_task(std::coroutine_handle<DerivedPromise> h_promise) {
             std::coroutine_handle<> h_frame = h_promise;
-            static task_vtable vt = {
+            static constexpr task_vtable vt = {
                 nullptr,
                 nullptr,
                 &coro_resume_thunk<DerivedPromise>,
-                nullptr,
-                [](void* handle_addr) {
+                [](void* handle_addr) noexcept {
                     std::coroutine_handle<>::from_address(handle_addr).destroy();
                 },
                 false

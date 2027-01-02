@@ -24,7 +24,7 @@ namespace fast_task::file {
     namespace internal {
         FT_API_LOCAL void sync_file_state_noop_dtor(void*) noexcept;
 
-        [[noreturn]] void io_error_to_exception(io_errors error);
+        [[noreturn]] void io_error_to_exception(io_error error);
 
         // --- Pooled direct-completion future helpers ---
         template <typename T>
@@ -66,26 +66,57 @@ namespace fast_task::file {
             };
             switch (off_mode) {
             case pointer_offset::begin:
+                if (offset < 0)
+                    return false;
                 assign(static_cast<uint64_t>(offset));
                 return true;
             case pointer_offset::current: {
-                const uint64_t delta = static_cast<uint64_t>(offset);
+                auto add_checked = [](uint64_t base, int64_t off, uint64_t& out) noexcept -> bool {
+                    if (off < 0) {
+                        const uint64_t mag = static_cast<uint64_t>(-(off + 1)) + 1u;
+                        if (mag > base)
+                            return false;
+                        out = base - mag;
+                        return true;
+                    }
+                    out = base + static_cast<uint64_t>(off);
+                    return true;
+                };
                 if (pmode == pointer_mode::separated) {
-                    if (ptr == pointer::read)
-                        read_pointer.fetch_add(delta, std::memory_order_acq_rel);
-                    else if (ptr == pointer::write)
-                        write_pointer.fetch_add(delta, std::memory_order_acq_rel);
+                    auto& target = (ptr == pointer::read) ? read_pointer : write_pointer;
+                    uint64_t cur = target.load(std::memory_order_acquire);
+                    for (;;) {
+                        uint64_t next = 0;
+                        if (!add_checked(cur, offset, next))
+                            return false;
+                        if (target.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire))
+                            return true;
+                    }
                 } else {
-                    const uint64_t next = write_pointer.fetch_add(delta, std::memory_order_acq_rel) + delta;
-                    read_pointer.store(next, std::memory_order_release);
+                    uint64_t cur = write_pointer.load(std::memory_order_acquire);
+                    for (;;) {
+                        uint64_t next = 0;
+                        if (!add_checked(cur, offset, next))
+                            return false;
+                        if (write_pointer.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                            read_pointer.store(next, std::memory_order_release);
+                            return true;
+                        }
+                    }
                 }
-                return true;
             }
             case pointer_offset::end: {
                 const int64_t size = file_size_fn();
-                if (size == -1)
+                if (size < 0)
                     return false;
-                assign(static_cast<uint64_t>(size + offset));
+                if (offset < 0) {
+                    const uint64_t mag = static_cast<uint64_t>(-(offset + 1)) + 1u;
+                    if (mag > static_cast<uint64_t>(size))
+                        return false;
+                    assign(static_cast<uint64_t>(size) - mag);
+                } else {
+                    assign(static_cast<uint64_t>(size) + static_cast<uint64_t>(offset));
+                }
                 return true;
             }
             default:

@@ -96,9 +96,11 @@ namespace fast_task::io::detail {
                     pending_count.store(static_cast<uint32_t>(by_req.size()), std::memory_order_release);
                 }
                 if (::kevent(kq, &ev, 1, nullptr, 0, nullptr) < 0) {
+                    const int saved_err = errno;
                     std::lock_guard<std::mutex> lk(waiters_mtx);
                     by_req.erase(reinterpret_cast<uintptr_t>(req));
                     pending_count.store(static_cast<uint32_t>(by_req.size()), std::memory_order_release);
+                    errno = saved_err;
                     return false;
                 }
                 return true;

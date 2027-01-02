@@ -383,6 +383,7 @@ namespace fast_task::io {
             io_request* comp_tail = nullptr;
             std::atomic<uint32_t> ready_completions{0};
             std::atomic<linux_io_backend*> bound_backend{nullptr};
+            int32_t (*exec_slow_op)(linux_io_backend&, io_request*) noexcept = nullptr;
 
             void configure(blocking_pool_lane_config fast_cfg, blocking_pool_lane_config slow_cfg = {}) noexcept {
                 lanes[0].max_threads = fast_cfg.max_threads;

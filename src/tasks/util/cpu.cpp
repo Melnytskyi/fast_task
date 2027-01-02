@@ -10,6 +10,7 @@
 
 #include "cpu.hpp"
 #include <assert.h>
+#include <atomic>
 
 #if defined(_WIN32)
     #include <Windows.h>
@@ -122,16 +123,17 @@ int psnip_cpu_feature_check_many(enum PSnipCPUFeature* feature) {
 }
 
 int psnip_cpu_count(void) {
-    static int count = 0;
+    static std::atomic<int> count{0};
+    int cached = count.load(std::memory_order_acquire);
+    if (cached != 0)
+        return cached;
+
     int c = -1;
 
 #if defined(_WIN32)
     DWORD_PTR lpProcessAffinityMask = 0;
     DWORD_PTR lpSystemAffinityMask = 0;
 #endif
-
-    if (count != 0)
-        return count;
 
 #if defined(_WIN32)
     if (!GetProcessAffinityMask(GetCurrentProcess(), &lpProcessAffinityMask, &lpSystemAffinityMask)) {
@@ -157,7 +159,8 @@ int psnip_cpu_count(void) {
     sysctl(mib, 2, &c, &len, NULL, 0);
 #endif
 
-    count = (c > 0) ? c : -1;
+    cached = (c > 0) ? c : -1;
+    count.store(cached, std::memory_order_release);
 
-    return count;
+    return cached;
 }

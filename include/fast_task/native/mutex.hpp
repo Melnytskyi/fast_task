@@ -6,30 +6,33 @@
 
 #ifndef FAST_TASK_INCLUDE_NATIVE_MUTEX
 #define FAST_TASK_INCLUDE_NATIVE_MUTEX
+#include "../clock.hpp"
 #include "../shared.hpp"
 #include "../shared/primitives.hpp"
 #include "thread.hpp"
 #include <atomic>
 #include <chrono>
 #include <cstdint>
-#include <memory>
-#include <tuple>
-#include <type_traits>
 
 namespace fast_task::native {
     class condition_variable;
     class timed_mutex;
+    namespace detail {
+        template <class>
+        struct full_state_relock_guard;
+    }
 
     class FT_API mutex {
         friend class condition_variable;
         friend class timed_mutex;
 #ifdef _WIN32
-        void* _mutex;
+        void* _mutex = nullptr; // inline SRWLOCK
 #else
-        pthread_mutex_t* _mutex;
+        std::atomic<uint32_t> _state{0};
+        [[maybe_unused]] uint32_t _pad = 0;
 #endif
     public:
-        mutex();
+        mutex() noexcept;
         mutex(const mutex& other) = delete;
         mutex(mutex&& other) = delete;
         mutex& operator=(const mutex& other) = delete;
@@ -37,19 +40,19 @@ namespace fast_task::native {
         ~mutex() noexcept;
         void lock();
         void unlock();
-        bool try_lock();
+        [[nodiscard]] bool try_lock() noexcept;
     };
 
     class FT_API rw_mutex {
         friend class condition_variable;
 #ifdef _WIN32
-        void* _mutex;
+        void* _mutex = nullptr; // inline SRWLOCK
 #else
-        pthread_rwlock_t* _mutex;
+        std::atomic<uint32_t> _state{0};
+        std::atomic<uint32_t> _writer_wake{0};
 #endif
     public:
-        using read_write_mutex = void;
-        rw_mutex();
+        rw_mutex() noexcept;
         rw_mutex(const rw_mutex& other) = delete;
         rw_mutex(rw_mutex&& other) = delete;
         rw_mutex& operator=(const rw_mutex& other) = delete;
@@ -57,24 +60,30 @@ namespace fast_task::native {
         ~rw_mutex() noexcept;
         void lock();
         void unlock();
-        bool try_lock();
+        [[nodiscard]] bool try_lock() noexcept;
 
         void lock_shared();
         void unlock_shared();
-        bool try_lock_shared();
+        [[nodiscard]] bool try_lock_shared() noexcept;
     };
 
     class FT_API recursive_mutex {
         friend class condition_variable;
+        template <class>
+        friend struct detail::full_state_relock_guard;
         mutex actual_mutex;
         size_t count = 0;
         std::atomic<unsigned long> owner{0};
 
-    public:
-        struct FT_API relock_state {
+        struct relock_state {
             size_t _state;
         };
-        recursive_mutex();
+
+        relock_state relock_begin() noexcept;
+        void relock_end(relock_state state) noexcept;
+
+    public:
+        recursive_mutex() noexcept;
         recursive_mutex(const recursive_mutex& other) = delete;
         recursive_mutex(recursive_mutex&& other) = delete;
         recursive_mutex& operator=(const recursive_mutex& other) = delete;
@@ -82,27 +91,15 @@ namespace fast_task::native {
         ~recursive_mutex() noexcept;
         void lock();
         void unlock();
-        bool try_lock();
-
-        relock_state relock_begin();
-        void relock_end(relock_state state);
+        [[nodiscard]] bool try_lock() noexcept;
     };
 
     class FT_API timed_mutex {
         friend class condition_variable;
-#ifdef _WIN32
-        void* _cond;
-        mutex _mutex;
-        unsigned int locked = 0;
-#elif defined(__APPLE__)
-        pthread_mutex_t* _mutex;
-        pthread_cond_t* _cond;
-        bool _locked = false;
-#else
-        pthread_mutex_t* _mutex;
-#endif
+        std::atomic<uint32_t> _state{0};
+        [[maybe_unused]] uint32_t _pad = 0;
     public:
-        timed_mutex();
+        timed_mutex() noexcept;
         timed_mutex(const timed_mutex& other) = delete;
         timed_mutex(timed_mutex&& other) = delete;
         timed_mutex& operator=(const timed_mutex& other) = delete;
@@ -110,9 +107,14 @@ namespace fast_task::native {
         ~timed_mutex() noexcept;
         void lock();
         void unlock();
-        bool try_lock();
-        bool try_lock_for(std::chrono::milliseconds ms);
-        bool try_lock_until(fast_task::time_point time);
+        [[nodiscard]] bool try_lock() noexcept;
+
+        template <class Rep, class Period>
+        [[nodiscard]] bool try_lock_for(const std::chrono::duration<Rep, Period>& dur) {
+            return try_lock_until(fast_task::deadline_after(dur));
+        }
+
+        [[nodiscard]] bool try_lock_until(fast_task::time_point time);
     };
 }
 

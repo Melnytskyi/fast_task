@@ -185,7 +185,7 @@ int main(void) {
     atomic_int seen_cancel = 0;
     struct cancel_worker_ctx cwctx = {ctok, &seen_cancel};
     ft_task_t* ctask = ft_task_create(
-        cancellable_worker_fn, &cwctx, NULL, NULL, FT_PRIORITY_NORMAL, false
+        cancellable_worker_fn, &cwctx, NULL, FT_PRIORITY_NORMAL, false
     );
     FT_CHECK(ft_worker_pool_post(pool, ctask) == FT_STATUS_OK);
     FT_CHECK(ft_cancellation_source_request_cancel(csrc));

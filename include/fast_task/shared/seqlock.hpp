@@ -45,7 +45,8 @@ namespace fast_task {
         }
 
     public:
-        seqlock() noexcept {
+        seqlock() noexcept
+            requires std::is_default_constructible_v<T> {
             T init{};
             store_words(init);
         }
@@ -69,16 +70,24 @@ namespace fast_task {
         }
 
         T read() const noexcept {
-            T out;
+            alignas(T) std::byte out_buf[sizeof(T)]{};
             for (;;) {
                 const uint64_t s1 = seq_.load(std::memory_order_acquire);
-                if ((s1 & 1u) != 0)
+                if ((s1 & 1u) != 0) {
+                    std::atomic_signal_fence(std::memory_order_acq_rel);
                     continue;
-                load_words(out);
+                }
+                uintptr_t buf[WORD_COUNT];
+                for (size_t i = 0; i < WORD_COUNT; ++i)
+                    buf[i] = words_[i].load(std::memory_order_relaxed);
                 std::atomic_thread_fence(std::memory_order_acquire);
                 const uint64_t s2 = seq_.load(std::memory_order_relaxed);
-                if (s1 == s2)
+                if (s1 == s2) {
+                    std::memcpy(out_buf, buf, sizeof(T));
+                    T out{};
+                    std::memcpy(&out, out_buf, sizeof(T));
                     return out;
+                }
             }
         }
 

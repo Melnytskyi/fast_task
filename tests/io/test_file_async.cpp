@@ -67,7 +67,7 @@ namespace {
         bool await_suspend(std::coroutine_handle<P> h) {
             return !fh.enter_write_at(h.promise().task_object, st, off, data);
         }
-        ff::io_errors await_resume() const noexcept { return st.get_error(); }
+        fast_task::io_error await_resume() const noexcept { return st.get_error(); }
     };
 
     struct test_enter_read_aw {
@@ -81,7 +81,7 @@ namespace {
         bool await_suspend(std::coroutine_handle<P> h) {
             return !fh.enter_read_at(h.promise().task_object, st, off, buf, bytes);
         }
-        std::pair<ff::io_errors, uint32_t> await_resume() const noexcept {
+        std::pair<fast_task::io_error, uint32_t> await_resume() const noexcept {
             return {st.get_error(), bytes};
         }
     };
@@ -511,7 +511,7 @@ TEST_F(FileAsyncTest, BorrowedReadOverloadsFutureMakeAsyncSafe) {
 
             // Fixed read past EOF returns eof error via async_read_fixed_at(...).as_expected()
             auto safe_eof = co_await f.async_read_fixed_at(0, local).as_expected();
-            if (safe_eof.has_value() || safe_eof.error() != ff::io_errors::eof)
+            if (safe_eof.has_value() || safe_eof.error() != fast_task::io_error::eof)
                 co_return;
 
             ok = true;
@@ -553,17 +553,17 @@ TEST_F(FileAsyncTest, OpaqueFileStateEnterAndLazyAwaiters) {
                 co_return;
 
             auto se = co_await f.async_read_fixed_at(0, rbuf).as_expected();
-            if (se.has_value() || se.error() != ff::io_errors::eof)
+            if (se.has_value() || se.error() != fast_task::io_error::eof)
                 co_return;
 
             // Direct enter_write_at / enter_read_at using opaque_file_state
             const std::string patch = "PATCH";
-            if (co_await test_enter_write_aw{f, 0, {reinterpret_cast<const uint8_t*>(patch.data()), patch.size()}} != ff::io_errors::no_error)
+            if (co_await test_enter_write_aw{f, 0, {reinterpret_cast<const uint8_t*>(patch.data()), patch.size()}} != fast_task::io_error::none)
                 co_return;
 
             std::array<uint8_t, 5> pbuf{};
             auto [rerr, rbytes] = co_await test_enter_read_aw{f, 0, pbuf};
-            if (rerr != ff::io_errors::no_error || rbytes != patch.size())
+            if (rerr != fast_task::io_error::none || rbytes != patch.size())
                 co_return;
             if (std::string(reinterpret_cast<const char*>(pbuf.data()), rbytes) != patch)
                 co_return;
@@ -724,20 +724,20 @@ TEST_F(FileAsyncTest, SyncEnterReadWriteReportsBytesAndError) {
             const uint32_t got = co_await enter_check_aw{f, wst, 0, rbuf, false};
             EXPECT_EQ(got, payload.size());
             EXPECT_EQ(wst.get_bytes(), payload.size());
-            EXPECT_EQ(wst.get_error(), ff::io_errors::no_error);
+            EXPECT_EQ(wst.get_error(), fast_task::io_error::none);
             EXPECT_EQ(std::string(rbuf.begin(), rbuf.end()), payload);
 
             // Zero-length read
             const uint32_t z = co_await enter_check_aw{f, wst, 0, std::span<uint8_t>{}, false};
             EXPECT_EQ(z, 0u);
             EXPECT_EQ(wst.get_bytes(), 0u);
-            EXPECT_EQ(wst.get_error(), ff::io_errors::no_error);
+            EXPECT_EQ(wst.get_error(), fast_task::io_error::none);
 
             // Fixed read past EOF must report eof
             const uint32_t eof_got = co_await enter_check_aw{f, wst, payload.size() + 64, rbuf, true};
             EXPECT_EQ(eof_got, 0u);
             EXPECT_EQ(wst.get_bytes(), 0u);
-            EXPECT_EQ(wst.get_error(), ff::io_errors::eof);
+            EXPECT_EQ(wst.get_error(), fast_task::io_error::eof);
         };
         auto rc = read_coro();
         fast_task::scheduler::start(rc.get_task());
@@ -958,8 +958,8 @@ TEST_F(FileAsyncTest, IoConfigValidationFallbackAndDisabledMode) {
         try {
             auto op = f.make_write_at(0, payload, 3);
             op.get();
-        } catch (const std::system_error& e) {
-            threw_enosys = (e.code().value() == ENOSYS);
+        } catch (const fast_task::io_exception& e) {
+            threw_enosys = (e.error() == fast_task::io_error::not_supported);
         }
         EXPECT_TRUE(threw_enosys);
     }
@@ -1236,7 +1236,7 @@ TEST_F(FileAsyncTest, CoAwaitIoOperationAndModifiers) {
 
             // Lazy async + .with_timeout(...).as_expected() past EOF yields expected<optional, io_errors> with error(eof)
             auto eof_res = co_await f.async_read_fixed_at(0, buf).with_timeout(500ms).as_expected();
-            if (eof_res.has_value() || eof_res.error() != ff::io_errors::eof)
+            if (eof_res.has_value() || eof_res.error() != fast_task::io_error::eof)
                 co_return;
 
             // Already-expired deadline triggers early timeout without throwing (nullopt)

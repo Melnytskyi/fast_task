@@ -137,7 +137,7 @@ namespace fast_task {
                     return false;
                 if (pred())
                     return true;
-                if (fast_task::is_no_deadline(deadline) || (bounded && fast_task::clock::now() >= deadline))
+                if (bounded && fast_task::clock::now() >= deadline)
                     return true;
             }
         }

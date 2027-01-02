@@ -527,7 +527,7 @@ TEST_F(TcpTest, SendFileAndSendvFilePeerCloseNoSigpipe) {
                 while (!peer_closed.load(std::memory_order_acquire))
                     ft::this_task::sleep_for(std::chrono::milliseconds(1));
                 ft::this_task::sleep_for(std::chrono::milliseconds(20));
-                EXPECT_THROW((void)sock->send_file(fh, static_cast<uint32_t>(FILE_SIZE), 0, 0), std::system_error);
+                EXPECT_THROW((void)sock->send_file(fh, static_cast<uint32_t>(FILE_SIZE), 0, 0), fast_task::io_exception);
                 sock->close();
             });
             ft::scheduler::start(sender);
@@ -552,7 +552,7 @@ TEST_F(TcpTest, SendFileAndSendvFilePeerCloseNoSigpipe) {
                 ft::this_task::sleep_for(std::chrono::milliseconds(20));
                 std::span<const uint8_t> p1(reinterpret_cast<const uint8_t*>(pre.data()), pre.size());
                 std::span<const uint8_t> p2(reinterpret_cast<const uint8_t*>(post.data()), post.size());
-                EXPECT_THROW((void)sock->sendv_file(p1, p2, fh, static_cast<uint32_t>(FILE_SIZE), 0, 0), std::system_error);
+                EXPECT_THROW((void)sock->sendv_file(p1, p2, fh, static_cast<uint32_t>(FILE_SIZE), 0, 0), fast_task::io_exception);
                 sock->close();
             });
             ft::scheduler::start(sender);

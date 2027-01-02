@@ -81,7 +81,7 @@ namespace fast_task {
         }
 
         inline void ensure_global_for_enqueue(worker_pool_storage& global) {
-            ensure_pool_worker(global, false);
+            ensure_pool_worker(global, true);
         }
     }
 

@@ -16,11 +16,9 @@
 #include <fast_task/task.hpp>
 #include <tasks/core/notify/notifier.hpp>
 #include <tasks/core/runtime/hdi.hpp>
+#include <tasks/util/os_futex.hpp>
 
 namespace fast_task {
-    bool native_futex_wait_until(std::atomic<uint32_t>* address, uint32_t expected_value, fast_task::time_point time_point);
-    void native_futex_wake(std::atomic_uint32_t* address, uint32_t count);
-
     class FT_API_LOCAL scheduler_event {
         pool_park_line park;
 

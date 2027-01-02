@@ -69,6 +69,7 @@ namespace fast_task {
 
     namespace {
         void semaphore_set_value_and_wake(std::atomic_size_t& state, size_t val) {
+            val &= SEM_COUNT_MASK;
             size_t expected = state.load(std::memory_order_relaxed);
             while (!state.compare_exchange_weak(
                 expected,
@@ -79,8 +80,7 @@ namespace fast_task {
             }
             if ((expected & SEM_HAS_WAITER) == 0)
                 return;
-            size_t waiters = futex::wait_items_on(&state);
-            semaphore_wake_some(state, std::min(val, waiters));
+            semaphore_wake_some(state, val);
         }
 
         void semaphore_release_one(std::atomic_size_t& state, std::atomic_size_t& max_threshold) noexcept {
@@ -98,6 +98,7 @@ namespace fast_task {
     }
 
     void semaphore::set_max_threshold(size_t val) {
+        val &= SEM_COUNT_MASK;
         values.max_threshold.store(val, std::memory_order_release);
         semaphore_set_value_and_wake(values.state, val);
     }
@@ -177,11 +178,12 @@ namespace fast_task {
 
     bool semaphore::enter_wait_until(const task& task, enter_state& state, enter_state& timer_state, fast_task::time_point time_point) {
         interrupt_unsafe_region region;
-        get_data(task).set_time_end(false);
         size_t expected = values.state.load(std::memory_order_relaxed);
         while ((expected & SEM_COUNT_MASK) > 0) {
-            if (values.state.compare_exchange_weak(expected, expected - 1, std::memory_order_acquire, std::memory_order_relaxed))
+            if (values.state.compare_exchange_weak(expected, expected - 1, std::memory_order_acquire, std::memory_order_relaxed)) {
+                get_data(task).mark_wait_ready();
                 return true;
+            }
         }
         return futex::enter_wait_on_address_lock_until(
             task,

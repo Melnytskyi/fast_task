@@ -85,7 +85,7 @@ namespace fast_task::io::detail {
             (void)::CancelIoEx(handle, ov);
         pump_cancel_drain_win(
             [&] { return !in_flight.load(std::memory_order_acquire); },
-            nullptr,
+            ov,
             [] { std::this_thread::yield(); }
         );
     }

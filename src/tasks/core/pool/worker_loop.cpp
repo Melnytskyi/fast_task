@@ -315,6 +315,8 @@ namespace fast_task {
                         *retire_requested = true;
                     break;
                 }
+                if (pool.runtime.paused.load(std::memory_order_acquire))
+                    break;
                 if (!fetch_one_for<Q>(pool, loc))
                     break;
                 if (!loc->curr_task) {

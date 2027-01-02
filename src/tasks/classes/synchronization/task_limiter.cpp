@@ -184,10 +184,12 @@ namespace fast_task {
     void limiter::set_max_threshold(size_t val) {
         if (val < 1)
             val = 1;
-        size_t old_max = values.max_threshold.load(std::memory_order_relaxed);
+        val &= LIM_COUNT_MASK;
+        if (val < 1)
+            val = 1;
+        size_t old_max = values.max_threshold.exchange(val, std::memory_order_acq_rel);
         if (old_max == val)
             return;
-        values.max_threshold.store(val, std::memory_order_release);
 
         if (val > old_max) {
             if (val > holder_set::inline_capacity && val <= 65536) {
@@ -208,8 +210,7 @@ namespace fast_task {
             }
             if ((expected & LIM_HAS_WAITER) == 0)
                 return;
-            size_t waiters = futex::wait_items_on(&values.state);
-            limiter_wake_some(values.state, std::min(added, waiters));
+            limiter_wake_some(values.state, added);
         } else {
             size_t remove = old_max - val;
             size_t expected = values.state.load(std::memory_order_relaxed);
@@ -349,12 +350,12 @@ namespace fast_task {
 
     bool limiter::enter_wait_until(const task& task, enter_state& state, enter_state& timer_state, fast_task::time_point time_point) {
         interrupt_unsafe_region region;
-        get_data(task).set_time_end(false);
         prepare_enter_wait(task);
         size_t expected = values.state.load(std::memory_order_relaxed);
         while ((expected & LIM_COUNT_MASK) > 0) {
             if (values.state.compare_exchange_weak(expected, expected - 1, std::memory_order_acquire, std::memory_order_relaxed)) {
                 check_deadlock(task.get_id());
+                get_data(task).mark_wait_ready();
                 return true;
             }
         }
